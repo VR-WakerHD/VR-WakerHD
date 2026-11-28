@@ -3,6 +3,7 @@
 // credit required, see LICENSE-VR.md.
 // Eye 1's draws on a thread of their own: eye_thread.h.
 #include "eye_thread.h"
+#include "platform/host.h"
 
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,7 @@ private:
     void setup() override {
         DrawThread::setup();
         thread_sampler::add_current_thread("eye1");  // (WWHD_SAMPLE_THREADS profiles)
+        host::set_thread_name("Vulkan eye 1");
         eyeThread = true;
         stereoEye() = 1;
         set_thread_upload_blocks(&R.eyeUploadBlocks);

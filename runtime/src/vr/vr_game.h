@@ -65,8 +65,8 @@ bool name_entry_open();
 // daPy_Draw (023DBBE4) around the original: the first-person presentation (head hidden)
 void link_draw_begin(uint32_t link);
 void link_draw_end(uint32_t link);
-// Link is not drawn at all (his model, what he holds, his shadow): the Free Roam Camera in normal play (vr_sail_view.h
-// free_roam_hides_link, asked for 2026-11-06). His logic runs as always
+// Link is not drawn at all (his model, what he holds, his shadow): the Free Roam Camera in normal play when
+// vr_sail_view.h kFreeRoamHidesLink is on (off since 2026-11-22: he is shown there). His logic runs as always
 bool link_hidden();
 // recentre now (settings overlay; also the controllers' gesture)
 void request_recenter();

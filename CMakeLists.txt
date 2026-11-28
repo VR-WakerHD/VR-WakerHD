@@ -20,6 +20,11 @@ endif()
 if(WWHD_PGO_GENERATE)
   add_compile_options(-fprofile-instr-generate)
   add_link_options(-fprofile-instr-generate)
+  # (2026-11-27) no section garbage collection in the instrumented build: a function's profile record (__llvm_prf_data)
+  # goes with its own code's section, so every function inlined everywhere lost its record and its counts with it. A
+  # phone session's profile had 21,902 records of the build's 712,000 counters' functions, the game code 0.4% of the
+  # counted work (16 % of its functions recorded) although ppc_dispatch ran 1.66 billion times
+  add_link_options(-Wl,--no-gc-sections)
   add_compile_definitions(WWHD_PGO_GENERATE)
 elseif(WWHD_PGO_USE)
   add_compile_options(-fprofile-instr-use=${WWHD_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
@@ -260,7 +265,7 @@ option(WWHD_EDITOR_MCP "world editor: the MCP interface for tool clients (localh
 if(NOT WWHD_EDITOR_MCP OR ANDROID)
   list(REMOVE_ITEM RUNTIME_SOURCES ${CMAKE_SOURCE_DIR}/runtime/src/editor/mcp.cpp ${CMAKE_SOURCE_DIR}/runtime/src/editor/mcp_server.cpp)
 endif()
-list(APPEND RUNTIME_SOURCES runtime/src/platform/perf_hint.cpp runtime/src/platform/thread_sampler.cpp)  # Android performance hints (no-op elsewhere)
+list(APPEND RUNTIME_SOURCES runtime/src/platform/perf_hint.cpp runtime/src/platform/thread_sampler.cpp runtime/src/platform/pc_sampler.cpp)  # Android performance hints (no-op elsewhere)
 list(APPEND RUNTIME_SOURCES ${WWHD_BUILD_INFO})
 list(APPEND RUNTIME_SOURCES ${WWHD_NPC_CATALOGUE})
 # the Delivery Bag's extra pages: their layout description (tools/story_mods/make_bag_page_layout.py), compiled in
@@ -595,10 +600,13 @@ if(WWHD_VR AND WWHD_HAS_VULKAN AND NOT APPLE AND (NOT ANDROID OR WWHD_ANDROID_VR
   endif()
 endif()
 # the VR calculations need no headset and no OpenXR (runtime/tools/vr_test.cpp)
-add_executable(vr_test runtime/tools/vr_test.cpp)
+add_executable(vr_test runtime/tools/vr_test.cpp runtime/src/vr/vr_handheld.cpp)  # (+ the handheld GamePad's view between the threads: standard library only)
 target_include_directories(vr_test PRIVATE runtime/src)
 target_compile_options(vr_test PRIVATE -UNDEBUG -Wall -Wextra)
 add_test(NAME vr COMMAND vr_test)
+# the handheld GamePad rendered offline (docs/VR_HANDHELD_GAMEPAD.md "Its look"): handheld_render SCREEN.png OUT.rgba
+add_executable(handheld_render runtime/tools/handheld_render.cpp)
+target_include_directories(handheld_render PRIVATE runtime/src runtime/third_party/stb runtime/third_party/imgui)
 
 if(WWHD_HAS_METAL)
 add_executable(shadertest runtime/tools/shadertest.cpp runtime/src/gx2/gx2_shader_regs.cpp)

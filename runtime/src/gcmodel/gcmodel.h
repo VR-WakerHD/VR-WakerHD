@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <array>
 #include <vector>
 
 namespace gcmodel {
@@ -48,6 +49,16 @@ struct PartInfo {
     std::vector<std::vector<std::string>> materialTextures;
 };
 std::vector<PartInfo> describe(const std::vector<uint8_t>& linkBfres);  // throws on a damaged file
+// one shape's triangles (the bind pose, model space) from a Link.bfres: the God Hands copy Link's hand from the player's
+// own game files (docs/VR_GOD_HANDS_PLAN.md). `boneLocal`: a shape on one bone (no skin weights) in that bone's own
+// space instead, as the game draws it through that joint's matrix (VR: the handheld GamePad's touching hand). Throws
+// when the model or shape is missing or damaged
+struct ShapeMesh {
+    std::vector<std::array<double, 3>> points;
+    std::vector<std::array<uint32_t, 3>> triangles;
+};
+ShapeMesh shape_mesh(const std::vector<uint8_t>& linkBfres, const std::string& model, const std::string& shape,
+                     bool boneLocal = false);
 // the GameCube name of an HD material (ear_2_ -> ear(2))
 std::string gc_material(const std::string& hd);
 

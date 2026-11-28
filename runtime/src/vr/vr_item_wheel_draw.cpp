@@ -3,8 +3,9 @@
 // credit required, see LICENSE-VR.md.
 // The VR item wheel's picture (vr_item_wheel_draw.h). Drawn on the CPU: the game's own item icons (read from the
 // player's 2D pack, item_icons::game_icons, on a worker thread the first time), the ring, the highlight, and the
-// captions in a system font (stb_truetype, the copy bundled with Dear ImGui; the overlay's fonts). Nothing here runs per
-// frame: the picture is drawn again only when what the wheel shows changes.
+// captions in a system font (stb_truetype, the copy bundled with Dear ImGui; the overlay's fonts). The picture is drawn
+// whole only when the page or the inventory changes; the highlight's animation and the middle's text draw again only
+// their own rectangles (the base under them kept: a whole picture takes milliseconds, a rectangle a fraction of one).
 #include "vr_item_wheel_draw.h"
 
 #include <algorithm>
@@ -36,83 +37,209 @@ WheelView g_view;
 
 const char* button_name(int b) { return b == 0 ? "X" : b == 1 ? "Y" : b == 2 ? "R" : "?"; }
 
-void draw(const WheelView& v, const std::vector<std::vector<uint8_t>>& icons, Canvas& c) {
-    const float mid = float(c.n) * 0.5f;
-    const Colour gold{0.96f, 0.80f, 0.36f, 1.0f}, white{1, 1, 1, 1}, grey{0.72f, 0.75f, 0.80f, 1.0f};
-    const int pageCount = int(v.pages.size());
-    const int nNow = pageCount ? int(v.pages[std::clamp(v.page, 0, pageCount - 1)].entries.size()) : 0;
-    const WheelLayout lay = wheel_layout(float(c.n), nNow);
-    c.disc(mid, mid, lay.ring + 2, {0.04f, 0.06f, 0.10f, 0.80f});
-    c.ring(mid, mid, lay.ring, 5, {gold.r, gold.g, gold.b, 0.85f});
-    if (v.pages.empty()) {
-        text(c, "No items", mid, mid, 40, grey);
+const Colour kGold{0.96f, 0.80f, 0.36f, 1.0f}, kWhite{1, 1, 1, 1}, kGrey{0.72f, 0.75f, 0.80f, 1.0f};
+constexpr int kGrowSteps = 4;   // the highlight's animation drawn in this many steps (each one draws its item again)
+constexpr int kFlashSteps = 3;  // and the choice's light
+constexpr float kGlow = 9.0f;   // pixels: the soft gold glow around the chosen item
+
+Colour mix(Colour a, Colour b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
+}
+
+// what is drawn where: the page's items and the middle's text (their own rectangles, drawn again on their own)
+struct Layout {
+    float mid = 0;
+    WheelLayout ring;
+    int n = 0;
+    const WheelPageItems* page = nullptr;
+    int pageIndex = 0, pageCount = 0;
+};
+struct Rect { int x0, y0, x1, y1; };
+bool overlap(const Rect& a, const Rect& b) { return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1; }
+
+Layout layout_of(const WheelView& v, int side) {
+    Layout l;
+    l.mid = float(side) * 0.5f;
+    l.pageCount = int(v.pages.size());
+    if (l.pageCount) {
+        l.pageIndex = std::clamp(v.page, 0, l.pageCount - 1);
+        l.page = &v.pages[l.pageIndex];
+        l.n = int(l.page->entries.size());
+    }
+    l.ring = wheel_layout(float(side), l.n);
+    return l;
+}
+void item_centre(const Layout& l, int i, float& x, float& y) {
+    ring_position(i, l.n, l.ring.centres, x, y);
+    x += l.mid, y += l.mid;
+}
+// an item's rectangle: its largest highlight, its glow and its button badge
+Rect item_rect(const Layout& l, int i) {
+    float x, y;
+    item_centre(l, i, x, y);
+    const float r = l.ring.icon * kWheelChosenScale;
+    const float half = std::max(r + kGlow, r * 0.72f + 18.0f) + 4.0f;
+    return {int(std::floor(x - half)), int(std::floor(y - half)), int(std::ceil(x + half)), int(std::ceil(y + half))};
+}
+// the middle's text: the free circle inside the icons
+float centre_scale(const Layout& l) { return std::clamp(std::max(80.0f, l.ring.centres - l.ring.icon) / 190.0f, 0.55f, 1.0f); }
+Rect centre_rect(const Layout& l) {
+    const float inner = std::max(80.0f, l.ring.centres - l.ring.icon);
+    const float half = std::max(inner, 125.0f * centre_scale(l)) + 4.0f;
+    return {int(l.mid - half), int(l.mid - half), int(std::ceil(l.mid + half)), int(std::ceil(l.mid + half))};
+}
+
+// the parts that never change with the selection: the disc, the gold ring, the page's name (or "No items")
+void draw_base(const WheelView& v, const Layout& l, Canvas& c) {
+    c.disc(l.mid, l.mid, l.ring.ring + 2, {0.04f, 0.06f, 0.10f, 0.80f});
+    c.ring(l.mid, l.mid, l.ring.ring, 5, {kGold.r, kGold.g, kGold.b, 0.85f});
+    if (!l.page) {
+        text(c, "No items", l.mid, l.mid, 40, kGrey);
         return;
     }
-    const int pageIndex = std::clamp(v.page, 0, int(v.pages.size()) - 1);
-    const WheelPageItems& page = v.pages[pageIndex];
-    const int n = int(page.entries.size());
-    const int sel = std::clamp(v.index, 0, std::max(0, n - 1));
-    // the page's name above the ring, outside it (its place among the pages: in the middle, below)
-    char pageLine[64];
-    std::snprintf(pageLine, sizeof pageLine, "%s", page_name(page.page));
-    text(c, pageLine, mid, (mid - lay.ring) * 0.5f, 34, gold);
-    // the ring of items: the first at the top, clockwise, as large as fit, hugging the ring's inside (wheel_layout)
-    const float radius = lay.centres;
-    const float slot = lay.icon;
-    for (int i = 0; i < n; ++i) {
-        const WheelEntry& e = page.entries[i];
-        float x, y;
-        ring_position(i, n, radius, x, y);
-        x += mid, y += mid;
-        const bool chosen = i == sel;
-        const float r = chosen ? slot * kWheelChosenScale : slot;
-        c.disc(x, y, r, chosen ? Colour{0.30f, 0.24f, 0.10f, 0.95f} : Colour{0.14f, 0.17f, 0.24f, 0.92f});
-        if (chosen) c.ring(x, y, r, 5, gold);
-        const int frame = e.item < v.icons.size() ? v.icons[e.item] : -1;
-        const float fade = e.empty ? 0.4f : 1.0f;
-        if (frame >= 0 && frame < int(icons.size()) && !icons[frame].empty()) {
-            c.icon(icons[frame], item_icons::kIconSize, item_icons::kIconSize, x, y, r * 1.7f, fade);
-        } else {  // no icon in the game's tables (the sails): the name in the circle
-            const float h = std::max(16.0f, r * 0.36f);
-            const std::vector<std::string> lines = wrap(item_name(e.item), r * 1.8f, h);
-            float ty = y - 0.5f * h * float(lines.size() - 1);
-            for (const std::string& l : lines) text(c, l, x, ty, h, {white.r, white.g, white.b, fade}), ty += h;
-        }
-        if (e.button >= 0) {  // the button it is on now
-            const float b = std::clamp(r * 0.28f, 12.0f, 18.0f);
-            c.disc(x + r * 0.72f, y + r * 0.72f, b, {0.08f, 0.10f, 0.16f, 0.95f});
-            text(c, button_name(e.button), x + r * 0.72f, y + r * 0.72f, b * 1.45f, gold);
-        }
+    (void)v;
+    text(c, page_name(l.page->page), l.mid, (l.mid - l.ring.ring) * 0.5f, 34, kGold);
+}
+// one item at its highlight g (0..1: larger, warmer, a gold ring and glow) and the choice's light f (0..1)
+void draw_item(const WheelView& v, const Layout& l, const std::vector<std::vector<uint8_t>>& icons, Canvas& c, int i,
+               float g, float f) {
+    const WheelEntry& e = l.page->entries[i];
+    float x, y;
+    item_centre(l, i, x, y);
+    const float slot = l.ring.icon;
+    const float r = slot * (1.0f + (kWheelChosenScale - 1.0f) * g);
+    if (g > 0) {
+        c.ring(x, y, r + kGlow * 0.5f, kGlow, {kGold.r, kGold.g, kGold.b, 0.30f * g});  // the glow
+        if (f > 0) c.ring(x, y, r + kGlow * 0.5f, kGlow, {1, 1, 1, 0.6f * f});
     }
-    // the chosen item in the middle: its name, its count, what it needs, how to take it, and the page's number, sized to
-    // the space inside the icons
-    if (n > 0) {
-        const WheelEntry& e = page.entries[sel];
-        const float inner = std::max(80.0f, radius - slot);  // the free circle inside the icons
-        const float k = std::clamp(inner / 190.0f, 0.55f, 1.0f);
+    Colour fill = mix(Colour{0.14f, 0.17f, 0.24f, 0.92f}, Colour{0.30f, 0.24f, 0.10f, 0.95f}, g);
+    if (f > 0) fill = mix(fill, Colour{0.62f, 0.52f, 0.24f, 0.97f}, f);
+    c.disc(x, y, r, fill);
+    if (g > 0) c.ring(x, y, r, 5, {kGold.r, kGold.g, kGold.b, g});
+    if (f > 0) c.ring(x, y, r, 5, {1, 1, 1, f});
+    const int frame = e.item < v.icons.size() ? v.icons[e.item] : -1;
+    const float fade = e.empty ? 0.4f : 1.0f;
+    if (frame >= 0 && frame < int(icons.size()) && !icons[frame].empty()) {
+        c.icon(icons[frame], item_icons::kIconSize, item_icons::kIconSize, x, y, r * 1.7f, fade);
+    } else {  // no icon in the game's tables (the sails): the name in the circle
+        const float h = std::max(16.0f, r * 0.36f);
+        const std::vector<std::string> lines = wrap(item_name(e.item), r * 1.8f, h);
+        float ty = y - 0.5f * h * float(lines.size() - 1);
+        for (const std::string& line : lines) text(c, line, x, ty, h, {kWhite.r, kWhite.g, kWhite.b, fade}), ty += h;
+    }
+    if (e.button >= 0) {  // the button it is on now
+        const float b = std::clamp(r * 0.28f, 12.0f, 18.0f);
+        c.disc(x + r * 0.72f, y + r * 0.72f, b, {0.08f, 0.10f, 0.16f, 0.95f});
+        text(c, button_name(e.button), x + r * 0.72f, y + r * 0.72f, b * 1.45f, kGold);
+    }
+}
+// the middle: the chosen item's name, its count, what it needs and how to take it; with none chosen (by hand, the hand
+// over no item) where to reach; and the page's number
+void draw_centre(const WheelView& v, const Layout& l, Canvas& c) {
+    if (!l.page || l.n == 0) return;
+    const float k = centre_scale(l);
+    const float inner = std::max(80.0f, l.ring.centres - l.ring.icon);
+    const float mid = l.mid;
+    float y;
+    if (v.index >= 0 && v.index < l.n) {
+        const WheelEntry& e = l.page->entries[v.index];
         const std::vector<std::string> lines = wrap(item_name(e.item), inner * 1.6f, 38 * k);
-        float y = mid - 60 * k - 22.0f * k * float(lines.size() - 1);
-        for (const std::string& l : lines) {
-            text(c, l, mid, y, 38 * k, white);
+        y = mid - 60 * k - 22.0f * k * float(lines.size() - 1);
+        for (const std::string& line : lines) {
+            text(c, line, mid, y, 38 * k, kWhite);
             y += 44 * k;
         }
         char line[64] = "";
         if (e.count >= 0) std::snprintf(line, sizeof line, e.empty ? "x %d (empty)" : "x %d", e.count);
-        if (*line) text(c, line, mid, y + 2, 30 * k, e.empty ? grey : gold), y += 38 * k;
-        if (!e.detail.empty()) text(c, e.detail, mid, y + 2, 24 * k, grey), y += 32 * k;
+        if (*line) text(c, line, mid, y + 2, 30 * k, e.empty ? kGrey : kGold), y += 38 * k;
+        if (!e.detail.empty()) text(c, e.detail, mid, y + 2, 24 * k, kGrey), y += 32 * k;
         y = std::max(y + 10 * k, mid + 40 * k);
-        text(c, "Pull Hand Forward to Grab Item", mid, y, 24 * k, grey);
-        if (pageCount > 1) {
-            std::snprintf(pageLine, sizeof pageLine, "Page %d/%d", pageIndex + 1, pageCount);
-            text(c, pageLine, mid, y + 34 * k, 26 * k, gold);
-        }
+        const char* how = v.byTrigger ? "Release Trigger to Equip"
+                          : v.pointing ? "Let Go of Grip to Equip"
+                                       : "Pull Hand Forward to Grab Item";
+        text(c, how, mid, y, 24 * k, kGrey);
+    } else {
+        text(c, "Reach for an Item", mid, mid - 30 * k, 34 * k, kWhite);
+        y = mid + 40 * k;
+        text(c, v.byTrigger ? "Release Here to Cancel" : "Let Go Here to Cancel", mid, y, 24 * k, kGrey);
+    }
+    if (l.pageCount > 1) {
+        char pageLine[64];
+        std::snprintf(pageLine, sizeof pageLine, "Page %d/%d", l.pageIndex + 1, l.pageCount);
+        text(c, pageLine, mid, y + 34 * k, 26 * k, kGold);
     }
 }
 
-std::vector<uint8_t> g_pixels;
-uint64_t g_drawnVersion = ~0ull;
-bool g_drawnBgra = false;
-int g_drawnIcons = -1;
+// an item's drawn state: its highlight's step and its light's step
+int item_state(const WheelView& v, int i) {
+    const float g = i < int(v.grow.size()) ? std::clamp(v.grow[i], 0.0f, 1.0f) : (i == v.index ? 1.0f : 0.0f);
+    const int f = i == v.index ? int(std::lround(std::clamp(v.flash, 0.0f, 1.0f) * kFlashSteps)) : 0;
+    return int(std::lround(g * kGrowSteps)) + (kGrowSteps + 1) * f;
+}
+int centre_state(const WheelView& v) { return (v.index + 2) * 4 + (v.pointing ? 2 : 0) + (v.byTrigger ? 1 : 0); }
+
+struct Drawn {
+    std::unique_ptr<Canvas> base, cur;  // without the items and the middle's text; everything
+    std::vector<int> items;             // item_state as drawn
+    int centre = -1;
+    uint64_t version = ~0ull;
+    bool bgra = false;
+    int icons = -1;
+    std::vector<uint8_t> pixels;
+};
+Drawn g_drawn;
+
+// the rectangle `r` drawn again: the base there, then every item and the middle's text that reach into it
+void redraw(const WheelView& v, const Layout& l, const std::vector<std::vector<uint8_t>>& icons, const Rect& r) {
+    Canvas& c = *g_drawn.cur;
+    const Canvas& b = *g_drawn.base;
+    const int x0 = std::max(r.x0, 0), y0 = std::max(r.y0, 0), x1 = std::min(r.x1, c.w), y1 = std::min(r.y1, c.h);
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int y = y0; y < y1; ++y)
+        std::copy_n(&b.px[(size_t(y) * b.w + x0) * 4], size_t(x1 - x0) * 4, &c.px[(size_t(y) * c.w + x0) * 4]);
+    c.clip(x0, y0, x1, y1);
+    for (int i = 0; i < l.n; ++i) {
+        if (!overlap(item_rect(l, i), r)) continue;
+        const int s = g_drawn.items[i];
+        draw_item(v, l, icons, c, i, float(s % (kGrowSteps + 1)) / kGrowSteps, float(s / (kGrowSteps + 1)) / kFlashSteps);
+    }
+    if (overlap(centre_rect(l), r)) draw_centre(v, l, c);
+    c.unclip();
+}
+
+void draw(const WheelView& v, const std::vector<std::vector<uint8_t>>& icons, bool full) {
+    const int side = int(kWheelPixels);
+    const Layout l = layout_of(v, side);
+    if (full || !g_drawn.base || int(g_drawn.items.size()) != l.n) {
+        g_drawn.base = std::make_unique<Canvas>(side);
+        draw_base(v, l, *g_drawn.base);
+        g_drawn.cur = std::make_unique<Canvas>(*g_drawn.base);
+        g_drawn.items.assign(size_t(l.n), 0);
+        for (int i = 0; i < l.n; ++i) g_drawn.items[i] = item_state(v, i);
+        g_drawn.centre = centre_state(v);
+        if (l.page) {
+            redraw(v, l, icons, {0, 0, side, side});
+        }
+        canvas::to_pixels(*g_drawn.cur, g_drawn.bgra, g_drawn.pixels);
+        return;
+    }
+    std::vector<Rect> dirty;
+    for (int i = 0; i < l.n; ++i) {
+        const int s = item_state(v, i);
+        if (s == g_drawn.items[i]) continue;
+        g_drawn.items[i] = s;
+        dirty.push_back(item_rect(l, i));
+    }
+    const int cs = centre_state(v);
+    if (cs != g_drawn.centre) {
+        g_drawn.centre = cs;
+        dirty.push_back(centre_rect(l));
+    }
+    for (const Rect& r : dirty) {
+        redraw(v, l, icons, r);
+        canvas::to_pixels(*g_drawn.cur, g_drawn.bgra, g_drawn.pixels, r.x0, r.y0, r.x1, r.y1);
+    }
+}
 
 }  // namespace
 
@@ -129,18 +256,17 @@ bool wheel_view(WheelView& out) {
 
 const std::vector<uint8_t>& wheel_pixels(const WheelView& v, bool bgra) {
     const int iconState = canvas::with_icons(nullptr, nullptr);
-    if (v.version == g_drawnVersion && bgra == g_drawnBgra && iconState == g_drawnIcons && !g_pixels.empty()) return g_pixels;
-    Canvas c{int(kWheelPixels)};
-    struct Ctx { const WheelView* v; Canvas* c; } ctx{&v, &c};
+    const bool full = v.version != g_drawn.version || bgra != g_drawn.bgra || iconState != g_drawn.icons ||
+                      g_drawn.pixels.empty();
+    g_drawn.version = v.version;
+    g_drawn.bgra = bgra;
+    g_drawn.icons = iconState;
+    struct Ctx { const WheelView* v; bool full; } ctx{&v, full};
     canvas::with_icons([](const std::vector<std::vector<uint8_t>>& icons, void* p) {
         auto* x = static_cast<Ctx*>(p);
-        draw(*x->v, icons, *x->c);
+        draw(*x->v, icons, x->full);
     }, &ctx);
-    canvas::to_pixels(c, bgra, g_pixels);
-    g_drawnVersion = v.version;
-    g_drawnBgra = bgra;
-    g_drawnIcons = iconState;
-    return g_pixels;
+    return g_drawn.pixels;
 }
 
 }  // namespace vr

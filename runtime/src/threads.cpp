@@ -1,3 +1,4 @@
+#include "platform/pc_sampler.h"
 #include "game_clock.h"
 #include "mods/fast_forward.h"
 #include "mods/story_native_stage_owner.h"
@@ -651,6 +652,7 @@ static void* thread_main(void* p) {
     ht->mach = pthread_mach_thread_np(pthread_self());
 #endif
     if (ht->is_main) mainprof::start(&ht->cpu);
+    if (ht->is_main) pc_sampler::add_current_thread("game");  // (where its CPU time goes: platform/pc_sampler.h)
     // keep guest threads on performance cores (see host::boost_thread_priority): the default QoS
     // let macOS park them on efficiency cores, which showed up as the main thread holding its core
     // without getting CPU time

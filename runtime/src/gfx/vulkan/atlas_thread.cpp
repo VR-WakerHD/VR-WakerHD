@@ -6,6 +6,7 @@
 #include "../draw_batch.h"
 #include "stereo_switches.h"
 #include "platform/core_groups.h"
+#include "platform/host.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -68,6 +69,12 @@ private:
     void setup() override {
         DrawThread::setup();
         thread_sampler::add_current_thread("atlas");  // (WWHD_SAMPLE_THREADS profiles)
+        host::set_thread_name("Vulkan atlas");
+        // (2026-11-26) scheduled like the render thread, which waits for it at the joins: every other thread on the
+        // frame's path (the game's threads, the render thread, the record worker) runs at the raised priority, and this
+        // one did not. A Quest 3S player's log (da02a20): the process on 3 cores, all at 99-100 %, and the render thread
+        // waiting 8 to 10 ms a frame for this thread. WWHD_VK_ATLAS_THREAD_NO_BOOST=1 leaves it at the default
+        if (!switches::env_on("WWHD_VK_ATLAS_THREAD_NO_BOOST")) host::boost_thread_priority();
         core_groups::place_current_thread(core_groups::Role::Other, "atlas");  // (WWHD_VK_PLACE_THREADS=0: not placed)
         overlap::set_atlas_thread();
         set_thread_upload_blocks(&R.atlasUploadBlocks);

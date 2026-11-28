@@ -128,11 +128,48 @@ rooms. They bend the picture behind them.
 - **In a headset**, the shimmer wobbles fixed to your head.
 - **The cost:** the player reported frame drops where it is drawn.
 
-**The skip.** With the setting on, that group isn't drawn in play either (`vr_ui.h` `draws_particle_group`, the same
-skip that already kept it off dialogue text). Only the draw is skipped: the particles keep running, so unchecking it
-brings the haze back at once. Other particle groups and the desktop are unchanged. `vr_test` checks this.
+**The skip.** With the setting on, only the haze's own emitters are left out of the draw in play: `o kagerou00`
+(0x4004), `heatfloor00` (0x8120) and `heatfloor01` (0x814C). The fire hole's shimmer `ID_AK_SP_O_FIREHOLEKAGEROU`
+(0xC06B) was left out too from 2026-11-26 to 2026-11-28; it is drawn again (the owner: "thats not the effect we want so
+take it out"). Each emitter's effect id is noted as the game makes it
+(`JPAEmitterManager::createSimpleEmitterID`, `game_hooks.cpp`), and during each 3D particle group's draw those emitters
+get the game's own "stop draw" bit for that draw only (`vr_hooks.cpp` `hook_025A83AC`, `vr_ui.h` `HazeEmitters`).
+Only the draw is skipped: the particles keep running, so unchecking it brings the haze back at once. The desktop is
+unchanged. `vr_test` checks this. The log says when a haze effect is made ("[vr] heat haze: effect 0x4004 made ...")
+and the first time haze emitters are left out of a draw.
+
+**Fixed 2026-11-22: the fire jets were invisible.** Until then the setting skipped all of draw group 4. That group
+holds every effect that bends the picture behind it, not only the haze. A tester's video showed all the fire spouts in
+Dragon Roost Cavern invisible: the column of `d_a_obj_flame` (the fire jet) is the simple effect 0xC06B, and the game
+puts every simple effect with id bit 0x4000 in group 4 (`dPa_control_c`, 025A7BB8 and 025A7D24). About 18 other places
+in the game also set effects into group 4, and all of them were hidden too. Now group 4 is drawn in play. During
+dialogue and cutscenes the whole group is still skipped, as before (it bent the dialogue's text), so a fire jet's
+column isn't shown while a dialogue box is open.
 
 Not yet measured: the frame rate in Dragon Roost with it on and off.
+
+**Correction (2026-11-26): 0xC06B is not the fire, and group 4 was never what hid it.** 0xC06B is
+`ID_AK_SP_O_FIREHOLEKAGEROU`, the fire hole's heat shimmer (`d_a_obj_flame.cpp`). The flames are the actor's model,
+`Yfire_00`, drawn in the effect list (gameInfo + 0x5D80) with 11 pixel shaders (0025A61F..0025AE2F in the USA build),
+plus its particles 0x805A/0x805B. The stream stayed invisible in the headset after the change above; desktop and
+desktop stereo showed it.
+
+**The cause: forced anisotropic filtering in VR.** VR forces 16x anisotropic filtering (`anisoVR`, on by default;
+flat `aniso` off). The fire's shader multiplies three flame masks (two of them BC4/BC5) by the material's alpha and
+discards anything under 0.608; with 16x the sampled masks came out under the cut-off at every pixel. The draws went
+out with every input correct (captured per draw in the headset: textures, colours, texture-scroll matrices, alpha
+reference, matrices) and passed the depth test (also checked with it off), but drew nothing. With `WWHD_ANISO=0` the
+flames were back. **Fix:** an alpha-tested draw (SX_ALPHA_TEST_CONTROL enabled, not "always") gets no forced
+anisotropy and keeps the game's own filtering, the one its cut-off was made for (`gfx/artistic_mips.h`
+`no_forced_aniso`, used in `vulkan/draw.cpp` `resolve_sampler`; `artistic_mips_test`). Every other draw keeps 16x.
+**Confirmed in the headset** (2026-11-26, the owner, with `anisoVR=1`): the fire stream shows.
+
+Ruled out on the way, for anyone looking at an effect that is drawn but not seen in VR: heat haze and the shimmer, the
+particle groups and their joining, bloom, frame interpolation of material animations, the sky's depth, submitted vs.
+late-read uniform blocks, the depth test, the scene threads, the two-eye renderer and eye frustum (desktop stereo),
+first person, the screen effects, texture packs, the eye picture's shape, draw batching and order, artistic mips,
+DLSS, the upscaler and frame synthesis. The texture sampler state (anisotropy, LOD) is not a shader input: check it
+early for an alpha-tested effect.
 
 ## Depth of field (2026-11-06)
 

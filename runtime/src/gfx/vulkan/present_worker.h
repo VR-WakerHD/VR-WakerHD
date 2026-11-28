@@ -8,6 +8,8 @@
 #include <thread>
 #include <utility>
 
+#include "platform/host.h"
+
 namespace gfxvk {
 // One outstanding operation, including an unconsumed result. The operation
 // never runs under the mailbox mutex; polling cannot wait for the operation.
@@ -46,6 +48,7 @@ template<class Result> class PresentWorker {
     return result;
   }
   void run() {
+    host::set_thread_name("Vulkan present");  // (2026-11-27: not the render thread's name it inherits)
     std::unique_lock lock(mutex_);
     for(;;) {
       changed_.wait(lock,[this] { return stopping_ || bool(task_); });

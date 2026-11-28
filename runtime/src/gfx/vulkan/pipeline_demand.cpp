@@ -1,4 +1,5 @@
 #include "pipeline_demand.h"
+#include "pending_cause.h"
 #include "stutter_trace.h"
 #include "worker_metrics.h"
 #include "platform/host.h"
@@ -261,6 +262,7 @@ PipelineBuildResult build_pipeline_async(const GraphicsPipelineState& state,
     const std::function<void(GraphicsPipelineState&)>& prepare) {
   std::exception_ptr presentationError;
   uint64_t admissionStarted = 0;
+  pending_cause() = {kind ? kind : "a pipeline", key};  // (the repeat's log: what it waits for)
   for (;;) {
     if (auto ticket = begin_pipeline_async(state, frame, key, kind, prepare)) {
       if (admissionStarted) {

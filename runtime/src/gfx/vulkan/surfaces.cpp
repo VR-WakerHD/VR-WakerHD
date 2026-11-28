@@ -1236,6 +1236,31 @@ void run_pending_eye_repairs() {
     }
 #endif
 }
+// (create_eye_pair) the next create_surface_image on this thread makes its image with both eyes' layers
+static thread_local bool t_pairImage = false;
+// (2026-11-27) a private image both eyes share (the hands layer's colour and Link's own depth): eye 0's with two layers,
+// eye 1 given its layer 1 (link_eye1_layers), so draws into them can be drawn once for both eyes. Before, each eye had
+// an image of its own: every one of Link's draws drawn twice, eye 1's held and flushed before the next two-eye draw (a
+// Quest 3S log: 36 of his draws a frame, 5 flushes, mv-setup 4 to 13 us a draw against 0.7 to 2.2 in third person).
+// Both surfaces are filled in as for create_surface_image (private: no address, eye 255). False: multiview
+// targets off or no stereo: each eye made an image of its own, as before
+bool create_eye_pair(Surface* eye0, Surface* eye1, VkExtent3D extent) {
+    const bool pair = multiview_targets() && stereo::frame.mode != stereo::Off;
+    t_pairImage = pair;
+    try { create_surface_image(eye0, false, extent); } catch (...) { t_pairImage = false; throw; }
+    t_pairImage = false;
+    if (!pair || eye0->imageLayers != 2 * eye0->arrayLayers) {
+        create_surface_image(eye1, false, extent);
+        return false;
+    }
+    // what create_surface_image sets before the image, as eye 0's (the same size, format and kind)
+    eye1->imageType = eye0->imageType; eye1->arrayLayers = eye0->arrayLayers; eye1->viewType = eye0->viewType;
+    eye1->scale = eye0->scale; eye1->dyn = eye0->dyn; eye1->ax = eye0->ax; eye1->ay = eye0->ay;
+    eye1->extent = eye0->extent; eye1->sx = eye0->sx; eye1->sy = eye0->sy; eye1->aspect = eye0->aspect;
+    eye1->bcDecoded = eye0->bcDecoded; eye1->fmt = eye0->fmt; eye1->linearFiltering = eye0->linearFiltering;
+    link_eye1_layers(eye1, eye0);
+    return true;
+}
 // eye 1's new render target: eye 0's matching one's spare layers, if it has them (else its own image, as before)
 static bool attach_eye1_layers(Surface* s) {
     static const bool noAttach = switches::env_on("WWHD_VK_MULTIVIEW_NO_ATTACH");  // (diagnostics: two-eye images, unshared)
@@ -1311,7 +1336,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
     // (docs/VR_MULTIVIEW.md, stage M2b) eye 1's render target: the second layers of eye 0's matching target's image
     s->usage=usage;
     if(forRendering&&attach_eye1_layers(s))return;
-    const bool twoEyes=forRendering&&two_eye_target(s);
+    const bool twoEyes=(forRendering&&two_eye_target(s))||(t_pairImage&&s->imageType==VK_IMAGE_TYPE_2D);  // (create_eye_pair: eye 0's)
     VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     // (2026-11-11) not VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: every view of a surface's image is in its own format
     // (fmt.pixel; aliases in another format are surfaces of their own, copied across). A mutable image without a

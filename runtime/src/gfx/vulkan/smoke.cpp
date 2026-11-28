@@ -1,3 +1,10 @@
+#ifdef WWHD_VR
+#include "vr_handheld_draw.h"
+#include "vr_god_hands_draw.h"
+#include "vr_laser_draw.h"
+#include "vr/vr_laser.h"
+#include "mods/content.h"
+#endif
 #include "vr_vulkan.h"
 #include "record_worker.h"
 #include "pass.h"
@@ -1702,6 +1709,255 @@ int renderer_smoke_test() {
    command_buffer();flush();return 0;
   }
   mem::init();
+#ifdef WWHD_VR
+  if(std::getenv("WWHD_VK_HANDHELD_SMOKE")) {
+   // (the handheld GamePad's shaders) and, drawn with its own pipeline, which side the eye sees (2026-11-21, a tester:
+   // the design on the back, a plain brown tablet in the hand, the menu never on it): the device square to the eye,
+   // 35 cm ahead, its screen showing a green picture. Facing the eye, the middle pixel must be the screen's green;
+   // turned round, the back (no green)
+   if(int r=vr_handheld_draw::smoke())return r;
+   if(R.renderPasses)return 0;
+   const uint32_t W=640,H=400;
+   Image screen(64,64,0x1a),target(W,H,0x1a);
+   const float green[4]={0,1,0,1},magenta[4]={1,0,1,1};
+   clear_image(screen.s,green);
+   auto centre=[&](bool turned,uint8_t px[4]) {
+    clear_image(target.s,magenta);
+    transition_image(&target.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vr::xr::EyeView eye;eye.fov={-0.7854f,0.7854f,0.7854f,-0.7854f};
+    vr::handheld::View dev;dev.visible=true;dev.held=true;dev.pose.position={0,0,-0.35f};
+    if(turned)dev.pose.orientation=vr::axis_angle({0,1,0},3.14159265f);
+    const bool drawn=vr_handheld_draw::draw(command_buffer(),target.s.image,VK_FORMAT_R8G8B8A8_UNORM,{W,H},eye,dev,&screen.s,{64,64});
+    mark_gpu_written(&target.s);
+    const auto img=read_image(target.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    memcpy(px,&img[(size_t(H/2)*W+W/2)*4],4);
+    return drawn;
+   };
+   uint8_t f[4],b[4];
+   const bool df=centre(false,f),db=centre(true,b);
+   auto is_green=[](const uint8_t* p){return p[1]>200&&p[0]<60&&p[2]<60;};
+   auto is_magenta=[](const uint8_t* p){return p[0]>200&&p[2]>200&&p[1]<60;};
+   const bool ok=df&&db&&is_green(f)&&!is_green(b)&&!is_magenta(b);
+   LOG("[renderer smoke] %s: handheld GamePad facing: front %d,%d,%d (want the screen's green), back %d,%d,%d (want the device's back)%s",
+       ok?"PASS":"FAIL",f[0],f[1],f[2],b[0],b[1],b[2],df&&db?"":" (not drawn)");
+   // the desktop window's way (draw_in, vrvk::handheld_into_window): the device into a part of a larger picture must be
+   // the same picture as drawn alone at that part's size, and nothing drawn outside what the scissor allows
+   bool partOk=false;
+   {
+    const uint32_t PW=320,PH=200,BX=200,BY=120;
+    Image alone(PW,PH,0x1a),big(W,H,0x1a);
+    vr::xr::EyeView eye;eye.fov={-0.7854f,0.7854f,0.7854f,-0.7854f};
+    vr::handheld::View dev;dev.visible=true;dev.held=true;dev.pose.position={0,0,-0.35f};
+    clear_image(alone.s,magenta);
+    transition_image(&alone.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const bool d1=vr_handheld_draw::draw(command_buffer(),alone.s.image,VK_FORMAT_R8G8B8A8_UNORM,{PW,PH},eye,dev,&screen.s,{64,64});
+    mark_gpu_written(&alone.s);
+    const auto a=read_image(alone.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    auto into_big=[&](VkRect2D sc) {
+     clear_image(big.s,magenta);
+     transition_image(&big.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+     const VkViewport vp{float(BX),float(BY),float(PW),float(PH),0,1};
+     const bool d=vr_handheld_draw::draw_in(command_buffer(),big.s.image,VK_FORMAT_R8G8B8A8_UNORM,{W,H},vp,sc,eye,dev,&screen.s,{64,64});
+     mark_gpu_written(&big.s);
+     return std::make_pair(d,read_image(big.s,VK_IMAGE_ASPECT_COLOR_BIT,4));
+    };
+    const auto [d2,bw]=into_big(VkRect2D{{0,0},{W,H}});
+    size_t differ=0,outside=0,drawnPx=0;
+    for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+     const uint8_t* p=&bw[(size_t(y)*W+x)*4];
+     const bool in=x>=BX&&x<BX+PW&&y>=BY&&y<BY+PH;
+     if(!in){if(!is_magenta(p))++outside;continue;}
+     const uint8_t* q=&a[(size_t(y-BY)*PW+(x-BX))*4];
+     if(!is_magenta(q))++drawnPx;
+     for(int k=0;k<3;++k)if(std::abs(int(p[k])-int(q[k]))>3){++differ;break;}
+    }
+    // the scissor: only the part's left half allowed
+    const auto [d3,bh]=into_big(VkRect2D{{int32_t(BX),int32_t(BY)},{PW/2,PH}});
+    size_t leaked=0;
+    for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+     const bool allowed=x>=BX&&x<BX+PW/2&&y>=BY&&y<BY+PH;
+     if(!allowed&&!is_magenta(&bh[(size_t(y)*W+x)*4]))++leaked;
+    }
+    partOk=d1&&d2&&d3&&drawnPx>1000&&differ==0&&outside==0&&leaked==0;
+    LOG("[renderer smoke] %s: handheld GamePad into a part of a larger picture: %zu pixels of the device, %zu differ from it "
+        "drawn alone, %zu drawn outside the part, %zu outside the scissor",partOk?"PASS":"FAIL",drawnPx,differ,outside,leaked);
+   }
+   // (2026-11-26) the rays into the desktop window (vr_laser_draw::draw_in, vrvk::handheld_into_window): a ray's dot and
+   // beam into a part of a larger picture the same as drawn alone at that size, nothing outside the part or the scissor.
+   // (Its pipeline is made on a worker thread: drawn once it is there, as in play)
+   bool raysOk=false;
+   {
+    const uint32_t PW=320,PH=200,BX=200,BY=120;
+    Image alone(PW,PH,0x1a),big(W,H,0x1a);
+    vr::xr::EyeView eye;eye.fov={-0.7854f,0.7854f,0.7854f,-0.7854f};
+    vr_laser_draw::Quad q[2];
+    q[0].pose.position={0,0,-0.35f};q[0].width=q[0].height=0.1f;
+    q[0].x=vr::kGlowValidRect.x,q[0].y=vr::kGlowValidRect.y,q[0].w=vr::kGlowValidRect.w,q[0].h=vr::kGlowValidRect.h;
+    q[1].pose.position={0.05f,0.02f,-0.4f};q[1].width=0.07f;q[1].height=0.2f;
+    q[1].x=vr::kGlowBeamRect.x,q[1].y=vr::kGlowBeamRect.y,q[1].w=vr::kGlowBeamRect.w,q[1].h=vr::kGlowBeamRect.h;
+    auto into=[&](Image& im,uint32_t w,uint32_t h,VkViewport vp,VkRect2D sc) {
+     bool d=false;
+     std::vector<uint8_t> px;
+     for(int tries=0;tries<200&&!d;++tries) {
+      clear_image(im.s,magenta);
+      transition_image(&im.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      d=vr_laser_draw::draw_in(command_buffer(),im.s.image,im.s.view,VK_FORMAT_R8G8B8A8_UNORM,{w,h},vp,sc,eye,q,2);
+      mark_gpu_written(&im.s);
+      px=read_image(im.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+      if(!d)std::this_thread::sleep_for(std::chrono::milliseconds(25));
+     }
+     return std::make_pair(d,px);
+    };
+    const auto [d1,a]=into(alone,PW,PH,VkViewport{0,0,float(PW),float(PH),0,1},VkRect2D{{0,0},{PW,PH}});
+    const VkViewport vp{float(BX),float(BY),float(PW),float(PH),0,1};
+    const auto [d2,bw]=into(big,W,H,vp,VkRect2D{{0,0},{W,H}});
+    size_t differ=0,outside=0,drawnPx=0;
+    for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+     const uint8_t* p=&bw[(size_t(y)*W+x)*4];
+     const bool in=x>=BX&&x<BX+PW&&y>=BY&&y<BY+PH;
+     if(!in){if(!is_magenta(p))++outside;continue;}
+     const uint8_t* qq=&a[(size_t(y-BY)*PW+(x-BX))*4];
+     if(!is_magenta(qq))++drawnPx;
+     for(int k=0;k<3;++k)if(std::abs(int(p[k])-int(qq[k]))>3){++differ;break;}
+    }
+    const auto [d3,bh]=into(big,W,H,vp,VkRect2D{{int32_t(BX),int32_t(BY)},{PW/2,PH}});
+    size_t leaked=0;
+    for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+     const bool allowed=x>=BX&&x<BX+PW/2&&y>=BY&&y<BY+PH;
+     if(!allowed&&!is_magenta(&bh[(size_t(y)*W+x)*4]))++leaked;
+    }
+    raysOk=d1&&d2&&d3&&drawnPx>300&&differ==0&&outside==0&&leaked==0;
+    LOG("[renderer smoke] %s: the rays into a part of a larger picture (the desktop window's way): %zu pixels of a dot and a "
+        "beam, %zu differ from them drawn alone, %zu drawn outside the part, %zu outside the scissor%s",raysOk?"PASS":"FAIL",
+        drawnPx,differ,outside,leaked,d1&&d2&&d3?"":" (not drawn: its pipeline not ready)");
+   }
+   partOk=partOk&&raysOk;
+   // WWHD_VK_HANDHELD_DUMP=<file>: the whole front picture as raw RGBA (W x H), once the face's picture is painted
+   if(const char* dump=std::getenv("WWHD_VK_HANDHELD_DUMP")) {
+    for(int i=0;i<40;++i){uint8_t px[4];centre(false,px);std::this_thread::sleep_for(std::chrono::milliseconds(100));}
+    uint8_t px[4];centre(false,px);
+    const auto img=read_image(target.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    if(FILE* fp=fopen(dump,"wb")){fwrite(img.data(),1,img.size(),fp);fclose(fp);LOG("[renderer smoke] handheld GamePad front picture: %s (%ux%u RGBA)",dump,W,H);}
+   }
+   // God Hands (WWHD_TEST_GAME_DIR=<the extracted game>: their shapes come from its files): read, which way their
+   // triangles face (the signed volume: positive when counter-clockwise from outside, as the pipeline now takes as
+   // front), and drawn in front of the eye: pixels changed
+   bool handsOk=true;
+   if(const char* game=std::getenv("WWHD_TEST_GAME_DIR")) {
+    mods::content::set_game_root(game);
+    const vr::god_hands::Mesh* hm=nullptr;
+    for(int i=0;i<150&&!vr::god_hands::meshes(hm);++i)std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // (their shaders compiled on a worker thread first, as in play: prewarm; the draw waits for nothing)
+    vr_god_hands_draw::prewarm();
+    for(int i=0;i<300&&!vr_god_hands_draw::prepared();++i)std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if(!hm){LOG("[renderer smoke] FAIL: Cyclos Hands: Link's hand not read from %s",game);return 1;}
+    double vol[4]={};
+    for(int k=0;k<4;++k)for(const auto& t:hm[k].tris) {
+     const vr::Vec3 a=hm[k].p[t[0]],b=hm[k].p[t[1]],c=hm[k].p[t[2]];
+     vol[k]+=double(vr::dot(a,vr::cross(b,c)))/6.0;
+    }
+    Image hands(W,H,0x1a);
+    clear_image(hands.s,magenta);
+    transition_image(&hands.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vr::xr::EyeView eye;eye.fov={-0.7854f,0.7854f,0.7854f,-0.7854f};
+    vr::god_hands::View gv;gv.visible=true;gv.opacity=0.6f;gv.scale=vr::god_hands::model_scale({});
+    for(int h=0;h<2;++h) {
+     vr::Pose grip;grip.position={h?0.12f:-0.12f,0,-0.35f};
+     gv.shown[h]=true;gv.pose[h]=vr::god_hands::hand_pose(grip,h?1:-1,{});
+    }
+    const bool drawn=vr_god_hands_draw::draw(command_buffer(),hands.s.image,VK_FORMAT_R8G8B8A8_UNORM,{W,H},eye,gv);
+    mark_gpu_written(&hands.s);
+    const auto img=read_image(hands.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+    size_t changed=0;
+    for(size_t i=0;i<img.size();i+=4)if(!is_magenta(&img[i]))++changed;
+    handsOk=drawn&&changed>2000&&vol[0]>0&&vol[1]>0&&vol[2]>0&&vol[3]>0;
+    LOG("[renderer smoke] %s: Cyclos Hands: read (%zu, %zu, %zu, %zu triangles), signed volumes %.1f %.1f %.1f %.1f (want all "
+        "positive: outward, counter-clockwise), drawn %d: %zu pixels changed",handsOk?"PASS":"FAIL",hm[0].tris.size(),
+        hm[1].tris.size(),hm[2].tris.size(),hm[3].tris.size(),vol[0],vol[1],vol[2],vol[3],int(drawn),changed);
+    if(const char* dump=std::getenv("WWHD_VK_GODHANDS_DUMP"))
+     if(FILE* fp=fopen(dump,"wb")){fwrite(img.data(),1,img.size(),fp);fclose(fp);}
+    // the desktop window's way (draw_in, vrvk::handheld_into_window, 2026-11-26): the hands into a part of a larger
+    // picture the same as drawn alone at that part's size, nothing outside the part or the scissor
+    {
+     const uint32_t PW=320,PH=200,BX=200,BY=120;
+     Image alone(PW,PH,0x1a),big(W,H,0x1a);
+     clear_image(alone.s,magenta);
+     transition_image(&alone.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+     const bool d1=vr_god_hands_draw::draw(command_buffer(),alone.s.image,VK_FORMAT_R8G8B8A8_UNORM,{PW,PH},eye,gv);
+     mark_gpu_written(&alone.s);
+     const auto a=read_image(alone.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+     auto into_big=[&](VkRect2D sc) {
+      clear_image(big.s,magenta);
+      transition_image(&big.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      const VkViewport vp{float(BX),float(BY),float(PW),float(PH),0,1};
+      const bool d=vr_god_hands_draw::draw_in(command_buffer(),big.s.image,VK_FORMAT_R8G8B8A8_UNORM,{W,H},vp,sc,eye,gv);
+      mark_gpu_written(&big.s);
+      return std::make_pair(d,read_image(big.s,VK_IMAGE_ASPECT_COLOR_BIT,4));
+     };
+     const auto [d2,bw]=into_big(VkRect2D{{0,0},{W,H}});
+     size_t differ=0,outside=0,drawnPx=0;
+     for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+      const uint8_t* p=&bw[(size_t(y)*W+x)*4];
+      const bool in=x>=BX&&x<BX+PW&&y>=BY&&y<BY+PH;
+      if(!in){if(!is_magenta(p))++outside;continue;}
+      const uint8_t* q=&a[(size_t(y-BY)*PW+(x-BX))*4];
+      if(!is_magenta(q))++drawnPx;
+      for(int k=0;k<3;++k)if(std::abs(int(p[k])-int(q[k]))>3){++differ;break;}
+     }
+     const auto [d3,bh]=into_big(VkRect2D{{int32_t(BX),int32_t(BY)},{PW/2,PH}});
+     size_t leaked=0;
+     for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x) {
+      const bool allowed=x>=BX&&x<BX+PW/2&&y>=BY&&y<BY+PH;
+      if(!allowed&&!is_magenta(&bh[(size_t(y)*W+x)*4]))++leaked;
+     }
+     const bool partOk=d1&&d2&&d3&&drawnPx>300&&differ==0&&outside==0&&leaked==0;
+     LOG("[renderer smoke] %s: Cyclos Hands into a part of a larger picture: %zu pixels of the hands, %zu differ from them "
+         "drawn alone, %zu drawn outside the part, %zu outside the scissor",partOk?"PASS":"FAIL",drawnPx,differ,outside,leaked);
+     handsOk=handsOk&&partOk;
+    }
+    // (the touch audit, 2026-11-22) the touching hand's shape in the device's depth: Link's open hand 10 cm in front of
+    // the device hides it there (the background shows: in play his finger, drawn in the picture before the device),
+    // nothing else changes; the same hand 10 cm behind the device (his holding hand's place) changes nothing
+    auto device_with=[&](bool proxy,float z,bool hole) {
+     clear_image(target.s,magenta);
+     transition_image(&target.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+     vr::handheld::View dev;dev.visible=true;dev.held=true;dev.pose.position={0,0,-0.35f};
+     dev.proxy=proxy;dev.proxySide=1;
+     vr::Pose grip;grip.position={0.03f,-0.02f,z};
+     const vr::Pose hp=vr::god_hands::link_hand_pose(grip,1);
+     const vr::Vec3 ax=vr::rotate(hp.orientation,{0.01f,0,0}),ay=vr::rotate(hp.orientation,{0,0.01f,0}),az=vr::rotate(hp.orientation,{0,0,0.01f});
+     const float hm[16]={ax.x,ax.y,ax.z,0,ay.x,ay.y,ay.z,0,az.x,az.y,az.z,0,hp.position.x,hp.position.y,hp.position.z,1};
+     vr::handheld::set_drawn_hand(1,hm);  // (as frame_correct gives it: his hand joint as drawn)
+     const bool d=vr_handheld_draw::draw(command_buffer(),target.s.image,VK_FORMAT_R8G8B8A8_UNORM,{W,H},eye,dev,&screen.s,{64,64},hole);
+     mark_gpu_written(&target.s);
+     return std::make_pair(d,read_image(target.s,VK_IMAGE_ASPECT_COLOR_BIT,4));
+    };
+    const auto [dPlain,plain]=device_with(false,-0.25f,true);
+    const auto [dFront,front]=device_with(true,-0.25f,true);
+    const auto [dBehind,behind]=device_with(true,-0.45f,true);
+    const auto [dOff,off]=device_with(true,-0.25f,false);
+    size_t holePx=0,otherFront=0,diffBehind=0,diffOff=0,devicePx=0;
+    for(size_t i=0;i<plain.size();i+=4) {
+     const bool dev=!is_magenta(&plain[i]);
+     devicePx+=dev;
+     if(dev&&is_magenta(&front[i]))++holePx;
+     else if(memcmp(&plain[i],&front[i],3))++otherFront;
+     if(memcmp(&plain[i],&behind[i],3))++diffBehind;
+     if(memcmp(&plain[i],&off[i],3))++diffOff;
+    }
+    (void)vr_handheld_draw::take_stats();  // (the first passes made the pipelines: the steady cost measured after)
+    for(int i=0;i<20;++i)device_with(true,-0.25f,true);
+    const auto st=vr_handheld_draw::take_stats();
+    const bool holeOk=dPlain&&dFront&&dBehind&&dOff&&devicePx>5000&&holePx>500&&otherFront==0&&diffBehind==0&&diffOff==0;
+    LOG("[renderer smoke] %s: handheld GamePad and the touching hand's depth: device %zu pixels; the hand in front hides %zu "
+        "of them (%zu others changed, want 0); the hand behind changes %zu (want 0); the hole off changes %zu (want 0); "
+        "then %u passes, %u with the hand: %.1f us a pass recording (steady)",holeOk?"PASS":"FAIL",devicePx,holePx,otherFront,diffBehind,
+        diffOff,st.passes,st.holes,st.passes?st.recordUs/st.passes:0.0);
+    handsOk=handsOk&&holeOk;
+   }
+   return ok&&partOk&&handsOk?0:1;
+  }
+#endif
   if(std::getenv("WWHD_VK_MIP_ORDER_SMOKE")) {
    set_res_scale(1);latch_res_scale();sampled_mip_order_check();sampled_mip_order_check(true);
    LOG("[renderer smoke] PASS: production rendered-mip texture ordering");return 0;

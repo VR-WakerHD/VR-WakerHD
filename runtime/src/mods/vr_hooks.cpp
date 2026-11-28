@@ -577,11 +577,56 @@ extern "C" void hook_020C0E04(Cpu* c) {
 }
 
 // dPa_control_c::draw(this, info, group) (025A83AC): in VR the 2D particle groups are not drawn (vr_ui.h
-// draws_particle_group: the HUD's sparkles floated in the view as stars), nor the heat haze while dialogue or a
-// cutscene is shown (it bent the text)
+// draws_particle_group: the HUD's sparkles floated in the view as stars), nor the projection group while dialogue or a
+// cutscene is shown (it bent the text). With Disable heat haze, only the haze's own emitters are left out of the
+// world's groups: each is marked "stop draw" (JPABaseEmitter +0x254 bit 0x4, which JPAEmitterManager::draw 02821C28
+// skips) for this draw only, found in the group's emitter list (manager +0x50 + 12 * group; a link: +0 emitter, +0xC next)
+#ifdef WWHD_VR
+namespace vr::ui {
+namespace {
+HazeEmitters g_haze;
+}
+void particle_emitter_made(uint32_t emitter, uint16_t id) {
+    g_haze.made(emitter, id);
+    static int logged = 0;
+    if (heat_haze_effect(id) && emitter && logged < 20) {
+        ++logged;
+        LOG("[vr] heat haze: effect 0x%04X made (emitter %08X): left out while Disable heat haze is on, the rest of its "
+            "draw group drawn", id, emitter);
+    }
+}
+}  // namespace vr::ui
+#endif
 extern "C" void hook_025A83AC(Cpu* c) {
 #ifdef WWHD_VR
-    if (!vr::ui::draws_particle_group(c->r[5], vr::ui::state())) return;
+    const uint32_t group = c->r[5];
+    const vr::ui::State s = vr::ui::state();
+    if (!vr::ui::draws_particle_group(group, s)) return;
+    if (vr::ui::hides_heat_haze(s) && group < 7 && vr::ui::g_haze.count) {
+        constexpr uint32_t kManager = 0x1047B2D4, kGroupLists = 0x50, kNext = 0xC, kStatus = 0x254, kStopDraw = 4;
+        const uint32_t manager = ld32(GD(kManager));
+        uint32_t hidden[vr::ui::HazeEmitters::kMax];
+        int n = 0;
+        if (manager)
+            for (uint32_t link = ld32(manager + kGroupLists + 12 * group), k = 0; link && k < 4096; link = ld32(link + kNext), ++k) {
+                const uint32_t e = ld32(link);
+                if (!e || !vr::ui::g_haze.has(e)) continue;
+                const uint32_t st = ld32(e + kStatus);
+                if (st & kStopDraw) continue;  // (not drawn already: left as the game set it)
+                if (n == vr::ui::HazeEmitters::kMax) break;
+                st32(e + kStatus, st | kStopDraw);
+                hidden[n++] = e;
+            }
+        f_025A83AC_orig(c);
+        for (int i = 0; i < n; ++i) st32(hidden[i] + kStatus, ld32(hidden[i] + kStatus) & ~kStopDraw);
+        static bool logged = false;
+        if (n && !logged) {
+            logged = true;
+            LOG("[vr] heat haze: %d of its emitters left out of particle group %u's draw (the group's other effects, the "
+                "fire jets' columns among them, drawn)", n, group);
+        }
+        return;
+    }
 #endif
     f_025A83AC_orig(c);
 }

@@ -90,6 +90,11 @@ void startup(int argc,char** argv,bool fixed_build){
         auto exe=selected();if(exe.empty())return;
         auto current=fs::path(host::exe_dir())/fs::path(argv[0]).filename();
         if(fs::exists(current)&&fs::equivalent(current,exe))return;
+        // (2026-11-25: a Windows build made after a git pull ran the tablet's old badge) setup keeps a copy of the
+        // installed executable as the active cached build (code_mods.py remember_installed); a newer executable built
+        // or installed over it since would restart into that older copy, its older renderer with it. The cached build
+        // is used only when it is not older than the executable starting
+        if(fs::exists(current)&&fs::last_write_time(current)>fs::last_write_time(exe))return;
         std::string error;if(!replace(exe.string(),error))fprintf(stderr,"[code mods] %s; retaining previous build\n",error.c_str());
     }catch(const std::exception& e){fprintf(stderr,"[code mods] %s; retaining previous build\n",e.what());}
 }

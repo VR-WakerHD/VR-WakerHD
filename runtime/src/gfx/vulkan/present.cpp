@@ -22,6 +22,7 @@
 #include "mods/climb.h"
 #ifdef WWHD_VR
 #include "../../vr/vr.h"  // (vr::desktop_view: the desktop window's VR View)
+#include "vr_vulkan.h"     // (vrvk::handheld_into_window: the handheld GamePad in the desktop window)
 #endif
 #include "mods/mods.h"  // MoveHud: the run/swim boost's bar (draw_mod_overlay)
 #include "overlay/guest_hud.h"
@@ -1069,6 +1070,22 @@ bool draw_present_screen(Screen& screen,uint32_t imageIndex) {
  }
  compose(screen.images.at(imageIndex),found->second.views.at(imageIndex),screen.layouts.at(imageIndex),screen.swapExtent,screen.swapFormat,
          quads,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,filter,fxaa_enabled(),overlay,&screen.imageUses.at(imageIndex),screen.hdrOutput);
+#ifdef WWHD_VR
+ // XR: the handheld GamePad and the Cyclos Hands over each eye picture the window shows (vr_vulkan.cpp handheld_into_window; not over the
+ // other eye's blended overlap of the dominant views, nor in HDR output)
+ if(&screen==&R.tv&&stereo::frame.mode==stereo::XR&&!screen.hdrOutput) {
+  std::vector<vrvk::WindowEyePart> parts;
+  for(const auto& q:quads) {
+   const int eye=q.image&&q.image==screen.scan.get()?0:q.image&&q.image==stereoRight.scan.get()?1:-1;
+   if(eye<0||q.solid||q.alpha<0.999f)continue;
+   const gfx::Box c=q.clipped?q.clip:q.box;
+   parts.push_back({eye,q.box.x,q.box.y,q.box.w,q.box.h,c.x,c.y,c.w,c.h});
+  }
+  if(!parts.empty()&&screen.layouts.at(imageIndex)==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+   vrvk::handheld_into_window(command_buffer(),screen.images.at(imageIndex),found->second.views.at(imageIndex),
+                              screen.swapFormat,screen.swapExtent,parts.data(),int(parts.size()));
+ }
+#endif
  return true;
 }
 

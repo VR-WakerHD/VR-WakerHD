@@ -69,6 +69,10 @@
 #include "vr_item_wheel_draw.h"
 #include "vr_wrist_hud.h"
 #include "vr_laser.h"
+#include "vr_handheld.h"
+#include "vr_god_hands.h"
+namespace gfxvk::vr_god_hands_draw { void prewarm(); }  // (the God Hands' shaders compiled ahead, on a worker thread)
+namespace gfxvk::vr_handheld_draw { void want_prewarm(); }  // (the handheld GamePad made ahead of its first pull-out)
 #include "vr_test_env.h"
 #include "vr_bow.h"
 #include "vr_sail_view.h"
@@ -205,7 +209,15 @@ ViewCycle g_view{g_thirdPerson.load() ? ViewMode::ThirdPerson : ViewMode::FirstP
 // a Baba Bud's third-person view (vr_bud_view.h): switched there from first person, switched back here (under g_mutex)
 BudView g_budView;
 std::atomic<bool> g_boatView{false};  // (one of the boat's views: the Red Lion's or Free Roam; the UI's reads: vr_ui.cpp)
-std::atomic<bool> g_freeRoamView{false};  // (the Free Roam Camera: Link not drawn, link_hidden; read by his draw's hook)
+std::atomic<bool> g_freeRoamView{false};
+// (the God Hands, docs/VR_GOD_HANDS_PLAN.md stage 4) Link held in a God Hand, or just thrown from one: he is off the
+// boat, but sailing's views (the Free Roam Camera) carry on as if he rode it until he lands (riding_ship, sail_state)
+std::atomic<bool> g_ghLinkSession{false};  // (the Free Roam Camera: Link not drawn, link_hidden; read by his draw's hook)
+// (pad read, under g_mutex) the God Hands on or off in the Free Roam Camera: both grips together (vr_god_hands.h
+// Toggle), off on entering it. Off, Link isn't drawn there either (g_ghLinkHidden, read by his draw's hook: link_hidden)
+god_hands::Toggle g_ghToggle;
+std::atomic<bool> g_ghOn{false};
+std::atomic<bool> g_ghLinkHidden{false};
 // (pad read, under g_mutex) the right stick aims an item in one of the boat's views: the Free Roam Camera's slide and
 // the neck view's turn wait meanwhile (CameraOverride)
 bool g_boatAimStick = false;
@@ -508,6 +520,8 @@ uint32_t g_shoulderLink = 0;  // smoothed: the elbow never pops to another side 
 // frame on its wrist at the last two logic steps (drawn blended between them, like his model)
 Pose g_passHead;
 bool g_passHeadValid = false;
+Pose g_passXrHead;  // (that pass's head in the tracking space: Link's drawn hands into it, frame_correct)
+std::atomic<bool> g_hhWantsHands{false};  // the handheld GamePad out in first person: his drawn hands wanted (frame_correct)
 // the aiming laser (update_laser, below): set every pass with that pass's controllers and mapping; the pad reads set it
 // only when no pass has for 100 ms
 std::chrono::steady_clock::time_point g_laserPassAt{};
@@ -679,7 +693,9 @@ constexpr float kArrowLength = 2.0f * kArrowMiddle;  // game units, nock to head
 // (Z -0.27). Before: through the bow hand's joint, the bow model's own origin (setItemModel: the bow's base matrix is the
 // hand's), on the string behind the grip ("placed behind the bow"). (Raised to Y 7.23 and 9.23 after "too low on the
 // bow": it was the arrow's angle, not its height; back here, asked for)
-constexpr float kBowRest[3] = {5.8f, 4.82f, -0.27f};
+// (2026-11-25, the owner's own place, found with F1 sliders and made the default: "make that the new default location
+// for the arrow") 6 units down the bow from there, Y 4.82 -> -1.18, along it and beside the grip as before
+constexpr float kBowRest[3] = {5.8f, -1.18f, -0.27f};
 // the rest as drawn, in the bow hand's frame (each pass the bow is drawn: frame_correct_pose), for the arrow's line
 struct BowRest { bool valid = false; Vec3 inHand, axisInHand, sideInHand; } g_bowRest;
 // (2026-11-15) beside the grip, not through it ("it looks like its going through the bow"): at the rest's height the grip
@@ -1227,6 +1243,128 @@ bool g_menuClickHeld = false;  // (the click is held: one toggle per press)
 // menu at all, as far as the player could tell. One click opens it, one closes it, as before)
 float g_gripMax[2] = {};  // the grips' highest values (input summary)
 GripLatch g_gripLatch[2];  // each physical controller's grip closing its Link hand (docs/VR_CONTROLS.md)
+// the handheld GamePad (vr_handheld.h, docs/VR_HANDHELD_GAMEPAD.md): its holster and touch screen, run each pad read
+// (update_handheld). The hand holding it gives the device its grip and trigger: the rest of VR sees them released
+// (sync_input_locked). Its own view of each grip and trigger, before that (physical hands)
+handheld::Holster g_hh;
+handheld::Touch g_hhTouch;
+handheld::PoseSmoother g_hhSmooth;
+GripLatch g_hhGrip[2];
+bool g_hhTrigger[2] = {}, g_hhTriggerWas[2] = {};
+// each controller's own grip pose this read, before the holding hand's is turned onto the device (sync_input_locked):
+// the device is placed from the real controller. Once out, the device is held rigidly at the turn it came out at
+// (g_hhAttach, vr_handheld.h attached_pose): only the hand moves or turns it, never the head
+Pose g_hhRealGrip[2];
+// each hand in the GamePad's own grab zones now (the body both sides, the seated lap: handheld::in_grab_zone, as the
+// holster judges it; update_handheld). The Cyclos Hands' ray and slap leave such a hand out (god_hands_boat)
+std::atomic<bool> g_hhInZone[2] = {false, false};
+Quat g_hhAttach;
+bool g_hhAttached = false;
+// God Hands in third person (on foot and on the boat): off from 2026-11-22 for the crash after a grab there; its cause
+// found and fixed 2026-11-23 (the boat's turn read with no boat, guest 0x32A, now only with a boat); on again (the owner,
+// 2026-11-23: "god hands don't turn on on 3rd person view L + R grip should toggle them on but it doesnt"); off again
+// in every third-person view (the owner, 2026-11-23: "now turn off god hands in all 3rd person views again"), after a
+// clean headset run there (3 grabs and throws on foot, no crash). The boat's Free Roam Camera keeps them
+constexpr bool kGhThirdPerson = false;
+constexpr float kLinkSpaceEase = 0.25f;  // (s) the device easing between Link's hand space and the controllers'
+constexpr float kDrawnHandAge = 0.1f;    // (s) Link's drawn hand taken for the touch and its shape up to this old
+// (diagnostics, the touch audit 2026-11-22: the logs had each touch's down and its reason for letting go, nothing of a
+// miss) each touch when it is let go: where it went down and came up, how long, how far the finger went past the
+// press depth, how far it slid, how fast it came in; a finger that hovered close over the screen and never touched (a
+// near miss); one that reached the screen from its side or from behind (not taken); a summary every 10 s
+void touch_log(const handheld::TouchEvent& te, const handheld::TouchInput& ti, const handheld::HandheldConfig& hc, float dt, float k) {
+    struct Touch {
+        bool on = false;
+        float t = 0, minZ = 1, path = 0, lastU = 0, lastV = 0, downU = 0, downV = 0, inSpeed = 0;
+    };
+    struct Hover {
+        bool on = false;
+        float t = 0, minZ = 1, u = 0, v = 0;
+    };
+    static Touch tl;
+    static Hover hv;
+    static float lastZ = 1;
+    static bool lastOver = false, sideWas = false;
+    static int touches = 0, misses = 0, sides = 0;
+    static double heldSum = 0;
+    static auto since = std::chrono::steady_clock::now();
+    const float press = (hc.touchContact + hc.fingerRadius) * hc.touchSensitivity;
+    const float z = te.distance;
+    if (!ti.active || !ti.tracked) {
+        tl = {}, hv = {};
+        lastZ = 1, lastOver = false, sideWas = false;
+        return;
+    }
+    if (te.down) {
+        tl = {};
+        tl.on = true;
+        tl.minZ = z;
+        tl.downU = tl.lastU = te.u, tl.downV = tl.lastV = te.v;
+        tl.inSpeed = dt > 0 ? (lastZ - z) / dt : 0;
+        hv = {};
+    } else if (tl.on) {
+        tl.t += std::max(0.0f, dt);
+        tl.minZ = std::min(tl.minZ, z);
+        tl.path += std::hypot((te.u - tl.lastU) * float(handheld::kScreenPixelsX), (te.v - tl.lastV) * float(handheld::kScreenPixelsY));
+        tl.lastU = te.u, tl.lastV = te.v;
+    }
+    if (te.up && tl.on) {
+        ++touches;
+        heldSum += tl.t;
+        LOG("[vr touch] touch: down at %.0f, %.0f, up at %.0f, %.0f, %.0f ms, %.1f mm past the press depth at most, slid %.0f "
+            "px, came in at %.0f mm/s (%s)%s", double(tl.downU * handheld::kScreenPixelsX), double(tl.downV * handheld::kScreenPixelsY),
+            double(te.u * handheld::kScreenPixelsX), double(te.v * handheld::kScreenPixelsY), double(tl.t) * 1000.0,
+            double(std::max(0.0f, press - tl.minZ)) * 1000.0, double(tl.path), double(tl.inSpeed) * 1000.0, te.why,
+            k != 1.0f ? " (Link's hand space)" : "");
+        tl = {};
+    }
+    // a hover with no touch: the finger near over the screen, gone again without going down
+    const bool hovering = !te.touching && te.over && z > 0 && z < handheld::Touch::kHover;
+    if (hovering) {
+        if (!hv.on) hv = {}, hv.on = true;
+        hv.t += std::max(0.0f, dt);
+        if (z < hv.minZ) hv.minZ = z, hv.u = te.rawU, hv.v = te.rawV;
+    } else if (hv.on) {
+        if (!te.down && !te.touching && hv.t > 0.15f && hv.minZ < 0.025f) {
+            ++misses;
+            LOG("[vr touch] near miss: the fingertip came within %.1f mm of the screen over %.0f, %.0f (it touches at %.1f mm) "
+                "for %.0f ms and did not touch", double(hv.minZ) * 1000.0, double(hv.u * handheld::kScreenPixelsX),
+                double(hv.v * handheld::kScreenPixelsY), double(press) * 1000.0, double(hv.t) * 1000.0);
+        }
+        hv = {};
+    }
+    // reached the press depth over the screen without a touch: deeper than a new touch begins (Touch::kNewThrough)
+    const bool side = te.over && !te.touching && !te.down && z <= press && z >= -handheld::Touch::kThrough;
+    if (side && !sideWas) {
+        ++sides;
+        if (sides <= 20)
+            LOG("[vr touch] not taken: the fingertip reached the screen over %.0f, %.0f %.1f mm into it, deeper than a touch "
+                "begins (%.0f mm)", double(te.rawU * handheld::kScreenPixelsX), double(te.rawV * handheld::kScreenPixelsY),
+                double(-z) * 1000.0, double(handheld::Touch::kNewThrough) * 1000.0);
+    }
+    sideWas = side;
+    lastZ = z;
+    lastOver = te.over;
+    if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) {
+        since = std::chrono::steady_clock::now();
+        if (touches || misses || sides)
+            LOG("[vr touch] (10 s) %d touches (%.0f ms on average), %d near misses, %d not taken from the side or behind",
+                touches, touches ? heldSum / touches * 1000.0 : 0.0, misses, sides);
+        touches = misses = sides = 0;
+        heldSum = 0;
+    }
+}
+// the device's pose in the hand `h` (tracking space, unsmoothed): readable, facing the head, while it comes out; held
+// rigidly from then on
+Pose handheld_device(const handheld::HandheldConfig& hc, int h, const Pose& head) {
+    return g_hhAttached ? handheld::attached_pose(hc, g_hhRealGrip[h], h ? 1 : -1, g_hhAttach)
+                        : handheld::held_pose(hc, g_hhRealGrip[h], h ? 1 : -1, head);
+}
+// no swings measured for a hand (physical): it holds the device, or its finger is at the screen
+bool g_hhNoSwing[2] = {};
+// the touch into the game (filter_pad, after the rest of the pad's handling): while touching, where (0..1)
+bool g_hhTouching = false;
+float g_hhU = 0, g_hhV = 0;
 // the sword hand's recent places (tracking space) and when, for its velocity (bombs thrown with it)
 struct HandSample { Vec3 pos; float t = 0; };
 constexpr int kHandTrail = 12;
@@ -1254,18 +1392,37 @@ SwordMachine g_sword;
 ShoulderReach g_reach;
 bool g_drawRequested = false;
 
-// ---- the item wheel (vr_item_wheel.h, docs/VR_ITEM_WHEEL.md): the off hand over its shoulder opens it, the right stick
-// chooses, the hand brought forward puts the item on the item button vr.itemWheelButton, as the game's item menu does.
-// Game thread (the pad filter), under g_mutex.
+// ---- the item wheel (vr_item_wheel.h, docs/VR_ITEM_WHEEL.md): the sword hand's trigger or the off hand's grip over its
+// shoulder opens it, the hand moved onto an item chooses it (vr.itemWheelHand; or the right stick), letting go puts the
+// item on the item button vr.itemWheelButton, as the game's item menu does. Game thread (the pad filter), under g_mutex.
 ItemWheel g_wheel;
+uint8_t g_lastItem = kNoItem;  // the last item Link held out (the shoulder's pull takes it out again)
 Baton g_baton;  // conducting with the Wind Waker (vr_baton.h)
 std::vector<WheelPageItems> g_wheelPages;  // what it shows: the save read when it opened, and again while it is open
 std::vector<int> g_wheelIcons;             // item number -> icon frame (the game's table, read when it opens)
 uint64_t g_wheelVersion = 1;               // its picture's contents (vr_item_wheel_draw.cpp draws it again on a change)
-Pose g_wheelPose;                          // tracking space: follows the head's position, keeps the turn it opened with
+Pose g_wheelPose;                          // tracking space: by hand, where it opened (still, to reach into); with the
+                                           // stick, it follows the head's position and keeps the turn it opened with
 float g_wheelYaw = 0;                      // the body's yaw when it opened
 float g_wheelReadIn = 0;                   // s until the save is read again while it is open
 bool g_wheelShown = false;                 // set_wheel_view's last visible
+// its animation (docs/VR_ITEM_WHEEL.md "The picture"): each item's highlight rising and falling, the wheel growing in
+// when it opens and shrinking away when it closes, the chosen item lit up as it goes
+std::vector<float> g_wheelGrow;            // per item on the page shown, 0..1
+float g_wheelOpenFor = 0;                  // s since it opened
+float g_wheelClosing = -1;                 // s since it closed (shrinking away), -1 gone
+bool g_wheelClosedChoice = false;          // it closed with a choice (lit up), not cancelled
+bool g_wheelPointing = false, g_wheelByTrigger = false;  // how it was opened (kept for its closing)
+int g_wheelHand = 0;                       // the controller choosing (0 left, 1 right)
+float g_wheelPulseIn = 0;                  // s until another hover pulse may play
+// (diagnostics) while it is open, choosing by hand: reads, the hand not tracked, the fingertip not out in front of the
+// eyes (too near them), far through the wheel, over an item, over none (the middle or off it), the item changes, and
+// how far out in front of the eyes the fingertip came at most; logged when it closes
+struct WheelDiag {
+    int reads = 0, untracked = 0, nearEye = 0, through = 0, overItem = 0, overNone = 0, changes = 0;
+    float furthest = 0;  // (m: the fingertip's furthest out in front of the eyes towards the wheel)
+};
+WheelDiag g_wheelDiag;
 bool g_wheelClickWas = false, g_wheelClickUsed = false;  // the right stick click: a cancel, never also the view toggle
 // the logic steps during which the wheel's choice presses its button (the forward pull takes the item out), and the
 // GamePad button
@@ -1665,6 +1822,41 @@ void sync_input_locked(const Config& c) {
         else g_gripLatch[h].update(in.hand[h].grip_value);
         g_gripMax[h] = std::max(g_gripMax[h], in.hand[h].grip_value);
     }
+    // the handheld GamePad: its own view of the grips and triggers first, then the hand holding it (or taking it out)
+    // gives up its grip and trigger to it: the sword's draw, the item wheel, the bow's string, the shield and the
+    // game's buttons on them see them released meanwhile
+    for (int h = 0; h < 2; ++h) {
+        g_hhRealGrip[h] = in.hand[h].grip;
+        if (!in.hand[h].active) g_hhGrip[h] = GripLatch{};
+        else g_hhGrip[h].update(in.hand[h].grip_value);
+        g_hhTrigger[h] = in.hand[h].active && in.hand[h].trigger > 0.6f;
+        if (g_hh.owns(h)) {
+            g_gripLatch[h].closed = false;  // (and so Link's hand stays open on the device: apply_hands)
+            in.hand[h].trigger = 0;
+            const bool main = h == swordSide;
+            in.held &= ~((1u << int(main ? Action::MainGrip : Action::OffGrip)) |
+                         (1u << int(main ? Action::MainTrigger : Action::OffTrigger)));
+        }
+    }
+    // the holding hand held to the device as the sword is to the hand (the owner's ask, 2026-11-21): its controller's
+    // turn replaced by the open hand's on the device's near grip (vr_handheld.h holding_orientation), so Link's hand is
+    // posed round the device at every stage that turns it from the controller (the step's arm, each frame's hand). Its
+    // place stays the controller's (the device is placed from it). While it comes out of the holster the hand turns onto
+    // it with the draw's progress
+    if (const int h = g_hh.hand(); h >= 0 && g_hh.owns(h) && in.hand[h].active) {
+        xr::Views hv;
+        if (game_views(poseTime, hv)) {
+            const handheld::HandheldConfig hc = handheld_config(c);
+            const Pose device = handheld_device(hc, h, hv.head);
+            Quat want = handheld::holding_orientation(device);
+            if (!g_hh.held()) want = slerp(in.hand[h].grip.orientation, want, std::clamp(g_hh.progress(), 0.0f, 1.0f));
+            const Quat change = normalize(want * conjugate(in.hand[h].grip.orientation));
+            auto& hand = in.hand[h];
+            hand.aim.position = hand.grip.position + rotate(change, hand.aim.position - hand.grip.position);
+            hand.aim.orientation = normalize(change * hand.aim.orientation);
+            hand.grip.orientation = normalize(want);
+        }
+    }
     // tracking diagnostics: reads a hand was held through a gap, and losses (every 10 s with the input summary)
     for (int h = 0; h < 2; ++h) {
         g_trackHeld[h] += in.hand[h].held;
@@ -1693,17 +1885,44 @@ void sync_input_locked(const Config& c) {
     // (the press, not a held grip) while the sword is sheathed and nothing else is in the hand
     {
         xr::Views hv;
-        const bool haveHead = in.hand[swordSide].active && game_views(display_time(), hv);
+        const auto& sh = in.hand[swordSide];
+        const bool haveHead = sh.active && game_views(display_time(), hv);
+        const bool lost = sh.held || sh.estimated;  // (diagnostics: the runtime's own word on it)
         bool reach = false;
+        Vec3 body{};
         if (haveHead) {
-            const Vec3 rel = in.hand[swordSide].grip.position - hv.head.position;
-            reach = g_reach.update(rotate(conjugate(yaw_quat(g_bodyYaw)), rel), swordSide ? 1 : -1);
+            body = rotate(conjugate(yaw_quat(g_bodyYaw)), sh.grip.position - hv.head.position);
+            reach = g_reach.update(body, swordSide ? 1 : -1);
         } else {
             g_reach.inside = false;
         }
+        // (2026-11-24, the owner: the grabs over the shoulder "missed" a couple of times) the grip may close on the way
+        // up, a moment before the hand gets there: a press within kDrawGripGrace before the hand reached the shoulder,
+        // the grip still closed, draws too (once a press). Not while the GamePad is out of its holster (a press that
+        // grabbed it is its own)
+        constexpr float kDrawGripGrace = 0.35f;
+        static float sincePress = 1e9f;
+        static bool pressUsed = true;
         const bool press = !swordGripWas && g_gripLatch[swordSide].closed;
-        if (press && reach && g_sword.state == SwordState::Sheathed && g_held.gameHand < 0 && sword_gates() &&
-            !g_wheel.consumes_stick() && !conducting()) {  // (conducting: the hands play the Wind Waker)
+        if (press) sincePress = 0, pressUsed = false;
+        else sincePress += dt;
+        const bool recent = !pressUsed && g_gripLatch[swordSide].closed && sincePress <= kDrawGripGrace &&
+                            (press || g_hh.phase() == handheld::Phase::Holstered);
+        const bool canDraw = g_sword.state == SwordState::Sheathed && g_held.gameHand < 0 && sword_gates() &&
+                             !g_wheel.consumes_stick() && !conducting();  // (conducting: the hands play the Wind Waker)
+        // (diagnostics) a press near the shoulder that drew nothing: where the hand was (the body's frame from the head)
+        if (press && !reach && canDraw && haveHead) {
+            const float d = length(body - shoulder_reach_point(swordSide ? 1 : -1));
+            if (d < 0.5f)
+                LOG("[vr] sword: grip pressed %.2f m from the shoulder's point (it reaches %.2f), at %.2f %.2f %.2f m%s: %s",
+                    double(d), double(kShoulderReachEnter), double(body.x), double(body.y), double(body.z),
+                    lost ? " (the runtime: not tracked)" : "", d >= kShoulderReachEnter ? "too far from it"
+                    : !behind_shoulders(body, false, swordSide ? 1 : -1) ? (body.y < kShoulderBottom ? "below the armpit" : "in front of the head")
+                    : "not drawn (another check)");
+        }
+        if (recent && reach && canDraw) {
+            pressUsed = true;
+            if (!press) LOG("[vr] sword: the grip closed %.0f ms before the hand reached the shoulder", double(sincePress) * 1000.0);
             g_drawRequested = true;
             const uint64_t st = interp::logic_steps();
             g_bFrom = st;
@@ -1714,7 +1933,8 @@ void sync_input_locked(const Config& c) {
     }
     // swing detection: the sword hand's blade in the tracking space
     const int mainHand = dominant_side(c);
-    if (in.hand[mainHand].active && !g_thirdPerson.load()) {  // third person: no motion controls (swings)
+    // (and not while that hand holds the handheld GamePad or touches its screen: no swing from a tap or a drag)
+    if (in.hand[mainHand].active && !g_thirdPerson.load() && !g_hhNoSwing[mainHand]) {  // third person: no motion controls (swings)
         g_swing.configure(c);
         g_swing.set_locked_on(locked_on(g_link.link && g_link.valid ? g_link.link : 0) && first_person_play());
         const SwingEvent e = newPose ? g_swing.update(blade_from_grip(sword_base(in.hand[mainHand]), c), poseDt, g_bodyYaw)
@@ -1907,7 +2127,7 @@ void sync_input_locked(const Config& c) {
         const uint32_t l = g_link.link;
         // (aimed or only held: caught again, Link holds it without aiming)
         const bool boomerang = l && g_link.valid && ld16(l + 0x69B0) == kItemBoomerang;
-        if (boomerang && in.hand[off].active && !g_thirdPerson.load() && aspect::gameplay_camera()) {
+        if (boomerang && in.hand[off].active && !g_thirdPerson.load() && aspect::gameplay_camera() && !g_hhNoSwing[off]) {
             g_offSwing.configure(c);
             const SwingEvent e = newPose ? g_offSwing.update(blade_from_grip(sword_base(in.hand[off]), c), poseDt, g_bodyYaw)
                                          : SwingEvent{};
@@ -1979,6 +2199,10 @@ constexpr uint32_t kShipShapeAngle = 0x328;                    // fopAc_ac_c::sh
 constexpr uint32_t kShipBodyAnm = 0x3B4, kShipHeadAnm = 0x3B8;  // mpBodyAnm, mpHeadAnm (mDoExt_McaMorf)
 constexpr uint32_t kMorfModel = 0x90;                          // mDoExt_McaMorf::mpModel
 constexpr uint32_t kShipCurMode = 0x635;                       // daShip_c::mCurMode
+// daShip_c::mStateFlag (decomp include/d/actor/d_a_ship.h, WWHD_OFFSET 0x644) and its flying bit daSFLG_FLY_e: without
+// it, the boat's own step (daShip_c::setYPos 024754D8, from its execute) holds its height between 60 below and 40 above
+// the sea every step; with it (its hop), not, and it lands by itself once it is down at the water (the flag cleared)
+constexpr uint32_t kShipStateFlag = 0x644, kShipFlyFlag = 0x00000001, kShipLandFlag = 0x00000080;
 constexpr int kShipMastJoint = 6, kShipHeadJoint = 8;          // FN_BODY J_FN_MAST, FN_HEAD_H J_FN_ATAMA
 BoatFrames g_boat;
 BoatMeasure g_boatMeasure;
@@ -1990,13 +2214,16 @@ XrTime g_freeRoamShown = 0;
 // default") the Free Roam Camera taken back after a pause of sailing (the map, a menu, a talk: ViewCycle::resume) keeps
 // the zoom and slide it had; only a view chosen with the click starts again from its first place
 bool g_freeRoamResumed = false;
+bool g_freeRoamHeadTurnWas = false;  // (the right stick turned the view about the head last frame: free_roam_head_turn)
 uint32_t riding_ship() {
-    return (ld32(play() + kPlayPlayerStatus0) & kShipRide) ? ld32(play() + kPlayShip) : 0;
+    if (ld32(play() + kPlayPlayerStatus0) & kShipRide) return ld32(play() + kPlayShip);
+    return g_ghLinkSession.load() ? ld32(play() + kPlayShip) : 0;  // (Link in a God Hand: the boat is still his)
 }
 SailState sail_state() {
     SailState s;
     const uint32_t ship = riding_ship();
-    s.riding = (ld32(play() + kPlayPlayerStatus0) & kShipRide) != 0;
+    s.riding = (ld32(play() + kPlayPlayerStatus0) & kShipRide) != 0 || g_ghLinkSession.load();
+    s.godHandLink = g_ghLinkSession.load();
     s.ship = ship && finite(ld_vec(ship + kPos));
     s.shipMode = s.ship ? ld8(ship + kShipCurMode) : 0xFF;
     s.greatSea = boat_view_stage(stage_name());  // (the Great Sea, and the Tower of the Gods)
@@ -2054,6 +2281,1315 @@ void update_boat() {
             double(g.mast.z), double(g.head.x), double(g.head.y), double(g.head.z), double(g.seat.x), double(g.seat.y),
             double(g.seat.z));
 }
+// ---- God Hands on the boat (vr_god_hands.h, docs/VR_GOD_HANDS_PLAN.md stage 2): in the Free Roam Camera a hand swung
+// through the boat as seen pushes it; the grip with a hand over it takes it, and it follows the hand as seen; let go,
+// it goes with the hand's speed, which fades. The boat's own logic runs as always underneath: its position (and turn,
+// while held) are written over each frame only while held or drifting. While the boat is held or drifts the Free Roam
+// Camera stays where it was (it follows the boat otherwise, which would drag the view along with the boat), then
+// eases back to following it. Each frame in the Free Roam view's pass (god_hands_boat)
+std::mutex g_ghMu;
+god_hands::WorldGrab g_ghGrab;
+// the boat picked up as Link is (the owner, 2026-11-23: "the boat when we pick it up in God mode It doesn't get picked up
+// the same way link does and it doesn't get thrown either. Also when we pick up the boat and link, link should stay on
+// the boat not fall off"): pulled into the hand's hold (g_ghBoatDraw), held there, thrown with the hand's peak speed
+// into a flight under gravity down to the water (g_ghBoatFlight), then gliding on (g_ghDrift). Link on it when taken
+// rides with it, at his place on its deck, until it is down on the water again (g_ghBoatRide)
+god_hands::DrawIn g_ghBoatDraw;
+god_hands::Flight g_ghBoatFlight;
+bool g_ghBoatRide = false;
+Vec3 g_ghRideLocal, g_ghRideTarget;  // his place on the deck (the boat's frame), and in the world now
+float g_ghRideYaw0 = 0, g_ghRideShip0 = 0, g_ghRideYaw = 0;  // his and the boat's yaw when taken, his now (radians)
+constexpr float kGhBoatLiftOff = 120.0f;  // (units) taken: lifted this far off the water at once
+constexpr float kGhBoatHoldOut = 180.0f;  // (units) held this much further out from the hand than Link (it is larger)
+// each God Hand on something or holding it (the camera's pass): the handheld GamePad not taken by that hand meanwhile
+std::atomic<bool> g_ghHandBusy[2] = {false, false};
+// each hand's targeting (vr_god_hands.h Targeter: idle, acquiring, locked, switching, lost, interacting), its last drawn
+// ray (shown thinning out while its target is lost), and a target the world was found in the way of (skipped a moment:
+// the line check runs for the chosen target only, so without this the choice went back and forth)
+god_hands::Targeter g_ghTarget[2];
+LaserView g_ghLastRay[2];
+uint32_t g_ghBlockedId[2] = {0, 0};
+int64_t g_ghBlockedUntil[2] = {0, 0};
+constexpr int64_t kGhBlockedNs = 300000000LL;
+constexpr float kGhRayStart = 0.5f;  // (metres at the Free Roam view's scale) the ray judged from this far out (ray_seen_over)
+// (development, off in play: WWHD_GH_TARGET_LOG=1) every targeting change: the state, the target, its fit, the latency
+bool gh_target_log() {
+    static const bool on = [] { const char* e = std::getenv("WWHD_GH_TARGET_LOG"); return e && *e == '1'; }();
+    return on;
+}
+god_hands::Drift g_ghDrift;
+float g_ghWaterY = 0;         // the boat's height when taken (the water)
+bool g_ghCamHold = false;     // the Free Roam Camera held where it was
+float g_ghCamEase = 1;        // 0..1: back to following the boat after a hold
+Vec3 g_ghCamAt;
+// the God Hands' zoom (the owner, 2026-11-23: "When God hands are on in 3rd person views let the triggers zoom in and
+// out the camera, when you turn off God hands the zoom resets"): units the camera is moved along its line to what it
+// looks at (out positive), on top of where it would be; set from the triggers at each pad read (update_god_hands),
+// used by the camera's pass; 0 again once they are off. Its limits from the camera's pass (the view's own)
+std::atomic<float> g_ghZoom{0.0f}, g_ghZoomMin{-1.0e9f}, g_ghZoomMax{1.0e9f};
+// (the owner, 2026-11-23: "When God mode turns off the triggers go back to their old mapping") they do, each once it has
+// been let go: a trigger still held as the God Hands go off (zooming) doesn't become R, or the Free Roam Camera's own
+// zoom, mid-pull
+std::atomic<bool> g_ghTriggerWait[2] = {false, false};
+constexpr float kGhZoomDeadZone = 0.15f;  // (a trigger's travel before it zooms)
+constexpr float kGhZoomPerSecond = 600.0f;  // (units a second at a full pull: the Free Roam Camera's own, kFreeRoam.zoomPerSecond)
+constexpr float kGhThirdNearest = 60.0f;    // (units) third person: the camera no nearer what it looks at than this
+constexpr float kGhThirdFarthest = 2000.0f; // (units) and no farther out than this beyond where it is
+float g_ghCamHeading = 0;
+XrTime g_ghLastTime = 0;
+bool g_ghGripWas[2] = {};
+god_hands::HeldGrip g_ghHeld[2];  // each hand's grip for taking: pressed, then held onto a target (god_hands::HeldGrip)
+float g_ghPushCooldown[2] = {};
+// each hand's last world positions and their display times (the release speed: an average over them, never one frame)
+struct GhTrail {
+    Vec3 at[8], tracking[8];
+    XrTime when[8] = {};
+    int n = 0, head = 0;
+    void add(Vec3 w, Vec3 t, XrTime time) { at[head] = w, tracking[head] = t, when[head] = time, head = (head + 1) % 8, n = std::min(n + 1, 8); }
+    void clear() { n = head = 0; }
+    // the average velocity over the last span (world units, and tracking metres, per second)
+    bool velocity(Vec3& world, float& metresPerSecond) const {
+        if (n < 3) return false;
+        const int newest = (head + 7) % 8, oldest = (head + 8 - std::min(n, 6)) % 8;
+        const float dt = float(double(when[newest] - when[oldest]) * 1e-9);
+        if (!(dt > 1e-3f)) return false;
+        world = (at[newest] - at[oldest]) * (1.0f / dt);
+        metresPerSecond = length(tracking[newest] - tracking[oldest]) / dt;
+        return true;
+    }
+    // the fastest the hand moved between two of its last places (world units a second; a throw's speed: the hand slows
+    // just before it lets go)
+    bool peak_velocity(Vec3& out) const {
+        if (n < 3) return false;
+        float best = -1;
+        // (over spans of three places, about 33 ms: one frame's span counted the hand's jitter as speed, and every
+        // release, a gentle one too, went at the cap, 2026-11-22)
+        for (int k = 0; k + 3 < std::min(n, 8); ++k) {
+            const int a = (head + 7 - k) % 8, b = (head + 4 - k) % 8;
+            const float dt = float(double(when[a] - when[b]) * 1e-9);
+            if (!(dt > 1e-3f)) continue;
+            const Vec3 v = (at[a] - at[b]) * (1.0f / dt);
+            if (length(v) > best) best = length(v), out = v;
+        }
+        return best >= 0;
+    }
+    // the real hand's velocity (headset space, metres per second) over the same span (a throwing motion)
+    bool tracking_velocity(Vec3& v) const {
+        if (n < 3) return false;
+        const int newest = (head + 7) % 8, oldest = (head + 8 - std::min(n, 6)) % 8;
+        const float dt = float(double(when[newest] - when[oldest]) * 1e-9);
+        if (!(dt > 1e-3f)) return false;
+        v = (tracking[newest] - tracking[oldest]) * (1.0f / dt);
+        return true;
+    }
+} g_ghTrail[2];
+// Link in a God Hand (stage 4): taken off the boat by his own jump off it (procShipGetOff_init, called in his
+// execute: link_executed), then held under the hand as seen (his position written each frame, his speed zeroed after
+// each step so his fall doesn't build up); let go, he goes with the hand's speed in the game's units and his own fall
+// carries on: onto the boat he lands back in his seat (the game's checkJumpRideShip), into the sea he swims
+god_hands::WorldGrab g_ghLink;
+bool g_ghLinkGetOff = false;        // his jump off the boat asked for (done in his execute)
+Vec3 g_ghLinkTarget;                // where he is held (his position)
+god_hands::DrawIn g_ghLinkDraw;     // drawn into the palm while held (his centre, world)
+float g_ghLinkWaterY = 0;           // the water's height when he was taken (his hold stays over it)
+// the boat held where it was while Link is in their care (the headset, 2026-11-22: "the camera keeps moving when the
+// character gets picked up": the camera was held still, but the boat rode 150 units up once he was off it)
+bool g_ghShipHold = false;
+Vec3 g_ghShipHoldPos;
+int16_t g_ghShipHoldYaw = 0;
+// a character in the God Hands' care, from capture to landing (vr_god_hands.h CaptureLifecycle; under g_ghMu), and its
+// state for the pad read's checks (the toggle, the view's click: God Mode isn't left while he's in their care)
+god_hands::CaptureLifecycle g_ghLife;
+std::atomic<int> g_ghLifeState{0};
+void gh_life_changed(const char* why) {
+    const int s = int(g_ghLife.state);
+    if (g_ghLifeState.exchange(s) != s) LOG("[vr god hands] %s (%s)", god_hands::god_state_name(g_ghLife.state), why);
+}
+bool gh_may_exit() {
+    const auto s = god_hands::GodState(g_ghLifeState.load());
+    return !(s >= god_hands::GodState::Captured && s <= god_hands::GodState::Landing);
+}
+// the palms' rays (god_hands::palm_dir): the one drawn (the aiming laser has one beam). Handed to update_laser (the
+// frame's pass and the pad reads) without a lock: written into the copy not being read, then that copy's index
+// published; shown while fresh
+LaserView g_ghRayBuf[2], g_ghRay2Buf[2];  // (the second: the other palm's ray, the same index)
+std::atomic<int> g_ghRayIdx{0};
+std::atomic<int64_t> g_ghRayAtNs{0};
+int64_t gh_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// a value handed from one pass to another without a lock (written into the copy not being read, then published)
+template <class T> struct GhHandoff {
+    T buf[2];
+    std::atomic<int> idx{0};
+    std::atomic<int64_t> when{0};
+    void put(const T& v) {
+        const int next = 1 - idx.load(std::memory_order_relaxed);
+        buf[next] = v;
+        idx.store(next, std::memory_order_release);
+        when.store(gh_now_ns(), std::memory_order_release);
+    }
+    T get() const { return buf[idx.load(std::memory_order_acquire)]; }
+    int64_t at() const { return when.load(std::memory_order_acquire); }
+};
+// the world's line checks between each palm and what its ray is on (god_hands_boat asks, Link's logic checks once a
+// step: god_hands_line_checks; a target behind the world isn't taken)
+struct GhLineRequest {
+    bool active[2] = {};
+    Vec3 from[2], to[2];
+};
+struct GhLineResult {
+    bool blocked[2] = {};
+    Vec3 hit[2];
+    Vec3 to[2];  // (the target it was checked against: a result counts only for the target the ray is on now)
+};
+// Link's body collider (daPy_lk_c::mCyl, dCcD_Cyl; its cM3dGCyl at +0x118: the base +0, radius +0xC, height +0x10, as
+// the game's SetC 020182E0, SetR 020184DC and SetH 02018428 write them): the God Hands target his actual hitbox
+constexpr uint32_t kLinkCylShape = 0x765C + 0x118, kCylRadius = 0xC, kCylHeight = 0x10;
+// the game's own effects, shown at a capture, a release and a landing (common to every stage: editor/demo_names.cpp),
+// made in Link's logic (god_hands_link_step: the game's emitter manager) from what the frame asked for
+constexpr uint16_t kFxCapture = 0x0010, kFxRelease = 0x0016, kFxLandGround = 0x0014, kFxLandWater = 0x003D;
+struct GhFx { uint16_t id = 0; Vec3 at; };
+GhFx g_ghFx[4];
+int g_ghFxN = 0;
+void gh_fx(uint16_t id, Vec3 at) { if (g_ghFxN < 4 && finite(at)) g_ghFx[g_ghFxN++] = {id, at}; }
+// his tilt with the hand while held (shape_angle x and z), put back at the release
+constexpr uint32_t kShapeAngleX = 0x328, kShapeAngleZ = 0x32C;
+float g_ghLinkTiltX = 0, g_ghLinkTiltZ = 0;
+bool g_ghLinkTilted = false;
+float g_ghLostTime[2] = {};    // (a hand holding Link untracked this long: he is let go at kGhLostRelease)
+float g_ghPendingPress[2] = {};  // (a grip pressed on Link before the world check of that target came back)
+GhHandoff<GhLineRequest> g_ghLineReq;
+GhHandoff<GhLineResult> g_ghLineRes;
+float g_ghLinkYaw = 0;
+bool g_ghLinkThrow = false;         // his speed on release, given in his execute
+Vec3 g_ghLinkThrowV;                // (units/s)
+std::chrono::steady_clock::time_point g_ghLinkReleased;
+constexpr float kGhLinkRadius = 70.0f, kGhLinkCentreUp = 55.0f;
+constexpr float kGhLinkThrowBoost = 1.5f;  // a released Link's speed over the hand's as seen at his distance
+constexpr float kGhHoldAboveWater = 60.0f;  // (units) a held Link's feet at least this over the water
+constexpr float kGhLinkLiftOff = 150.0f;  // (units) taken: lifted this far off the boat at once (out of the water)
+constexpr float kGhLinkSession = 2.5f;  // s after the release: sailing's views carry on that long, or until he lands on the boat
+constexpr uint32_t kStepsPerSecond = 30;  // (the game's logic steps: speeds are per step)
+// objects at sea in a God Hand (stage 5): the whitelist's things (vr_god_hands.h kGrabbables) found in the game's
+// actor list only when a grip is pressed, held under the hand as seen, and thrown with a flight of the mod's own
+// (Flight: down to where it was picked up, then its own logic again). While held or flying it is checked against the
+// actor list each frame: gone (a bomb burst), it is let go
+constexpr float kGhGrabMarginObj = 0.05f;  // (radians) beyond a thing's outline as seen
+const uint32_t kGhActorQueue = GD(0x101F3328);  // g_fopAcTg_Queue: the game's actor list (as mods/story_notebook.cpp)
+god_hands::WorldGrab g_ghObj;
+uint32_t g_ghObjActor = 0;
+float g_ghObjRadius = 0, g_ghObjFloor = 0;
+god_hands::Flight g_ghFlight;
+uint32_t g_ghFlightActor = 0;
+bool gh_actor_live(uint32_t actor) {
+    uint32_t n = ld32(kGhActorQueue);
+    for (int k = 0; n && k < 2048; k++, n = ld32(n + 8)) {
+        if (n < 0x10000000 || n >= 0x50000000) break;
+        if (ld32(n + 0xC) == actor) return true;
+    }
+    return false;
+}
+// the whitelisted thing the hand is over as seen (the nearest to its line), 0 none
+uint32_t gh_find_object(Vec3 eye, Vec3 hand, float& radius) {
+    uint32_t best = 0;
+    float bestAngle = 1e9f;
+    uint32_t n = ld32(kGhActorQueue);
+    for (int k = 0; n && k < 2048; k++, n = ld32(n + 8)) {
+        if (n < 0x10000000 || n >= 0x50000000) break;
+        const uint32_t a = ld32(n + 0xC);
+        if (a < 0x10000000 || a >= 0x50000000) continue;
+        const god_hands::Grabbable* g = god_hands::grabbable(int16_t(ld16(a + kActorName)));
+        if (!g) continue;
+        const Vec3 p = ld_vec(a + kPos) + Vec3{0, g->radius * 0.5f, 0};
+        if (!finite(p) || length(p - eye) > 4000.0f) continue;
+        const float angle = god_hands::seen_angle(eye, hand, p);
+        if (angle <= god_hands::seen_radius(eye, p, g->radius) + kGhGrabMarginObj && angle < bestAngle)
+            best = a, bestAngle = angle, radius = g->radius;
+    }
+    return best;
+}
+// the whitelisted thing a palm's ray points at (the nearest to the ray), 0 none (only on a grip's press: the actor list)
+// the grabbable things near (the targeting's candidates, god_hands_boat): the actor list (up to 2048) walked at most every
+// kGhObjScanNs, not every frame; each frame only these few are judged against the rays. A thing's liveness is checked
+// again at the grip (gh_actor_live)
+struct GhObjNear { uint32_t actor; float radius; };
+constexpr int kGhObjMax = 24;
+GhObjNear g_ghObjNear[kGhObjMax];
+int g_ghObjNearN = 0;
+int64_t g_ghObjScanAt = 0;
+constexpr int64_t kGhObjScanNs = 100000000LL;
+void gh_scan_objects(Vec3 eye, float within) {
+    const int64_t now = gh_now_ns();
+    if (now - g_ghObjScanAt < kGhObjScanNs) return;
+    g_ghObjScanAt = now;
+    g_ghObjNearN = 0;
+    uint32_t n = ld32(kGhActorQueue);
+    for (int k = 0; n && k < 2048 && g_ghObjNearN < kGhObjMax; k++, n = ld32(n + 8)) {
+        if (n < 0x10000000 || n >= 0x50000000) break;
+        const uint32_t a = ld32(n + 0xC);
+        if (a < 0x10000000 || a >= 0x50000000) continue;
+        const god_hands::Grabbable* g = god_hands::grabbable(int16_t(ld16(a + kActorName)));
+        if (!g) continue;
+        const Vec3 p = ld_vec(a + kPos);
+        if (!finite(p) || length(p - eye) > within) continue;
+        g_ghObjNear[g_ghObjNearN++] = {a, g->radius};
+    }
+}
+constexpr float kGhBoatRadius = 220.0f;      // (units) the boat as a target: about its length's half
+constexpr float kGhBoatCentreUp = 60.0f;     // its centre above its position (the deck)
+constexpr float kGhGrabMargin = 0.06f;       // (radians) beyond its outline as seen: still close enough to take
+// (m/s) the hand at least this fast to push (0.75 since 2026-11-26 with the slap's speed, 0.8 before: a 0.78 m/s slap
+// across the boat was never judged)
+constexpr float kGhPushSpeed = 0.75f;
+constexpr float kGhMaxSpeed = 2500.0f;       // (units/s) the fastest push or throw
+constexpr float kGhRayMiss = 2000.0f;        // (units) the palm's ray pointing at nothing: its length
+constexpr float kGhBlockMargin = 20.0f;      // (units) a hit nearer than the target by this: the world in the way
+constexpr float kGhCylMargin = 15.0f, kGhCylMarginPerUnit = 0.03f;  // (units, units per unit away) his collider widened
+constexpr float kGhCylTight = 5.0f, kGhCylTightPerUnit = 0.01f;     // (his body itself: taken over the boat)
+constexpr float kGhSeenMarginLink = 0.03f;   // (units per unit away) Link's outline as seen widened by this
+constexpr float kGhBoatMargin = 0.12f;       // (radians) beyond the boat's outline as seen from the palm
+constexpr float kGhCheckSame = 40.0f;        // (units) a world check's target this near the ray's: the same target
+constexpr float kGhLostRelease = 0.5f;       // (s) the hand holding Link untracked this long: he is let go
+constexpr float kGhPendingPress = 0.2f;      // (s) a grip on Link kept while the world check of him comes back
+void god_hands_reset(const char* why) {
+    std::lock_guard<std::mutex> lock(g_ghMu);
+    if (g_ghGrab.held || g_ghDrift.active() || g_ghCamHold)
+        LOG("[vr god hands] the boat let go (%s)", why);
+    const bool boatUp = g_ghGrab.held || g_ghBoatFlight.active;
+    g_ghGrab = {};
+    g_ghDrift = {};
+    // (the boat in a hand or in flight: put down on the water where it is, Link with it; never left in the air)
+    if (boatUp) {
+        if (const uint32_t pl = play(); pl)
+            if (const uint32_t sh = ld32(pl + kPlayShip); sh && finite(ld_vec(sh + kPos))) {
+                const Vec3 p = ld_vec(sh + kPos);
+                st_vec(sh + kPos, Vec3{p.x, g_ghWaterY, p.z});
+                LOG("[vr god hands] the boat put down on the water (%s)", why);
+            }
+    }
+    g_ghBoatFlight = {};
+    g_ghBoatDraw = {};
+    g_ghBoatRide = false;
+    if (g_ghObj.held && g_ghObjActor && gh_actor_live(g_ghObjActor)) {  // (let go: it falls back down)
+        g_ghFlight.start(ld_vec(g_ghObjActor + kPos), {}, g_ghObjFloor);
+        g_ghFlightActor = g_ghObjActor;
+    }
+    g_ghObj = {};
+    g_ghObjActor = 0;
+    // a thing still in flight (or just let go): put down at once where it would land (never left in the air: its own
+    // logic doesn't move a thing at rest)
+    if (g_ghFlight.active && g_ghFlightActor && gh_actor_live(g_ghFlightActor))
+        st_vec(g_ghFlightActor + kPos, Vec3{g_ghFlight.pos.x, g_ghFlight.floorY, g_ghFlight.pos.z});
+    g_ghFlight = {};
+    g_ghFlightActor = 0;
+    if (g_ghLink.held) {  // (let go where he is: his own fall carries on; his landing is still awaited)
+        g_ghLink = {};
+        g_ghLife.release();
+        gh_life_changed("let go: the Cyclos Hands hidden");
+        g_ghLinkThrowV = {};
+        g_ghLinkThrow = true;
+        g_ghLinkReleased = std::chrono::steady_clock::now();
+    }
+    g_ghCamHold = false;
+    g_ghCamEase = 1;
+    g_ghTrail[0].clear(), g_ghTrail[1].clear();
+}
+// the Free Roam Camera's place: as it follows the boat (at, heading), or held while the boat is held or drifts, easing
+// back afterwards
+// (2026-11-26) its height follows the boat's exactly with the hands on, as the Free Roam Camera's without them (the
+// owner: "just made god hand camera for boat height tracking the same as in free roam", after a height lock and, before
+// it, smoothing and averaging rules: docs/VR_GOD_HANDS_PLAN.md)
+void god_hands_camera(Vec3& at, float& heading) {
+    std::lock_guard<std::mutex> lock(g_ghMu);
+    if (g_ghCamHold) {
+        at = g_ghCamAt, heading = g_ghCamHeading;
+    } else if (g_ghCamEase < 1) {
+        at = lerp(g_ghCamAt, at, g_ghCamEase);
+        heading = blend_heading(g_ghCamHeading, heading, g_ghCamEase);
+    }
+}
+// the God Hands' view of the world: the headset's space to the game's world and back, for the boat's Free Roam Camera
+// (its boat-view mapping) or third person (the game's camera turned by the head, the head's place not moving it: the
+// hands placed from the head as the view is; asked for 2026-11-22: "add god hands to 3rd person view too")
+struct GhView {
+    bool third = false;
+    WorldMapping map;       // (the Free Roam Camera)
+    Quat rot;               // (third person: the game camera's turn on the headset's space)
+    Vec3 eye, head;         // (third person: the camera's place in the world, the head's in the headset's space)
+    float unitsPerMetre = 100;
+};
+Vec3 to_game_point(const GhView& g, Vec3 p) {
+    return g.third ? g.eye + rotate(g.rot, p - g.head) * g.unitsPerMetre : to_game_point(g.map, p);
+}
+Vec3 to_game_dir(const GhView& g, Vec3 d) { return g.third ? rotate(g.rot, d) : to_game_dir(g.map, d); }
+Vec3 to_xr_point(const GhView& g, Vec3 w) {
+    return g.third ? g.head + rotate(conjugate(g.rot), (w - g.eye) * (1.0f / std::max(g.unitsPerMetre, 1.0f))) : to_xr_point(g.map, w);
+}
+// `camAt`: the camera's point before the hands' zoom (g_ghCamAt, held still while they hold or push the boat, is that
+// point: the zoom is added to it afterwards; held with the zoom in it, the zoom went on twice, 2026-11-26: the camera
+// jumped up 389 units at a take with the zoom at +608, or down towards the boat zoomed in)
+void god_hands_boat(const Config& c, const xr::Views& v, const GhView& m, Vec3 at, float heading, Vec3 camAt) {
+    const god_hands::GodHandsConfig gc = god_hands_config(c);
+    const uint32_t ship = riding_ship();
+    std::lock_guard<std::mutex> lock(g_ghMu);
+    const float dt = g_ghLastTime && v.time > g_ghLastTime ? std::min(float(double(v.time - g_ghLastTime) * 1e-9), 0.1f) : 0.0f;
+    const bool newFrame = v.time != g_ghLastTime;
+    g_ghLastTime = v.time;
+    static bool ghOnWas = false;
+    if (gc.enabled && !g_ghOn.load()) {
+        // off: no grabs; the grips followed still; no targets (none kept to flash back when they are turned on again)
+        for (int h = 0; h < 2; ++h) g_ghGripWas[h] = g_hhGrip[h].closed, g_ghTarget[h] = {}, g_ghLastRay[h] = {}, g_ghHeld[h] = {};
+        ghOnWas = false;
+        return;
+    }
+    if (!ghOnWas) {
+        // just turned on: the grips that turned them on are held now, and are no grab (each is let go first). The
+        // toggle's second press comes between two frames, so the off branch above never saw it
+        ghOnWas = true;
+        for (int h = 0; h < 2; ++h) g_ghGripWas[h] = true;
+        LOG("[vr god hands] on: the grips that turned them on are let go before they grab");
+    }
+    if (!gc.enabled || !g_input.valid || !newFrame) return;
+    const Vec3 eye = to_game_point(m, v.head.position);
+    // the boat: only while Link rides it (in third person on land there is none: Link and the things only)
+    const bool haveShip = ship && finite(ld_vec(ship + kPos));
+    // (diagnostics, the camera audit) the camera's height changing more than 15 units within a second while the God
+    // Hands are on: by how much, and why (held still, easing back to the boat, or following the boat)
+    {
+        static float lastY = at.y;
+        static auto since = std::chrono::steady_clock::now();
+        // (not called for 2 s or more, a pause, another view: the last reading is stale, begun again; it had reported
+        // the height "moved" from a session a minute before, 2026-11-26)
+        if (std::chrono::steady_clock::now() - since > std::chrono::seconds(2)) {
+            lastY = at.y;
+            since = std::chrono::steady_clock::now();
+        } else if (std::chrono::steady_clock::now() - since > std::chrono::seconds(1)) {
+            if (std::fabs(at.y - lastY) > 15.0f)
+                LOG("[vr god hands] the camera's height moved %+.0f units in a second (%s; the boat at %.0f, zoom %.0f)",
+                    double(at.y - lastY), g_ghCamHold ? "held still" : g_ghCamEase < 1 ? "easing back to the boat" : "following the boat",
+                    double(haveShip ? ld_vec(ship + kPos).y : 0.0f), double(g_freeRoam.distance));
+            lastY = at.y;
+            since = std::chrono::steady_clock::now();
+        }
+    }
+    if (!finite(eye)) return;
+    const Vec3 shipPos = haveShip ? ld_vec(ship + kPos) : eye - Vec3{0, 100000.0f, 0};  // (no boat: far out of reach)
+    const Vec3 centre = shipPos + Vec3{0, kGhBoatCentreUp, 0};
+    const float shipYaw = haveShip ? s16_to_radians(int16_t(ld16(ship + kShipShapeAngle + 2))) : 0.0f;
+    const uint32_t link = g_link.link && g_link.valid ? g_link.link : 0;
+    const Vec3 linkPos = link ? ld_vec(link + kPos) : Vec3{};
+    const bool linkOk = link && finite(linkPos);
+    const Vec3 linkCentre = linkPos + Vec3{0, kGhLinkCentreUp, 0};
+    // his body collider: its base, radius and height as the game keeps them (believed within sane sizes)
+    const Vec3 linkCylBase = link ? ld_vec(link + kLinkCylShape) : Vec3{};
+    const float linkCylR = link ? ldf32(link + kLinkCylShape + kCylRadius) : 0.0f;
+    const float linkCylH = link ? ldf32(link + kLinkCylShape + kCylHeight) : 0.0f;
+    const bool linkCylOk = linkOk && god_hands::sane_cylinder(linkCylBase, linkCylR, linkCylH);
+    const Vec3 linkMiddle = linkCylOk ? linkCylBase + Vec3{0, linkCylH * 0.5f, 0} : linkCentre;
+    {
+        static bool cylLogged = false;
+        if (linkOk && !cylLogged) {
+            cylLogged = true;
+            LOG("[vr god hands] Link's body collider: %s (radius %.0f, height %.0f)", linkCylOk ? "read" : "not believable, the round fallback",
+                double(linkCylR), double(linkCylH));
+        }
+    }
+    // (Link's session, sailing's views kept while he is in the God Hands' care, ends only at his landing:
+    // god_hands_link_step, CaptureLifecycle; it ended 2.5 s after a release before, in the air or not)
+    auto buzz = [&](int h, float amp, float secs) {
+        if (c.gamepadHaptics) session().haptic(h, amp, secs);
+    };
+    // ---- the hands at their controllers (they don't stretch out: "reach" is how far away a God Hand can grab from, the
+    // owner, 2026-11-22), and the palm's ray (the yellow glow) picking what the grip takes, within that grab distance
+    // (vr.godHands.reachLeft/Right, metres at the Free Roam view's scale) and not through the world
+    struct Proj {
+        bool on = false;     // tracked
+        Vec3 world;          // the finger's ray's start in the world (the God Hand's index fingertip)
+        Vec3 dir;            // the finger's ray (world)
+        Vec3 tip;            // its start in the headset's space (the ray drawn from it)
+        bool pointing = false;  // the hand turned forward, pointing (only then a ray)
+        float reach = 0;     // the grab distance (game units)
+        bool checked = false;  // the world between the palm and this target checked (clear unless blocked)
+        bool blocked = false;  // the world between the palm and its target
+        Vec3 blockedAt;
+    } proj[2];
+    enum class On { None, Link, Boat, Object };
+    On on[2] = {On::None, On::None};
+    Vec3 onAt[2];
+    uint32_t onObj[2] = {0, 0};
+    float onRadius[2] = {0, 0};
+    {
+        // (the owner's targeting spec, 2026-11-25: vr_god_hands.h Targeter) each hand's candidates as its ray sees them:
+        // Link (his body collider), the boat, the grabbable things near; each hand's targeter picks, holds and switches;
+        // the world in the way (the game's own line check, for the target chosen) and the hands' exclusions decide too
+        const GhLineResult lr = g_ghLineRes.get();
+        const bool lrFresh = gh_now_ns() - g_ghLineRes.at() < 200000000LL;
+        const int64_t nowNs = gh_now_ns();
+        GhLineRequest req;
+        const float linkBodyR = linkCylOk ? std::max(linkCylR, linkCylH * 0.5f) : kGhLinkRadius;
+        gh_scan_objects(eye, std::max(gc.reachMax[0], gc.reachMax[1]) * m.unitsPerMetre + 500.0f);
+        constexpr int kMaxCand = 2 + kGhObjMax;
+        god_hands::TargetCandidate cand[2][kMaxCand];
+        struct Where { Vec3 at; float radius; };
+        Where where[2][kMaxCand];
+        int nc[2] = {0, 0};
+        bool interacting[2];
+        uint32_t heldId[2];
+        for (int h = 0; h < 2; ++h) {
+            interacting[h] = (g_ghLink.held && g_ghLink.hand == h) || (g_ghGrab.held && g_ghGrab.hand == h) ||
+                             (g_ghObj.held && g_ghObj.hand == h);
+            heldId[h] = !interacting[h] ? 0u : g_ghLink.held && g_ghLink.hand == h ? god_hands::kTargetLink
+                                              : g_ghGrab.held && g_ghGrab.hand == h ? god_hands::kTargetBoat : g_ghObjActor;
+        }
+        for (int h = 0; h < 2; ++h) {
+            const auto& hand = g_input.hand[h];
+            if (!hand.active || hand.held) continue;
+            Proj& p = proj[h];
+            p.on = true;
+            // the finger's ray (the owner, 2026-11-22: "they should cast from your finger and only cast out when you rotate
+            // your hand forward and point"): from the God Hand's index fingertip, along the pointing finger
+            // (tilted down from the line through the fist by vr.godHands.rayPitch, 2026-11-26: "You have to angle your hand
+            // slightly down to highlight them"; the controller's own pointer is 60 degrees below that line on PS VR2)
+            const Vec3 fingerT = god_hands::finger_dir(g_hhRealGrip[h].orientation, gc.rayPitch);
+            p.tip = god_hands::index_tip(g_hhRealGrip[h], h ? 1 : -1, gc);
+            p.world = to_game_point(m, p.tip);
+            p.dir = normalize(to_game_dir(m, fingerT));
+            p.reach = gc.reachMax[h ? 1 : 0] * m.unitsPerMetre;
+            // pointing (the rule that selected in the 21:02 log), never from a hand in the GamePad's grab zones (at the
+            // holster, the side or the lap: g_hhInZone, the holster's own zones; its ray made the hand "busy" and the
+            // GamePad's grip took the boat). Not pointing, holding something or holding the GamePad: no candidates
+            p.pointing = !g_hhInZone[h].load() && god_hands::pointing(fingerT, rotate(v.head.orientation, {0, 0, -1}));
+            if (!p.pointing || interacting[h] || g_hh.hand() == h) continue;
+            // the world found in the way of this hand's chosen target (its line check): that target skipped a moment
+            if (lrFresh && lr.blocked[h] && g_ghTarget[h].id) {
+                p.blocked = true;
+                p.blockedAt = lr.hit[h];
+            }
+            const float slack = length(p.world - eye) + 50.0f;  // (the hand's offset from the eye: the cheap test's give)
+            auto add = [&](uint32_t id, Vec3 at, float radius) {
+                if (nc[h] >= kMaxCand || !finite(at)) return;
+                // (cheap first: well off the ray's line, or past the grab distance, it can't be on it as seen)
+                const Vec3 d = at - p.world;
+                const float side = length(cross(d, p.dir)), dist = length(at - eye);
+                if (length(d) - radius > p.reach || side > radius + 0.4f * dist + slack) return;
+                god_hands::TargetCandidate c;
+                c.id = id;
+                float along = 0;
+                // (judged from kGhRayStart out: up close the hand itself is seen in front of the boat, and the ray's first
+                // centimetres took it wherever the finger pointed)
+                god_hands::ray_seen_over(eye, p.world, p.dir, p.reach, at, radius, along, &c.seen, kGhRayStart * m.unitsPerMetre);
+                c.distance = dist;
+                // (a line check's hit nearer than the target by its size and a margin: the world in the way; a hit on
+                // the target itself is reaching it, the boat's centre being inside its own hull)
+                const bool checkedHere = lrFresh && length(lr.to[h] - at) < kGhCheckSame;
+                if (checkedHere && lr.blocked[h] && length(lr.hit[h] - p.world) < length(at - p.world) - radius - kGhBlockMargin)
+                    g_ghBlockedId[h] = id, g_ghBlockedUntil[h] = nowNs + kGhBlockedNs;
+                c.valid = !(g_ghBlockedId[h] == id && nowNs < g_ghBlockedUntil[h]);
+                cand[h][nc[h]] = c;
+                where[h][nc[h]] = {at, radius};
+                ++nc[h];
+            };
+            if (linkOk) add(god_hands::kTargetLink, linkMiddle, linkBodyR);
+            if (haveShip) add(god_hands::kTargetBoat, centre, kGhBoatRadius);
+            for (int i = 0; i < g_ghObjNearN; ++i) {
+                const GhObjNear& o = g_ghObjNear[i];
+                add(o.actor, ld_vec(o.actor + kPos) + Vec3{0, o.radius * 0.5f, 0}, o.radius);
+            }
+        }
+        // the two hands' choices (one target a hand at a time: the other hand takes its next best; nor one the other
+        // hand holds), then each hand's step
+        int best[2];
+        const god_hands::TargetCandidate* cp[2] = {cand[0], cand[1]};
+        const uint32_t exclude[2] = {heldId[1], heldId[0]};
+        for (int h = 0; h < 2; ++h) g_ghTarget[h].cfg = gc.targeting;
+        god_hands::choose_both(g_ghTarget, cp, nc, exclude, best);
+        for (int h = 0; h < 2; ++h) {
+            god_hands::Targeter& t = g_ghTarget[h];
+            const god_hands::TargetState before = t.state;
+            const uint32_t idBefore = t.id;
+            const float latency = t.since;
+            t.step(cand[h], nc[h], best[h], dt, interacting[h], heldId[h]);
+            int at = -1;
+            for (int i = 0; i < nc[h]; ++i)
+                if (t.id && cand[h][i].id == t.id) at = i;
+            if (t.locked() && at >= 0) {
+                const uint32_t id = t.id;
+                on[h] = id == god_hands::kTargetLink ? On::Link : id == god_hands::kTargetBoat ? On::Boat : On::Object;
+                onAt[h] = where[h][at].at;
+                onRadius[h] = where[h][at].radius;
+                if (on[h] == On::Object) onObj[h] = id;
+            }
+            if (gh_target_log() && (t.state != before || t.id != idBefore)) {
+                const god_hands::TargetFit f = at >= 0 ? god_hands::target_fit(cand[h][at], t.cfg, false) : god_hands::TargetFit{};
+                LOG("[vr god hands target] %s hand: %s -> %s, target %s (%u candidates; on it %.2f of its outline %.2f "
+                    "degrees, tier %d, %.0f units away; %.0f ms in the state before)", h ? "right" : "left",
+                    god_hands::target_state_name(before), god_hands::target_state_name(t.state),
+                    t.id == god_hands::kTargetLink ? "Link" : t.id == god_hands::kTargetBoat ? "the boat" : t.id ? "a thing" : "none",
+                    unsigned(nc[h]), at >= 0 ? double(cand[h][at].seen.angle / std::max(cand[h][at].seen.outline, 1e-6f)) : 0.0,
+                    at >= 0 ? double(cand[h][at].seen.outline * 180.0f / kPi) : 0.0, f.tier,
+                    at >= 0 ? double(cand[h][at].distance) : 0.0, double(latency) * 1000.0);
+            }
+            // the world in the way (the game's own line check, once a step from Link's logic: god_hands_line_checks),
+            // for the target this hand is on; a result counts for the target it was made for
+            Proj& p = proj[h];
+            p.checked = false;
+            if (on[h] != On::None) {
+                req.active[h] = true;
+                req.from[h] = p.world;
+                req.to[h] = onAt[h];
+                p.checked = lrFresh && length(lr.to[h] - onAt[h]) < kGhCheckSame;
+                p.blocked = false;
+            }
+        }
+        g_ghLineReq.put(req);
+    }
+    // targeting Link (either hand on him): the lifecycle's GOD_TARGETING, and a light buzz as a hand comes onto him
+    {
+        static On onWas[2] = {On::None, On::None};
+        bool onLink = false;
+        for (int h = 0; h < 2; ++h)
+            g_ghHandBusy[h] = on[h] != On::None || (g_ghGrab.held && g_ghGrab.hand == h) || (g_ghLink.held && g_ghLink.hand == h);
+        for (int h = 0; h < 2; ++h) {
+            if (on[h] == On::Link && onWas[h] != On::Link && !g_ghLink.held) buzz(h, 0.12f, 0.02f);
+            onWas[h] = on[h];
+            onLink = onLink || on[h] == On::Link;
+        }
+        g_ghLife.target(onLink && !g_ghLink.held);
+        gh_life_changed(onLink ? "a Cyclos Hand on Link" : "no hand on Link");
+    }
+    for (int h = 0; h < 2; ++h) {
+        const auto& hand = g_input.hand[h];
+        g_ghPushCooldown[h] = std::max(0.0f, g_ghPushCooldown[h] - dt);
+        // (not the hand holding the GamePad, nor one reaching or pulling it out at a shoulder)
+        const bool grip = g_hhGrip[h].closed && g_hh.hand() != h;
+        const bool press = grip && !g_ghGripWas[h];
+        g_ghGripWas[h] = grip;
+        // (2026-11-25, "holding grip when link or the boat is selected doesn't pull them into your hand") a grip pressed
+        // takes the locked target then or while it is still held (god_hands::HeldGrip; not the toggle's grips)
+        g_ghHeld[h].step(grip, press);
+        const bool take = g_ghHeld[h].takes();
+        if (!proj[h].on) {
+            g_ghTrail[h].clear();
+            if (g_ghGrab.held && g_ghGrab.hand == h) {
+                g_ghGrab = {};
+                LOG("[vr god hands] the boat let go (the hand lost tracking)");
+            }
+            // Link held by an untracked hand: let go after kGhLostRelease (he falls and lands as any release: never left
+            // frozen in the air)
+            if (g_ghLink.held && g_ghLink.hand == h && (g_ghLostTime[h] += dt) >= kGhLostRelease) {
+                g_ghLink = {};
+                g_ghLinkThrowV = {};
+                g_ghLinkThrow = true;
+                g_ghLinkReleased = std::chrono::steady_clock::now();
+                g_ghLife.release();
+                gh_life_changed("let go: the hand holding him lost tracking");
+                gh_fx(kFxRelease, linkMiddle);
+            }
+            continue;
+        }
+        g_ghLostTime[h] = 0;
+        const Vec3 handW = proj[h].world;
+        const Vec3 prevW = g_ghTrail[h].n ? g_ghTrail[h].at[(g_ghTrail[h].head + 7) % 8] : handW;
+        g_ghTrail[h].add(handW, hand.grip.position, v.time);
+        Vec3 velW, velT;
+        float speed = 0;
+        const bool haveVel = g_ghTrail[h].velocity(velW, speed);
+        const bool haveVelT = g_ghTrail[h].tracking_velocity(velT);
+        // a throwing motion of the hand while holding (as the bombs'): let go with the hand's speed
+        const bool thrown = haveVelT && god_hands::throw_motion(velT, kThrowSpeed, kThrowAcross);
+        const Vec3 fwd = to_game_dir(m, rotate(hand.grip.orientation, {0, 0, -1}));
+        const float handYaw = game_heading({fwd.x, 0, fwd.z});
+        const char* why = !grip ? "let go" : "a throwing motion";
+        if (g_ghObj.held && g_ghObj.hand == h) {
+            if (!grip || thrown) {  // its flight from the hand's averaged speed, as seen at its distance
+                const Vec3 p = ld_vec(g_ghObjActor + kPos);
+                Vec3 throwV;
+                if (haveVel) throwV = god_hands::seen_velocity(velW, length(handW - eye), length(p - eye), kGhMaxSpeed);
+                g_ghFlight.start(p, throwV, g_ghObjFloor);
+                g_ghFlightActor = g_ghObjActor;
+                g_ghObj = {};
+                g_ghObjActor = 0;
+                buzz(h, 0.3f, 0.04f);
+                LOG("[vr god hands] thrown by the %s hand (%s) at %.0f units/s", h ? "right" : "left", why, double(length(throwV)));
+            }
+            continue;
+        }
+        if (g_ghLink.held && g_ghLink.hand == h) {
+            if (!grip || thrown) {  // let go: his own fall carries the hand's speed (he is in it; its share: throwScale)
+                g_ghLink = {};
+                // the throw (the headset, 2026-11-22: "the throw doesn't work", a release of 21 units/s): the hand's peak
+                // speed over its last moments (a hand slows just before it lets go), as seen at his distance (he is held out
+                // from the hand: the boat's throw does the same), times kGhLinkThrowBoost and throwScale
+                Vec3 throwV, peak;
+                if (g_ghTrail[h].peak_velocity(peak))
+                    throwV = god_hands::seen_velocity(peak, std::max(length(handW - eye), 1.0f), length(linkMiddle - eye), kGhMaxSpeed) *
+                             (kGhLinkThrowBoost * gc.throwScale);
+                if (length(throwV) > kGhMaxSpeed) throwV = normalize(throwV) * kGhMaxSpeed;
+                g_ghLife.release();
+                gh_life_changed(thrown ? "thrown" : "let go");
+                g_ghLinkThrowV = throwV;
+                g_ghLinkThrow = true;
+                g_ghLinkReleased = std::chrono::steady_clock::now();
+                gh_fx(kFxRelease, linkMiddle);
+                buzz(h, 0.3f, 0.04f);
+                LOG("[vr god hands] Link let go by the %s hand (%s) at %.0f units/s", h ? "right" : "left", why, double(length(throwV)));
+            }
+            continue;
+        }
+        if (g_ghGrab.held && g_ghGrab.hand == h) {
+            if (!grip || thrown) {  // thrown as Link is: the hand's peak speed, as seen at its distance, boosted; then its flight
+                Vec3 throwV, peak;
+                if (g_ghTrail[h].peak_velocity(peak))
+                    throwV = god_hands::seen_velocity(peak, std::max(length(handW - eye), 1.0f), length(centre - eye), kGhMaxSpeed) *
+                             (kGhLinkThrowBoost * gc.throwScale);
+                if (length(throwV) > kGhMaxSpeed) throwV = normalize(throwV) * kGhMaxSpeed;
+                g_ghBoatFlight.start(shipPos, throwV, g_ghWaterY);  // (down to the water it was on)
+                // (no slap from the hand that just threw it: the headset, 049530e, logged a push at 2500 units/s right
+                // after the throw, the throwing hand sweeping through it)
+                g_ghPushCooldown[h] = 1.0f;
+                g_ghBoatDraw = {};
+                g_ghGrab = {};
+                gh_fx(kFxRelease, centre);
+                buzz(h, 0.3f, 0.04f);
+                LOG("[vr god hands] the boat %s by the %s hand at %.0f units/s%s", thrown ? "thrown" : "let go", h ? "right" : "left",
+                    double(length(throwV)), g_ghBoatRide ? " (Link on it)" : "");
+            }
+            continue;
+        }
+        if (g_ghGrab.held || g_ghLink.held || g_ghObj.held) continue;  // (one thing held at a time)
+        // the target this hand is locked on (the targeting, above): a grabbable thing, Link, or the boat. Targeting takes
+        // nothing; the grip does
+        if (take && on[h] == On::Object && onObj[h] && gh_actor_live(onObj[h]) &&
+            god_hands::grabbable(int16_t(ld16(onObj[h] + kActorName)))) {
+            g_ghHeld[h].use();
+            const uint32_t obj = onObj[h];
+            const Vec3 p = ld_vec(obj + kPos);
+            g_ghObj.take(h, eye, handW, p, 0, handYaw);
+            g_ghObj.floor = false;
+            g_ghObjActor = obj;
+            g_ghObjRadius = onRadius[h];
+            g_ghObjFloor = p.y;
+            if (g_ghFlightActor == obj) g_ghFlight = {}, g_ghFlightActor = 0;  // (caught in flight)
+            buzz(h, 0.4f, 0.04f);
+            LOG("[vr god hands] a %s taken by the %s hand (%.0f units away)", god_hands::grabbable(int16_t(ld16(obj + kActorName)))->name,
+                h ? "right" : "left", double(length(p - eye)));
+            continue;
+        }
+        // a grip on Link before the world between the palm and him was checked: kept a moment (taken once checked clear)
+        if (take && on[h] == On::Link && !proj[h].checked) g_ghPendingPress[h] = kGhPendingPress;
+        bool pressLink = take && on[h] == On::Link && proj[h].checked;
+        if (g_ghPendingPress[h] > 0) {
+            g_ghPendingPress[h] -= dt;
+            if (!grip || on[h] != On::Link) g_ghPendingPress[h] = 0;
+            else if (proj[h].checked) pressLink = true, g_ghPendingPress[h] = 0;
+        }
+        if (pressLink && linkOk && !g_ghLife.capture()) {
+            g_ghHeld[h].use();  // (once: a held grip doesn't retry, and log, each frame)
+            LOG("[vr god hands] Link not captured: %s (still in the Cyclos Hands' care)", god_hands::god_state_name(g_ghLife.state));
+            continue;
+        }
+        if (pressLink && linkOk) {
+            g_ghHeld[h].use();
+            gh_life_changed("the grip on Link");
+            gh_fx(kFxCapture, linkMiddle);
+            const float linkYaw = s16_to_radians(int16_t(ld16(link + kShapeAngleY)));
+            g_ghLink.take(h, eye, handW, linkCentre, linkYaw, handYaw);
+            g_ghLink.floor = false;  // (he can be lifted anywhere while held)
+            // the telekinetic pull: from where he is to the hold, its time by the distance (a far one travels visibly),
+            // its path arcing up kGhLinkLiftOff at once (out of the water his jump off the boat would put him in, with no
+            // instant lift: the headset, 2026-11-22, swimming (action 0x35) held him at the surface)
+            g_ghLinkDraw.start(linkCentre, god_hands::pull_duration(length(handW - linkCentre)), kGhLinkLiftOff);
+            g_ghLife.pulling();
+            gh_life_changed("pulled towards the hand");
+            g_ghLinkGetOff = (ld32(play() + kPlayPlayerStatus0) & kShipRide) != 0;
+            g_ghLinkTarget = linkPos;
+            // (the water's height, kept while he is held; on land none)
+            g_ghLinkWaterY = !haveShip ? -1.0e9f : g_ghDrift.active() ? g_ghWaterY : shipPos.y;
+            g_ghShipHold = haveShip;
+            g_ghShipHoldPos = shipPos;
+            // (no boat: none. The crash in third person on foot, 2026-11-22, captures/crash-20261122-234253.log: read of
+            // guest 0x32A, the boat's turn read from boat 0 + 0x328 + 2 in this line, symbolized on the build that crashed)
+            g_ghShipHoldYaw = haveShip ? int16_t(ld16(ship + kShipShapeAngle + 2)) : int16_t(0);
+            g_ghLinkYaw = linkYaw;
+            g_ghLinkSession = true;
+            g_ghDrift = {};
+            if (!g_ghCamHold) g_ghCamAt = camAt, g_ghCamHeading = heading;
+            g_ghCamHold = true;
+            buzz(h, 0.5f, 0.05f);
+            LOG("[vr god hands] Link taken by the %s hand (%.0f units away)%s", h ? "right" : "left",
+                double(length(linkCentre - eye)), g_ghLinkGetOff ? ": off the boat" : "");
+            continue;
+        }
+        if (take && on[h] == On::Boat) {
+            g_ghHeld[h].use();
+            g_ghGrab.take(h, eye, handW, centre, shipYaw, handYaw);
+            g_ghWaterY = g_ghDrift.active() || g_ghBoatFlight.active ? g_ghWaterY : shipPos.y;
+            g_ghGrab.baseY = g_ghWaterY + kGhBoatCentreUp;
+            g_ghGrab.floor = false;  // (lifted anywhere over the water, as Link)
+            g_ghDrift = {};
+            g_ghBoatFlight = {};  // (caught in flight)
+            g_ghBoatDraw.start(centre, god_hands::pull_duration(length(handW - centre)), kGhBoatLiftOff);
+            // Link on it: he rides with it, at his place on its deck
+            const bool onBoat = linkOk && (ld32(play() + kPlayPlayerStatus0) & kShipRide) != 0;
+            if (onBoat && !g_ghBoatRide) {
+                g_ghRideLocal = rotate(conjugate(boat_rotation(0.0f, shipYaw, 0.0f)), linkPos - shipPos);
+                g_ghRideYaw0 = s16_to_radians(int16_t(ld16(link + kShapeAngleY)));
+                g_ghRideShip0 = shipYaw;
+                g_ghRideTarget = linkPos;
+                g_ghRideYaw = g_ghRideYaw0;
+                g_ghBoatRide = finite(g_ghRideLocal);
+                if (g_ghBoatRide)
+                    LOG("[vr god hands] Link rides with the boat (%.0f, %.0f, %.0f on its deck)", double(g_ghRideLocal.x),
+                        double(g_ghRideLocal.y), double(g_ghRideLocal.z));
+            }
+            if (!g_ghCamHold) g_ghCamAt = camAt, g_ghCamHeading = heading;
+            g_ghCamHold = true;
+            buzz(h, 0.5f, 0.05f);
+            LOG("[vr god hands] the boat taken by the %s hand (%.0f units away)", h ? "right" : "left", double(length(centre - eye)));
+            continue;
+        }
+        if (press && proj[h].blocked) {
+            buzz(h, 0.15f, 0.02f);
+            LOG("[vr god hands] the %s palm's ray is blocked by the world: nothing taken", h ? "right" : "left");
+        }
+        // a slap: a hand swung through the boat as seen (the grip open), as before
+        // (2026-11-25, "when you pull out the tablet it throws the boat into the ocean"): never the hand reaching for,
+        // pulling out or holding the GamePad (`grip` is false for it, so it counted as an open hand and its pull up
+        // through the boat pushed it), and never a hand in the GamePad's grab zones (g_hhInZone: going to the holster)
+        // (2026-11-25, "the boat just kept getting pushed away" while selecting it or Link: the hand reaching out to point
+        // swept across it as seen) a swing sideways, down or up, not a reach forward (god_hands::slap_swing; 2026-11-26,
+        // "slapping the boat around is too hard now": refusing every hand pointing or with its ray on a target refused
+        // nearly every slap)
+        const god_hands::SlapSwing swing = haveVelT ? god_hands::slap_swing(velT, rotate(v.head.orientation, {0, 0, -1}),
+                                                                            gc.slapSpeed, gc.slapAcross)
+                                                    : god_hands::SlapSwing{};
+        const bool slapHand = god_hands::slap_allowed(swing.swing, g_hh.hand() == h, g_hhInZone[h].load());
+        const bool sweep = haveShip && !grip && haveVel && g_ghPushCooldown[h] <= 0 &&
+                           god_hands::swept_through(eye, prevW, handW, centre, kGhBoatRadius, speed, kGhPushSpeed);
+        if (sweep && !slapHand) {
+            // (a hand through the boat as seen, not pushing it: why, at most twice a second a hand)
+            static int64_t refusedAt[2] = {};
+            if (const int64_t t = gh_now_ns(); t - refusedAt[h] > 500000000) {
+                refusedAt[h] = t;
+                LOG("[vr god hands] the %s hand crossed the boat without pushing it: %s (across %.2f m/s, forward/back %.2f; a "
+                    "slap takes %.2f across and %.2f times the forward/back)", h ? "right" : "left",
+                    g_hh.hand() == h ? "it holds the tablet" : g_hhInZone[h].load() ? "in the tablet's grab zone"
+                    : !haveVelT ? "no speed yet" : swing.across < gc.slapSpeed ? "too slow across the view" : "moving forward or back more than across (a reach)",
+                    double(swing.across), double(swing.out), double(gc.slapSpeed), double(gc.slapAcross));
+            }
+        }
+        if (sweep && slapHand) {
+            const Vec3 pushV = god_hands::seen_velocity(velW, length(handW - eye), length(centre - eye), kGhMaxSpeed);
+            if (!g_ghDrift.active()) g_ghWaterY = shipPos.y;
+            g_ghDrift.kick(pushV);
+            g_ghPushCooldown[h] = 0.3f;
+            if (!g_ghCamHold) g_ghCamAt = camAt, g_ghCamHeading = heading;
+            g_ghCamHold = true;
+            buzz(h, 0.35f, 0.03f);
+            LOG("[vr god hands] the boat pushed by the %s hand at %.0f units/s (the hand %.2f m/s across, %.2f forward/back%s)",
+                h ? "right" : "left", double(length(pushV)), double(swing.across), double(swing.out),
+                on[h] == On::Boat ? "; its ray on the boat" : on[h] != On::None ? "; its ray on another target" : "");
+        }
+        // a thrust (2026-11-26, the owner: "in and out motion (reference sword thrusting) with god hands should push the
+        // boat forward"): the open hand pushed forward fast (god_hands::thrust_push), over the boat as seen or its ray on
+        // it, pushes it away along the hand's push. A thrust hardly crosses the boat as seen (it moves along the line of
+        // sight), so it is judged by the hand over it, not swept_through. Never the tablet's hand or one in its zones
+        const god_hands::ThrustPush thrust = haveVelT ? god_hands::thrust_push(velT, rotate(v.head.orientation, {0, 0, -1}),
+                                                                                gc.thrustSpeed, gc.thrustForward)
+                                                      : god_hands::ThrustPush{};
+        const bool aimedAtBoat = haveShip && (on[h] == On::Boat || god_hands::over(eye, handW, centre, kGhBoatRadius, kGhGrabMargin));
+        const bool thrustReady = haveShip && !grip && haveVel && g_ghPushCooldown[h] <= 0 && aimedAtBoat &&
+                                 g_hh.hand() != h && !g_hhInZone[h].load();
+        if (thrustReady && thrust.thrust) {
+            const Vec3 pushV = god_hands::seen_velocity(velW, length(handW - eye), length(centre - eye), kGhMaxSpeed);
+            if (!g_ghDrift.active()) g_ghWaterY = shipPos.y;
+            g_ghDrift.kick(pushV);
+            g_ghPushCooldown[h] = 0.3f;
+            if (!g_ghCamHold) g_ghCamAt = camAt, g_ghCamHeading = heading;
+            g_ghCamHold = true;
+            buzz(h, 0.35f, 0.03f);
+            LOG("[vr god hands] the boat thrust away by the %s hand at %.0f units/s (the hand %.2f m/s forward of %.2f%s)",
+                h ? "right" : "left", double(length(pushV)), double(thrust.forward), double(thrust.total),
+                on[h] == On::Boat ? "; its ray on the boat" : "");
+        } else if (thrustReady && haveVelT && thrust.forward >= 0.8f) {
+            // (a hand moving forward over the boat at a reach's speed or more, not thrusting it: why, at most twice a
+            // second a hand)
+            static int64_t refusedAt[2] = {};
+            if (const int64_t t = gh_now_ns(); t - refusedAt[h] > 500000000) {
+                refusedAt[h] = t;
+                LOG("[vr god hands] the %s hand moved forward over the boat without thrusting it: %s (forward %.2f m/s of "
+                    "%.2f; a thrust takes %.2f forward and %.2f of the whole)", h ? "right" : "left",
+                    thrust.forward < gc.thrustSpeed ? "too slow" : "not forward enough",
+                    double(thrust.forward), double(thrust.total), double(gc.thrustSpeed), double(gc.thrustForward));
+            }
+        }
+    }
+    // the palms' rays drawn (the yellow glow), both hands at once (the laser's two pairs, asked for 2026-11-22): each free
+    // hand's to its target's centre (the bright dot; on Link the glowing ring round him), else out to its grab distance
+    // (the dim dot), or short at what blocks it; a hand holding Link: the tether to him and the ring round him
+    {
+        auto holding = [&](int h) {
+            return (g_ghGrab.held && g_ghGrab.hand == h) || (g_ghLink.held && g_ghLink.hand == h) || (g_ghObj.held && g_ghObj.hand == h);
+        };
+        auto ray_of = [&](int h) {
+            LaserView r;
+            const auto& hand = g_input.hand[h];
+            r.from = proj[h].tip;
+            r.eye = v.head.position;
+            r.glow = true;
+            (void)hand;
+            const float ringH = (linkCylOk ? linkCylH : 2.0f * kGhLinkCentreUp) / std::max(m.unitsPerMetre, 1.0f);
+            if (g_ghLink.held && g_ghLink.hand == h && linkOk) {
+                r.from = hand.grip.position;  // (the tether from the hand holding him)
+                r.to = to_xr_point(m, linkMiddle);
+                r.valid = true;
+                r.ring = ringH * 1.2f;
+            } else if (holding(h) || g_hh.hand() == h) {
+                return LaserView{};  // (holding the boat or a thing, or the GamePad: no ray)
+            } else if (on[h] != On::None && g_ghTarget[h].ray_shown()) {
+                // (the owner's targeting spec, 2026-11-25: rays "only appear when a valid character or object is actively
+                // being targeted") the locked target: the ray to it, growing in (Targeter fade), and its highlight ring
+                r.to = to_xr_point(m, onAt[h]);
+                r.valid = true;
+                r.fade = g_ghTarget[h].fade;
+                if (on[h] == On::Link) r.ring = ringH * 1.4f;  // (the highlight round him)
+                // (and round the boat: "the boat never gets selected in the by the halo feature", 2026-11-22; a thing too)
+                else r.ring = onRadius[h] * 2.2f / std::max(m.unitsPerMetre, 1.0f);
+            } else if (g_ghTarget[h].state == god_hands::TargetState::Lost && g_ghTarget[h].ray_shown() && g_ghLastRay[h].visible) {
+                // the target just lost: its last ray thinning out, then none
+                r = g_ghLastRay[h];
+                r.fade = g_ghTarget[h].fade;
+                return r;
+            } else {
+                return LaserView{};  // (no target: no ray, at rest or moving, pointing or not)
+            }
+            r.visible = finite(r.from) && finite(r.to) && finite(r.eye);
+            if (r.visible) g_ghLastRay[h] = r;
+            return r;
+        };
+        const LaserView right = proj[1].on ? ray_of(1) : LaserView{}, left = proj[0].on ? ray_of(0) : LaserView{};
+        const int next = 1 - g_ghRayIdx.load(std::memory_order_relaxed);
+        g_ghRayBuf[next] = right.visible ? right : left;
+        g_ghRay2Buf[next] = right.visible ? left : LaserView{};
+        g_ghRayIdx.store(next, std::memory_order_release);
+        g_ghRayAtNs.store(gh_now_ns(), std::memory_order_release);
+        static On loggedOn[2] = {On::None, On::None};
+        static bool loggedBlocked[2] = {};
+        for (int h = 0; h < 2; ++h)
+            if (proj[h].on && (on[h] != loggedOn[h] || proj[h].blocked != loggedBlocked[h])) {
+                loggedOn[h] = on[h];
+                loggedBlocked[h] = proj[h].blocked;
+                LOG("[vr god hands] the %s finger's ray on %s (grab distance %.0f units)", h ? "right" : "left",
+                    on[h] == On::Link ? "Link" : on[h] == On::Boat ? "the boat" : on[h] == On::Object ? "a thing" :
+                    proj[h].blocked ? "the world: blocked" : "nothing",
+                    double(proj[h].reach));
+            }
+    }
+    // a held thing's place (under the hand as seen, as before), and a thrown one's flight
+    if (g_ghObj.held) {
+        if (!gh_actor_live(g_ghObjActor)) {
+            LOG("[vr god hands] the held thing is gone");
+            g_ghObj = {};
+            g_ghObjActor = 0;
+        } else if (proj[g_ghObj.hand].on) {
+            Vec3 target;
+            float yaw;
+            g_ghObj.place(eye, proj[g_ghObj.hand].world, 0, target, yaw);
+            st_vec(g_ghObjActor + kPos, target);
+            st_vec(g_ghObjActor + kSpeed, {0, 0, 0});
+            stf32(g_ghObjActor + kSpeedF, 0.0f);
+        }
+    }
+    if (g_ghFlight.active) {
+        if (!gh_actor_live(g_ghFlightActor)) {
+            g_ghFlight = {};
+            g_ghFlightActor = 0;
+        } else {
+            st_vec(g_ghFlightActor + kPos, g_ghFlight.step(dt));
+            st_vec(g_ghFlightActor + kSpeed, {0, 0, 0});
+            stf32(g_ghFlightActor + kSpeedF, 0.0f);
+            if (!g_ghFlight.active) g_ghFlightActor = 0;  // (down: its own logic again)
+        }
+    }
+    // Link's place while held (written here, before and after each of his steps: god_hands_link_before/_step): drawn into
+    // the hand's palm, turned with the hand
+    if (g_ghLink.held && linkOk && proj[g_ghLink.hand].on) {
+        const auto& hand = g_input.hand[g_ghLink.hand];
+        const Vec3 palmW = proj[g_ghLink.hand].world;
+        const Vec3 fwd = to_game_dir(m, rotate(hand.grip.orientation, {0, 0, -1}));
+        const bool was = g_ghLinkDraw.arrived();
+        // the hold: out from the hand away from the eyes (holdOut: he is the game's size, and at the hand itself he
+        // filled the view and went through the hand) and under it (holdDrop), tilted with the hand
+        const Vec3 away = normalize(Vec3{palmW.x - eye.x, 0, palmW.z - eye.z});
+        Vec3 holdAt = palmW + (finite(away) ? away * gc.holdOut : Vec3{}) - Vec3{0, gc.holdDrop, 0};
+        // (never under the water: the headset, 2026-11-22, a hand lowered put the hold under the surface, the game made
+        // him swim, and swimming held him at the surface, 97 to 133 units from the hold) his feet at least
+        // kGhHoldAboveWater over it (the water: the boat's height, or where it was when taken)
+        const float waterY = g_ghLinkWaterY;  // (measured at the take: the boat rides up and down without him, the
+                                               // headset 2026-11-22, and the hold went up and down with it)
+        const float lowest = waterY + kGhHoldAboveWater + kGhLinkCentreUp;
+        if (holdAt.y < lowest) {
+            holdAt.y = lowest;
+            static int logged = 0;
+            if (logged++ < 5) LOG("[vr god hands] Link's hold kept over the water (the hand lowered under it)");
+        }
+        {
+            const Vec3 up = to_game_dir(m, rotate(hand.grip.orientation, {0, 1, 0}));
+            const Vec3 fw = normalize(Vec3{fwd.x, 0, fwd.z});
+            const Vec3 right{-fw.z, 0, fw.x};
+            g_ghLinkTiltX = god_hands::clamp_tilt(-std::asin(std::clamp(fwd.y, -1.0f, 1.0f)));
+            g_ghLinkTiltZ = god_hands::clamp_tilt(std::atan2(dot(up, right), std::max(up.y, 1e-3f)));
+            g_ghLinkTilted = true;
+        }
+        const Vec3 centreNow = g_ghLinkDraw.step(holdAt, dt);
+        if (g_ghLinkDraw.arrived() && !was) {
+            LOG("[vr god hands] Link in the %s hand's palm (%.0f units from the eye, pulled %.2f s)", g_ghLink.hand ? "right" : "left",
+                double(length(palmW - eye)), double(g_ghLinkDraw.duration));
+            g_ghLife.arrived();
+            gh_life_changed("in the hand");
+            buzz(g_ghLink.hand, 0.3f, 0.04f);
+        }
+        g_ghLinkTarget = centreNow - Vec3{0, kGhLinkCentreUp, 0};
+        // (diagnostics, "the god hands and camera keep going up and down when we hold link") once a second while held:
+        // the Free Roam Camera's height (held still), the eye's in the world, his hold's and where he is
+        {
+            static auto last = std::chrono::steady_clock::now();
+            if (std::chrono::steady_clock::now() - last > std::chrono::seconds(1)) {
+                last = std::chrono::steady_clock::now();
+                LOG("[vr god hands] holding Link: camera at height %.0f (held %s), eye %.0f, hold %.0f, Link %.0f (water %.0f)",
+                    double(at.y), g_ghCamHold ? "still" : "NOT still", double(eye.y), double(holdAt.y - kGhLinkCentreUp),
+                    double(linkPos.y), double(waterY));
+            }
+        }
+        g_ghLinkYaw = wrap_radians(g_ghLink.yaw0 + wrap_radians(game_heading({fwd.x, 0, fwd.z}) - g_ghLink.handYaw0));
+        st_vec(link + kPos, g_ghLinkTarget);
+    }
+    // the boat's place: held (under the hand as seen, as before), drifting (its own sailing plus the drift), or its own
+    if (!haveShip) {
+        if (g_ghGrab.held) g_ghGrab = {};  // (no boat any more)
+        g_ghDrift = {};
+    }
+    // (the headset, 049530e: "the boats height never changed it's locked to the sea level and can't get higher that it's
+    // jump distance": the height written here was put back between 60 below and 40 above the sea by the boat's own
+    // step, daShip_c::setYPos, every step; its place across stayed) held or flying, the boat is in its own flying state
+    // (its hop's), which that step leaves alone, and has no speed of its own; down at the water, it lands by itself
+    if (haveShip && (g_ghGrab.held || g_ghBoatFlight.active)) {
+        const uint32_t flags = ld32(ship + kShipStateFlag);
+        if (!(flags & kShipFlyFlag)) {
+            static int logged = 0;
+            if (logged++ < 10) LOG("[vr god hands] the boat in its flying state (its sea-level hold off) while %s", g_ghGrab.held ? "held" : "thrown");
+        }
+        st32(ship + kShipStateFlag, (flags | kShipFlyFlag) & ~kShipLandFlag);
+        st_vec(ship + kSpeed, {0, 0, 0});
+        stf32(ship + kSpeedF, 0.0f);
+        static auto lastH = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() - lastH > std::chrono::seconds(1)) {
+            lastH = std::chrono::steady_clock::now();
+            LOG("[vr god hands] the boat %s: %.0f units above the water it was on", g_ghGrab.held ? "held" : "in flight",
+                double(shipPos.y - g_ghWaterY));
+        }
+    }
+    if (!haveShip) {
+        // (no boat: let go above)
+    } else if (g_ghGrab.held && proj[g_ghGrab.hand].on) {
+        // held as Link is: pulled into the hand's hold (out from the hand away from the eyes, further than his as it is
+        // larger, under it), never under the water, turned with the hand
+        const auto& hand = g_input.hand[g_ghGrab.hand];
+        const Vec3 fwd = to_game_dir(m, rotate(hand.grip.orientation, {0, 0, -1}));
+        const Vec3 palmW = proj[g_ghGrab.hand].world;
+        const Vec3 away = normalize(Vec3{palmW.x - eye.x, 0, palmW.z - eye.z});
+        Vec3 holdAt = palmW + (finite(away) ? away * (gc.holdOut + kGhBoatHoldOut) : Vec3{}) - Vec3{0, gc.holdDrop, 0};
+        holdAt.y = std::max(holdAt.y, g_ghWaterY + kGhBoatCentreUp);
+        const bool was = g_ghBoatDraw.arrived();
+        const Vec3 target = g_ghBoatDraw.step(holdAt, dt);
+        if (g_ghBoatDraw.arrived() && !was) {
+            LOG("[vr god hands] the boat in the %s hand (pulled %.2f s)", g_ghGrab.hand ? "right" : "left", double(g_ghBoatDraw.duration));
+            buzz(g_ghGrab.hand, 0.3f, 0.04f);
+        }
+        const float yaw = wrap_radians(g_ghGrab.yaw0 + wrap_radians(game_heading({fwd.x, 0, fwd.z}) - g_ghGrab.handYaw0));
+        st_vec(ship + kPos, target - Vec3{0, kGhBoatCentreUp, 0});
+        const int16_t a = radians_to_s16(yaw);
+        st16(ship + kShipShapeAngle + 2, uint16_t(a));
+        st16(ship + kHeading, uint16_t(a));
+        stf32(ship + kSpeedF, 0.0f);
+    } else if (g_ghBoatFlight.active) {
+        // thrown: its flight down to the water, then gliding on with its speed across (the drift), as a landing
+        const Vec3 p = g_ghBoatFlight.step(dt);
+        st_vec(ship + kPos, p);
+        stf32(ship + kSpeedF, 0.0f);
+        if (!g_ghBoatFlight.active) {
+            const Vec3 v = g_ghBoatFlight.velocity;
+            g_ghDrift.kick({v.x, 0, v.z});
+            g_ghDrift.lift = 0;
+            gh_fx(kFxLandWater, p);
+            for (int h = 0; h < 2; ++h) buzz(h, 0.25f, 0.05f);
+            LOG("[vr god hands] the boat landed on the water (gliding on at %.0f units/s)%s", double(std::sqrt(v.x * v.x + v.z * v.z)),
+                g_ghBoatRide ? ", Link with it" : "");
+        }
+    } else if (g_ghShipHold && haveShip && (g_ghLink.held || g_ghLinkSession.load())) {
+        st_vec(ship + kPos, g_ghShipHoldPos);  // (still while he is held, flying or landing)
+        st16(ship + kShipShapeAngle + 2, uint16_t(g_ghShipHoldYaw));
+        st16(ship + kHeading, uint16_t(g_ghShipHoldYaw));
+        stf32(ship + kSpeedF, 0.0f);
+    } else if (g_ghDrift.active()) {
+        const Vec3 move = g_ghDrift.step(dt);
+        Vec3 p = shipPos + Vec3{move.x, 0, move.z};
+        p.y = g_ghWaterY + g_ghDrift.lift;
+        st_vec(ship + kPos, p);
+    }
+    // Link riding with the carried or flying boat: at his place on its deck, turned with it (here, and before and after
+    // each of his steps: god_hands_link_before/_step), until it is down on the water again
+    if (g_ghBoatRide) {
+        if (!haveShip || !linkOk || g_ghLink.held || (!g_ghGrab.held && !g_ghBoatFlight.active)) {
+            g_ghBoatRide = false;
+            LOG("[vr god hands] Link's ride with the boat ends (%s; his action 0x%X)", !haveShip ? "no boat" : !linkOk ? "no Link"
+                : g_ghLink.held ? "taken himself" : "the boat is down", linkOk ? ld32(link + kCurProc) : 0u);
+        } else {
+            const float boatYaw = s16_to_radians(int16_t(ld16(ship + kShipShapeAngle + 2)));
+            const Vec3 boatPos = ld_vec(ship + kPos);
+            g_ghRideTarget = boatPos + rotate(boat_rotation(0.0f, boatYaw, 0.0f), g_ghRideLocal);
+            g_ghRideYaw = wrap_radians(g_ghRideYaw0 + wrap_radians(boatYaw - g_ghRideShip0));
+            if (finite(g_ghRideTarget)) st_vec(link + kPos, g_ghRideTarget);
+        }
+    }
+    if (g_ghCamHold && !g_ghGrab.held && !g_ghDrift.active() && !g_ghBoatFlight.active && !g_ghLink.held && !g_ghLinkSession.load()) {
+        g_ghCamHold = false;  // settled: the camera eases back to following the boat
+        g_ghCamEase = 0;
+    }
+    if (g_ghShipHold && !g_ghLink.held && !g_ghLinkSession.load()) {
+        g_ghShipHold = false;
+        LOG("[vr god hands] the boat free again (Link landed)");
+    }
+    if (!g_ghCamHold && g_ghCamEase < 1) g_ghCamEase = std::min(1.0f, g_ghCamEase + dt / 1.0f);
+}
+
+// in Link's execute (after his logic): his jump off the boat when he is taken from it, held still in the hand, and
+// his speed given on release (stage 4)
+// before Link's execute: while held, his place is set before his own logic as well (the headset, 2026-11-22: "it doesn't
+// pull link into your hand when you hold grip it throws him": set only after his logic and in the camera's pass, his
+// model was placed by his own logic first, his jump off the boat, and drawn there; the palm's ray still found him by
+// the boat while "held"). His old place too (his collision moves from old to new), his speed none
+constexpr uint32_t kOldPos = 0x300;  // fopAc_ac_c::old.pos
+// (2026-11-24, a headset log: Link let go 0.2 s after he was taken off the boat, still in his own jump off it, SHIP_GET_OFF
+// 0x90: "in the air, vertical speed 0.0", he hung there in GOD_FALLING for good, the 12 s recovery putting him back over
+// the boat again and again, the view and the God Hands kept for him: "he never came back ... I was just stuck with the
+// boat") a boat procedure (SHIP_READY 0x86 to SHIP_RESTART 0x91) with Link not riding it has no fall of its own: put in
+// the game's fall (daPy_lk_c::procFall_init 023F6564, type 1, morf 6), as swimming is while held. True: done
+bool gh_fall_from_ship_proc(uint32_t link, Cpu* cpu, const char* when) {
+    const uint32_t proc = ld32(link + kCurProc);
+    if (!cpu || !ship_ride_proc(proc) || (ld32(play() + kPlayPlayerStatus0) & kShipRide)) return false;
+    const Cpu saved = *cpu;
+    cpu->f[1].ps0 = 6.0;
+    guest_call(cpu, GC(0x023F6564), {link, 1});
+    *cpu = saved;
+    LOG("[vr god hands] Link %s in a boat action off the boat (0x%X): put in his fall (0x%X)", when, proc, ld32(link + kCurProc));
+    return true;
+}
+constexpr uint32_t kNormalSpeed = 0x6A14;  // daPy_lk_c::mNormalSpeed (his speed across: the fall moves him by it)
+// (2026-11-22, the cause of "links not coming in towards the hands") daPy_lk_c::execute starts with
+// current.pos = l_debug_keep_pos and the angles from l_debug_shape_angle / l_debug_current_angle, saved at its end
+// (decomp d_a_player_main_04.cpp 4084 and 4625; mods/jump.cpp kHeldPos): a place written before his logic was thrown
+// away, and he went on falling from the saved one. The held place is written there too
+const uint32_t kLinkKeepPos = GD(0x1046CD48), kLinkKeepShapeAngle = GD(0x1046CD10), kLinkKeepAngle = GD(0x1046CD08);
+void gh_hold_link_place(uint32_t link, Vec3 pos, int16_t yaw, int16_t tiltX, int16_t tiltZ) {
+    st_vec(link + kPos, pos);
+    st_vec(link + kOldPos, pos);
+    st_vec(kLinkKeepPos, pos);
+    st16(link + kShapeAngleY, uint16_t(yaw));
+    st16(link + kHeading, uint16_t(yaw));
+    st16(link + kShapeAngleX, uint16_t(tiltX));
+    st16(link + kShapeAngleZ, uint16_t(tiltZ));
+    st16(kLinkKeepShapeAngle + 0, uint16_t(tiltX));
+    st16(kLinkKeepShapeAngle + 2, uint16_t(yaw));
+    st16(kLinkKeepShapeAngle + 4, uint16_t(tiltZ));
+    st16(kLinkKeepAngle + 2, uint16_t(yaw));
+}
+bool line_hit(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to, Vec3& at);  // (the game's line check, below)
+void god_hands_link_before(uint32_t link, Cpu* cpu) {
+    std::lock_guard<std::mutex> lock(g_ghMu);
+    if (!g_ghLink.held && g_ghBoatRide && finite(g_ghRideTarget)) {  // (riding with the carried boat: on its deck)
+        gh_hold_link_place(link, g_ghRideTarget, radians_to_s16(g_ghRideYaw), 0, 0);
+        st_vec(link + kSpeed, {0, 0, 0});
+        stf32(link + kSpeedF, 0.0f);
+        return;
+    }
+    if (!g_ghLink.held || !finite(g_ghLinkTarget)) return;
+    // the pull's path through the world: where the next place is behind something solid, he stops this side of it
+    // (the game's line check from where he is; the path goes on once the hand moves to a clear line)
+    if (g_ghLife.state == god_hands::GodState::Pulling && cpu) {
+        const Vec3 from = ld_vec(link + kPos) + Vec3{0, kGhLinkCentreUp, 0}, to = g_ghLinkTarget + Vec3{0, kGhLinkCentreUp, 0};
+        Vec3 hit;
+        if (length(to - from) > 1.0f && line_hit(cpu, link, from, to, hit)) {
+            const Vec3 dir = normalize(to - from);
+            const Vec3 stop = hit - dir * kGhBlockMargin;
+            if (finite(stop)) {
+                g_ghLinkTarget = stop - Vec3{0, kGhLinkCentreUp, 0};
+                static int logged = 0;
+                if (logged++ < 10) LOG("[vr god hands] Link's pull stopped short of the world (%.0f units from the hit)", double(kGhBlockMargin));
+            }
+        }
+    }
+    gh_hold_link_place(link, g_ghLinkTarget, radians_to_s16(g_ghLinkYaw), g_ghLinkTilted ? radians_to_s16(g_ghLinkTiltX) : 0,
+                       g_ghLinkTilted ? radians_to_s16(g_ghLinkTiltZ) : 0);
+    st_vec(link + kSpeed, {0, 0, 0});
+    stf32(link + kSpeedF, 0.0f);
+}
+void god_hands_link_step(uint32_t link, Cpu* cpu) {
+    std::lock_guard<std::mutex> lock(g_ghMu);
+    // after a release: his landing (vr_god_hands.h CaptureLifecycle), from what he stands in this step. Sailing's views
+    // (and God Mode in them) carry on until it is confirmed; then his own state again
+    if (g_ghLife.airborne() || g_ghLife.state == god_hands::GodState::Landed || g_ghLife.state == god_hands::GodState::Exiting) {
+        const uint32_t proc = ld32(link + kCurProc);
+        const uint32_t pl = play();
+        const uint32_t ship = pl ? ld32(pl + kPlayShip) : 0;
+        const Vec3 pos = ld_vec(link + kPos), shipPos = ship ? ld_vec(ship + kPos) : Vec3{};
+        static Vec3 prevPos, prevShip;
+        static bool havePrev = false;
+        god_hands::LandingFacts f;
+        f.onBoat = pl && (ld32(pl + kPlayPlayerStatus0) & kShipRide);
+        // his ground collider's flags (dBgS_Acch m_flags, Link + 0x834): GROUND_HIT 0x20 (ground, a platform, terrain:
+        // contact, whatever he is doing), WATER_HIT 0x800 / WATER_IN 0x1000; the swimming actions a second word
+        const uint32_t acch = ld32(link + 0x834);
+        f.onGround = (acch & 0x20) != 0;
+        f.inWater = (acch & (0x800 | 0x1000)) != 0 || (proc >= 0x34 && proc <= 0x38);
+        f.vy = ldf32(link + kSpeed + 4);
+        f.moved = havePrev ? length((pos - prevPos) - (f.onBoat && ship ? shipPos - prevShip : Vec3{})) : 0.0f;
+        f.belowWorld = ship && finite(shipPos) && pos.y < shipPos.y - 3000.0f;
+        prevPos = pos, prevShip = shipPos, havePrev = true;
+        static uint32_t loggedProc = 0xFFFFFFFF;
+        if (g_ghLife.airborne() && proc != loggedProc) {
+            loggedProc = proc;
+            LOG("[vr god hands] released Link: action 0x%X (%s%s%s), vertical speed %.1f", proc, f.onBoat ? "on the boat" : "",
+                f.onGround ? "on his feet" : "", f.inWater ? "in the water" : !f.onBoat && !f.onGround ? "in the air" : "",
+                double(f.vy));
+        }
+        const god_hands::GodState before = g_ghLife.state;
+        g_ghLife.step(f, 1.0f / float(kStepsPerSecond));
+        if (g_ghLife.recover) {  // (still falling after kFallTimeout, or out of the world: put over the boat, still falling)
+            g_ghLife.recover = false;
+            if (ship && finite(shipPos)) {
+                st_vec(link + kPos, shipPos + Vec3{0, 150.0f, 0});
+                st_vec(link + kOldPos, shipPos + Vec3{0, 150.0f, 0});
+                st_vec(link + kSpeed, {0, 0, 0});
+                stf32(link + kSpeedF, 0.0f);
+                LOG("[vr god hands] Link still falling after %.0f s or out of the world: put back over the boat to land there",
+                    double(god_hands::CaptureLifecycle::kFallTimeout));
+            }
+            gh_fall_from_ship_proc(link, cpu, "still falling");  // (a boat action has no fall: his own, so he lands)
+        }
+        if (g_ghLife.state != before) {
+            if (g_ghLife.state == god_hands::GodState::Landed) {
+                gh_fx(f.inWater ? kFxLandWater : kFxLandGround, pos);  // (shown at his next step)
+                g_ghLinkSession = false;  // (his own state again: sailing's views as the game has them)
+                g_ghLinkThrow = false;
+                havePrev = false;
+                loggedProc = 0xFFFFFFFF;
+                gh_life_changed(f.inWater ? "landed in the water" : f.onBoat ? "landed on the boat" : "landed on his feet");
+                for (int h = 0; h < 2; ++h) session().haptic(h, 0.25f, 0.05f);
+            } else {
+                gh_life_changed(g_ghLife.state == god_hands::GodState::Falling && before == god_hands::GodState::Landing
+                                    ? "off again: still in the air"
+                                : g_ghLife.state == god_hands::GodState::Landing ? "touching down"
+                                : g_ghLife.state == god_hands::GodState::Exiting ? "his own state again"
+                                                                                 : "released");
+            }
+        }
+    }
+    // (diagnostics) while held: how far his own logic moved him from where he was set, once a second
+    if (g_ghLink.held) {
+        static auto lastLog = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastLog > std::chrono::seconds(1)) {
+            lastLog = now;
+            const uint32_t proc = ld32(link + kCurProc);
+            LOG("[vr god hands] Link held: his own logic moved him %.0f units from the palm this step (action 0x%X%s)",
+                double(length(ld_vec(link + kPos) - g_ghLinkTarget)), proc,
+                proc >= 0x2B && proc <= 0x3F ? ": swimming, held at the water" : "");
+        }
+    }
+    if (g_ghLinkGetOff) {
+        g_ghLinkGetOff = false;
+        if (ld32(play() + kPlayPlayerStatus0) & kShipRide) {
+            const uint32_t kProcShipGetOffInit = GC(0x02430EC0);  // daPy_lk_c::procShipGetOff_init()
+            guest_call(cpu, kProcShipGetOffInit, {link});
+            LOG("[vr god hands] Link off the boat (his own jump off it: action 0x%X)", ld32(link + kCurProc));
+        }
+    }
+    if (!g_ghLink.held && g_ghLinkTilted) {  // (let go: upright again, his saved angles too)
+        g_ghLinkTilted = false;
+        st16(link + kShapeAngleX, 0);
+        st16(link + kShapeAngleZ, 0);
+        st16(kLinkKeepShapeAngle + 0, 0);
+        st16(kLinkKeepShapeAngle + 4, 0);
+    }
+    // the effects asked for this frame (a capture, a release, a landing): the game's own, made by its emitter manager
+    if (g_ghFxN && cpu) {
+        static const uint32_t posMem = mem::host_alloc(16, 16);
+        const uint32_t manager = ld32(GD(0x1047B2D4));
+        if (manager && posMem) {
+            const Cpu saved = *cpu;
+            for (int i = 0; i < g_ghFxN; ++i) {
+                st_vec(posMem, g_ghFx[i].at);
+                guest_call(cpu, GC(0x02821448), {manager, posMem, g_ghFx[i].id, 0, uint32_t((g_ghFx[i].id >> 14) & 1), 0, 0});
+            }
+            *cpu = saved;
+            static int logged = 0;
+            if (logged++ < 20) LOG("[vr god hands] %d of the game's effects shown (0x%04X first)", g_ghFxN, g_ghFx[0].id);
+        }
+        g_ghFxN = 0;
+    }
+    if (!g_ghLink.held && g_ghBoatRide && finite(g_ghRideTarget)) {  // (riding with the carried boat: kept on its deck)
+        gh_hold_link_place(link, g_ghRideTarget, radians_to_s16(g_ghRideYaw), 0, 0);
+        st_vec(link + kSpeed, {0, 0, 0});
+        stf32(link + kSpeedF, 0.0f);
+        static auto lastRide = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() - lastRide > std::chrono::seconds(1)) {
+            lastRide = std::chrono::steady_clock::now();
+            LOG("[vr god hands] Link riding the carried boat (action 0x%X, %s)", ld32(link + kCurProc),
+                (ld32(play() + kPlayPlayerStatus0) & kShipRide) ? "still riding it in the game" : "off it in the game");
+        }
+    }
+    if (g_ghLink.held) {
+        // swimming while held (in the water when taken, or before the hold kept over it): his swimming put him back on
+        // the water's surface each step and he went up and down between it and the hand (the headset, 2026-11-22: his
+        // joints 122, 141, then 18 units high). Put in a fall instead (daPy_lk_c::procFall_init 023F6564, type 1, morf
+        // 6), the state the hold's place sticks to
+        const uint32_t proc = ld32(link + kCurProc);
+        if (cpu && proc >= 0x34 && proc <= 0x38) {
+            const Cpu saved = *cpu;
+            cpu->f[1].ps0 = 6.0;
+            guest_call(cpu, GC(0x023F6564), {link, 1});
+            *cpu = saved;
+            static int logged = 0;
+            if (logged++ < 10) LOG("[vr god hands] Link held: out of the water's swimming (action 0x%X -> 0x%X)", proc, ld32(link + kCurProc));
+        }
+        st_vec(link + kSpeed, {0, 0, 0});
+        stf32(link + kSpeedF, 0.0f);
+        gh_hold_link_place(link, g_ghLinkTarget, radians_to_s16(g_ghLinkYaw), g_ghLinkTilted ? radians_to_s16(g_ghLinkTiltX) : 0,
+                           g_ghLinkTilted ? radians_to_s16(g_ghLinkTiltZ) : 0);
+    } else if (g_ghLinkThrow) {
+        // the throw (the headset, 2026-11-22: "he just get dropped ... there is no velocity in the throw": logged at
+        // 2,500 units/s and dropped all the same): his fall moves him across by his own mNormalSpeed (daPy_lk_c +0x6A14,
+        // eased down in procFall) along current.angle.y, and his execute starts by taking his angles back from
+        // l_debug_current_angle; speedF and a heading alone were thrown away. All three are given, and speed.y
+        g_ghLinkThrow = false;
+        gh_fall_from_ship_proc(link, cpu, "let go");  // (his jump off the boat not finished: a fall, so he lands)
+        const Vec3 v = g_ghLinkThrowV * (1.0f / float(kStepsPerSecond));  // (units per step)
+        const float flat = std::sqrt(v.x * v.x + v.z * v.z);
+        stf32(link + kSpeedF, flat);
+        stf32(link + kNormalSpeed, flat);
+        st_vec(link + kSpeed, {v.x, v.y, v.z});
+        if (flat > 0.5f) {
+            const uint16_t a = uint16_t(radians_to_s16(game_heading({v.x, 0, v.z})));
+            st16(link + kHeading, a);
+            st16(kLinkKeepAngle + 2, a);
+        }
+        if (length(v) > 0.5f)
+            LOG("[vr god hands] Link thrown: %.0f units a step across, %.0f up (his own speed and heading set)", double(flat), double(v.y));
+    }
+}
+
 // the boat's views end as soon as sailing does (a cutscene, a talk, a menu, getting off, another stage...): third
 // person, the game's camera. Called each frame and at each pad read
 void end_boat_view_unless_sailing() {
@@ -2137,6 +3673,15 @@ bool drawn_head_eye(uint32_t cam, uint64_t pass, float out[3]) {  // (pass: inte
     out[1] = g_headEye.y;
     out[2] = g_headEye.z;
     return true;
+}
+
+// the Free Roam Camera with the Cyclos Hands on (2026-11-26, the owner: "when the god hands are out in free roam boat
+// view ... the R-stick camera control should go around the players head similar to how first person VR mode works and
+// not the boat any more. When hands turn off then the R-stick control camera goes back"): the right stick turns the view
+// about the head as in the neck view (HeadController::boat_turn, smooth or snap by vr.turn), not the camera's slide;
+// when they go off the view faces the bow again (boat_turn_reset) and the stick slides it as before
+bool free_roam_head_turn(const Config& c) {
+    return g_view.mode == ViewMode::FreeRoam && aspect::gameplay_camera() && g_ghOn.load() && god_hands_config(c).enabled;
 }
 
 CameraOverride::CameraOverride(uint32_t cam) {
@@ -2334,14 +3879,16 @@ CameraOverride::CameraOverride(uint32_t cam) {
             }
         }
         if (dt > 0) g_smoothTurn.lastRateValid = false;  // (a second pass of the same frame keeps it)
+        // the view turned about its anchor, not Link: the neck view, and the Free Roam Camera with the Cyclos Hands on
+        const bool boatTurn = g_view.mode == ViewMode::Neck || free_roam_head_turn(c);
         if (c.turn == Turn::Smooth && fresh && g_smoothTurn.allowed && stickX != 0) {
             // (the stick's rate: its turn over the whole interval, over the interval)
             const float full = g_turner.update(stickX, dt, c);
             const float rateNow = dt > 0 ? full / dt : 0.0f;
             const float turn = shownSpan > 0 ? carried + rateNow * (dt - shownSpan) : full;
-            if (dt > 0 && g_view.mode != ViewMode::Neck) g_smoothTurn.lastRate = rateNow, g_smoothTurn.lastRateValid = true;
-            if (g_view.mode == ViewMode::Neck)
-                g_head.boat_turn(turn);  // (the neck view: the view turns about its anchor, Link not)
+            if (dt > 0 && !boatTurn) g_smoothTurn.lastRate = rateNow, g_smoothTurn.lastRateValid = true;
+            if (boatTurn)
+                g_head.boat_turn(turn);  // (the neck view, the Free Roam Camera with the hands: about its anchor, Link not)
             else
                 g_head.turn(turn);  // (frame_correct: Link's body turns with it every pass)
             // (generated frames, turn smoothing) the stick's own turn rate for this frame, exactly: the stick and the Turn
@@ -2349,7 +3896,7 @@ CameraOverride::CameraOverride(uint32_t cam) {
             // heading at the frame's start (asked for, 2026-11-12: "make sure the settings are linked in case someone
             // changes their turning speed"; the frames made between the game's showed "the after image of the previous
             // spot you were looking")
-            if (dt > 0 && g_view.mode != ViewMode::Neck) set_view_turn_rate(rateNow, v.time);
+            if (dt > 0 && !boatTurn) set_view_turn_rate(rateNow, v.time);
             // (log, every 10 s of turning) the frames turned and their steps: even when each frame turns its share
             static int frames = 0;
             static double sum = 0, most = 0;
@@ -2366,7 +3913,7 @@ CameraOverride::CameraOverride(uint32_t cam) {
                 since = now;
             }
         }
-        else if (c.turn == Turn::Smooth && fresh && g_smoothTurn.allowed && g_view.mode != ViewMode::Neck && dt > 0) {
+        else if (c.turn == Turn::Smooth && fresh && g_smoothTurn.allowed && !boatTurn && dt > 0) {
             // the stick let go: the turn the frames between already showed kept, not taken back; and the frames after this
             // one hold still (the rate measured from the headings, smoothed, would carry them on for a few frames more and
             // the game's frames would take it back), unless a ladder, ledge or lock-on turns the view
@@ -2396,6 +3943,7 @@ CameraOverride::CameraOverride(uint32_t cam) {
             if (!kept) g_freeRoam.reset();
             g_freeRoamShown = v.time;
             g_head.begin_boat_view(v.head, int(ViewMode::FreeRoam));
+            g_freeRoamHeadTurnWas = false;
             const Vec3 at = g_freeRoam.local(g_boatMeasure.geometry());
             LOG("[vr] free roam: %s at %.0f,%.0f,%.0f in the boat's frame (%s geometry), %.0f units from its middle, slid "
                 "%.0f across and %.0f along",
@@ -2410,12 +3958,35 @@ CameraOverride::CameraOverride(uint32_t cam) {
         if (v.time > g_freeRoamShown) {
             const float dt = std::min(float(double(v.time - g_freeRoamShown) * 1e-9), 0.1f);
             g_freeRoamShown = v.time;
-            if (padLive && g_input.valid) {
+            // (audit, 2026-11-22: "why the god mode camera keep moving up and down on it own when we try to do
+            // interactions") the triggers zoom this camera along its diagonal (behind and above the boat: up and down)
+            // and the right stick slides it; a full hand on the grip presses the trigger too (the log: "zoomed in as far
+            // as it goes" twice in an interaction run), and while a hold kept the camera still the zoom went on unseen
+            // and the camera glided to it after. With the God Hands on, the camera stays where it is: zoom and slide wait
+            // until they are off
+            const bool ghCamStill = g_ghOn.load() && god_hands_config(c).enabled;
+            // the Cyclos Hands gone off: the right stick's turns about the head taken back (facing the bow again)
+            const bool headTurn = free_roam_head_turn(c);
+            if (g_freeRoamHeadTurnWas && !headTurn && g_head.boat_turn_reset())
+                LOG("[vr] free roam: the Cyclos Hands off: the view faces the bow again, the right stick slides the camera");
+            else if (!g_freeRoamHeadTurnWas && headTurn)
+                LOG("[vr] free roam: the Cyclos Hands on: the right stick turns the view about your head");
+            g_freeRoamHeadTurnWas = headTurn;
+            {
+                static bool loggedStill = false;
+                if (ghCamStill && !loggedStill && (g_input.hand[0].trigger > 0.1f || g_input.hand[1].trigger > 0.1f)) {
+                    loggedStill = true;
+                    LOG("[vr] free roam: the stick's slide waits while the Cyclos Hands are on; the triggers zoom with their own zoom (reset when they go off)");
+                }
+                if (!ghCamStill) loggedStill = false;
+            }
+            if (padLive && g_input.valid && !ghCamStill) {
                 // (the right stick aims an item meanwhile: no slide, g_boatAimStick)
                 const Stick slide = g_boatAimStick ? Stick{}
                                                    : dead_zone({g_input.hand[1].stickX, g_input.hand[1].stickY}, c.stickDeadZone);
                 const float before = g_freeRoam.distance;
-                g_freeRoam.update(g_input.hand[0].trigger, g_input.hand[1].trigger, slide.x, slide.y, dt);
+                g_freeRoam.update(g_ghTriggerWait[0].load() ? 0.0f : g_input.hand[0].trigger,
+                                  g_ghTriggerWait[1].load() ? 0.0f : g_input.hand[1].trigger, slide.x, slide.y, dt);
                 // (log) the zoom's ends, once each time one is reached
                 const FreeRoamOffsets& o = kFreeRoam;
                 if (before != g_freeRoam.distance &&
@@ -2425,10 +3996,27 @@ CameraOverride::CameraOverride(uint32_t cam) {
                         double(g_freeRoam.distance));
             }
         }
-        const Vec3 at = boat_level_to_world(g_boat, g_freeRoam.local(g_boatMeasure.geometry()), t);
-        const float heading = wrap_radians(g_boat.heading(t));
+        Vec3 at = boat_level_to_world(g_boat, g_freeRoam.local(g_boatMeasure.geometry()), t);
+        float heading = wrap_radians(g_boat.heading(t));
+        god_hands_camera(at, heading);  // (held still while the God Hands hold or push the boat)
+        const Vec3 camAt = at;           // (before the hands' zoom: what is held still)
+        {
+            // the God Hands' zoom: along the camera's own diagonal (behind and above the boat), within its limits
+            const FreeRoamOffsets& o = kFreeRoam;
+            g_ghZoomMin = o.minDistance - g_freeRoam.distance;
+            g_ghZoomMax = o.maxDistance - g_freeRoam.distance;
+            const float z = std::clamp(g_ghZoom.load(), g_ghZoomMin.load(), g_ghZoomMax.load());
+            if (z != 0.0f && g_ghOn.load()) {
+                const float len = std::sqrt(o.back * o.back + o.up * o.up);
+                at = at + rotate(boat_rotation(0.0f, heading, 0.0f), Vec3{0, o.up / len, -o.back / len}) * z;
+            }
+        }
         if (!finite(at) || !std::isfinite(heading)) return;
         head = g_head.boat_view_pose(v.head, at, heading, c.maxHeadOffset, world_scale());
+        GhView gv;
+        gv.map = g_head.boat_view_mapping(at, heading, world_scale());
+        gv.unitsPerMetre = gv.map.unitsPerMetre;
+        god_hands_boat(c, v, gv, at, heading, camAt);
     } else if (gameplay && boat_view_mode(g_view.mode) && g_boat.valid) {
         // one of the boat's views (docs/VR_SAILING_VIEWS.md): the tracking space at its anchor on the boat, blended
         // with the boat as drawn, facing the boat's heading plus the view's; the head's own pose added in full
@@ -2449,9 +4037,42 @@ CameraOverride::CameraOverride(uint32_t cam) {
         // where it looked when the view was switched (as in events); the head's position does not move it
         if (!g_head.game_camera() || conductingChanged) g_head.begin_game_camera(yaw_of(v.head.orientation));
         g_head.end_lean();  // (a cutscene after this begins its head movement from where the head is then)
-        const Vec3 up = ld_vec(cam + kCamUp);
+        Vec3 up = ld_vec(cam + kCamUp);
         if (!finite(eye) || !finite(center) || !finite(up) || length(center - eye) < 1e-3f) return;
-        head = g_head.game_camera_view(eye, center, up, v.head.orientation);
+        // the God Hands in third person: while Link (whom this camera follows) is in their care, the camera stays where
+        // it was when they took him (else it went after him round the hand)
+        Vec3 camEye = eye, camCenter = center;
+        {
+            static bool held = false;
+            static Vec3 heldEye, heldCenter, heldUp;
+            bool holdNow;
+            {
+                std::lock_guard<std::mutex> lock(g_ghMu);
+                holdNow = g_ghOn.load() && g_ghCamHold;
+            }
+            if (holdNow && !held) heldEye = eye, heldCenter = center, heldUp = up;
+            held = holdNow;
+            if (held) camEye = heldEye, camCenter = heldCenter, up = heldUp;
+        }
+        {
+            // the God Hands' zoom: the camera along its line to what it looks at (Link), nearer or farther
+            const Vec3 line = camEye - camCenter;
+            const float d = length(line);
+            g_ghZoomMin = -std::max(0.0f, d - kGhThirdNearest);
+            g_ghZoomMax = kGhThirdFarthest;
+            const float z = std::clamp(g_ghZoom.load(), g_ghZoomMin.load(), g_ghZoomMax.load());
+            if (z != 0.0f && g_ghOn.load() && d > 1e-3f) camEye = camCenter + line * ((d + z) / d);
+        }
+        head = g_head.game_camera_view(camEye, camCenter, up, v.head.orientation);
+        if (g_ghOn.load()) {
+            GhView gv;
+            gv.third = true;
+            gv.rot = g_head.game_camera_rotation(camEye, camCenter, up);
+            gv.eye = camEye;
+            gv.head = v.head.position;
+            gv.unitsPerMetre = world_scale();
+            god_hands_boat(c, v, gv, camEye, 0.0f, camEye);
+        }
     } else if (gameplay) {
         // (a re-anchor waiting for Link to be in your hands after a door, an event or a new stage: below)
         static uint64_t pendingSince = 0;
@@ -2518,6 +4139,7 @@ CameraOverride::CameraOverride(uint32_t cam) {
         g_laserPassAt = std::chrono::steady_clock::now();
         update_laser(c, &v);
         g_passHead = head;
+        g_passXrHead = v.head;
         g_passHeadValid = true;
         talk_text_anchor(head, v.head.orientation, c);
         {
@@ -3059,6 +4681,7 @@ void sword_hit_feedback(const Config& c, uint32_t cps, uint32_t target, int hand
 
 void link_executed(uint32_t link, Cpu* cpu) {
     GameWorkTimer workTimer(GameWork::Execute);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)
+    if (link) god_hands_link_step(link, cpu);  // (the God Hands: Link taken off the boat, held, thrown)
     if (link) bomb_step(link);
     if (link) arrow_fall_step(link);
     if (!link) return;
@@ -4095,22 +5718,46 @@ bool wheel_allowed(const Config& c) {
     const uint32_t l = g_link.link;
     return !(l && mods::camera_mouse::aiming_item(ld32(l + kCurProc)));  // aiming: the right stick aims the item
 }
+constexpr float kWheelSize = 0.42f;  // m (the ring leaves a band for the title: larger, so the ring is bigger than at 0.32)
+constexpr float kWheelGrowTime = 0.10f;   // s: an item's highlight rising (or falling) all the way
+constexpr float kWheelOpenTime = 0.12f;   // s: growing in when it opens
+constexpr float kWheelCloseTime = 0.24f, kWheelCancelTime = 0.14f;  // s: shrinking away, with a choice or without
+float smooth01(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 void show_wheel(const Config& c, bool visible) {
     if (!visible && !g_wheelShown) return;
     g_wheelShown = visible;
     WheelView v;
     v.visible = visible;
     if (visible) {
+        // its size: growing in from 85 % when it opens; shrinking to 65 % as it goes (lit up first, with a choice)
+        float scale = 0.85f + 0.15f * smooth01(g_wheelOpenFor / kWheelOpenTime);
+        if (g_wheelClosing >= 0) {
+            const float u = g_wheelClosing / (g_wheelClosedChoice ? kWheelCloseTime : kWheelCancelTime);
+            scale = 1.0f - 0.35f * (g_wheelClosedChoice ? smooth01((u - 0.3f) / 0.7f) : smooth01(u));
+            v.flash = g_wheelClosedChoice ? (u < 0.4f ? 1.0f : 1.0f - smooth01((u - 0.4f) / 0.6f)) : 0.0f;
+        }
         v.pose = g_wheelPose;
-        v.size = 0.42f;  // (the ring now leaves a band for the title: larger, so the ring is bigger than at 0.32)
+        // (by hand: its size with its distance, vr_item_wheel.h wheel_size_by_hand; with the stick its own)
+        v.size = (g_wheelPointing ? wheel_size_by_hand(c.itemWheelDistance) : kWheelSize) * scale;
         v.version = g_wheelVersion;
         v.pages = g_wheelPages;
         v.icons = g_wheelIcons;
         v.page = g_wheel.page();
         v.index = g_wheel.index();
+        v.grow = g_wheelGrow;
+        v.pointing = g_wheelPointing;
+        v.byTrigger = g_wheelByTrigger;
         v.button = int(c.itemWheelButton);
     }
     set_wheel_view(v);
+}
+// gone at once (VR stopped, the controllers gone): no closing
+void hide_wheel(const Config& c) {
+    g_wheelClosing = -1;
+    show_wheel(c, false);
 }
 // the pages from the save; the selection stays on the key it was on (or, when it opens, the button's own item)
 void read_wheel_pages(int button, bool opening) {
@@ -4119,7 +5766,8 @@ void read_wheel_pages(int button, bool opening) {
     uint8_t keep = kNoItem;
     if (opening) {
         keep = b ? ld8(b + kSaveSelectKeys + button) : kNoItem;
-    } else if (g_wheel.page() < int(g_wheelPages.size()) && g_wheel.index() < int(g_wheelPages[g_wheel.page()].entries.size())) {
+    } else if (g_wheel.page() < int(g_wheelPages.size()) && g_wheel.index() >= 0 &&
+               g_wheel.index() < int(g_wheelPages[g_wheel.page()].entries.size())) {
         keep = g_wheelPages[g_wheel.page()].entries[g_wheel.index()].key;
     }
     auto same = [](const std::vector<WheelPageItems>& a, const std::vector<WheelPageItems>& z) {
@@ -4142,6 +5790,9 @@ void read_wheel_pages(int button, bool opening) {
         for (size_t i = 0; i < g_wheelPages[p].entries.size(); ++i)
             if (keep != kNoItem && g_wheelPages[p].entries[i].key == keep) page = int(p), index = int(i);
     }
+    // by hand: it opens on the page of the button's item, with nothing chosen until the hand is over an item; read again,
+    // the item the hand is over stays chosen (wherever it moved to), or, with none, the page stays
+    if (g_wheel.pointing() && (opening || g_wheel.index() < 0)) index = -1;
     g_wheel.set_pages(sizes);
     g_wheel.select(page, index);
     ++g_wheelVersion;
@@ -4153,11 +5804,31 @@ bool update_item_wheel(const Config& c, const xr::Views* head, float dt) {
     const auto& right = g_input.hand[1];  // the physical right controller's stick, whichever hand holds the sword
     WheelInput in;
     in.allowed = wheel_allowed(c);
-    in.tracked = g_input.valid && hand.active && !hand.held && head;
+    // the hand as the sword's shoulder draw takes it (hand.active: a pose held through a short gap counts). Since
+    // 019c45db (2026-11-22) the shoulder is only behind the head's plane (behind_shoulders), where the cameras lose the
+    // controller and its pose is held; with "&& !hand.held" here the off hand never counted at the shoulder there, and
+    // the last-item pull stopped working (2026-11-24, the owner: "when i reach over my off hand i can no longer pull out
+    // the last item ... i do the same motion to grab my sword, also is off camera and it still works")
+    in.tracked = g_input.valid && hand.active && head;
     if (head) in.hand = rotate(conjugate(yaw_quat(g_bodyYaw)), hand.grip.position - head->head.position);
     in.side = off ? 1 : -1;
     in.swordReaching = g_reach.inside;
     in.grip = g_gripLatch[off].closed;
+    in.shoulderOpens = c.shoulderItemWheel;  // (off: the grip at the shoulder takes out the last used item, below)
+    // the last item Link held out (the shoulder's pull takes it out again): an inventory item in his hand, not the sword
+    // or nothing (0x100 and above)
+    {
+        const uint32_t l = g_link.link;
+        if (l && g_link.valid) {
+            const uint16_t it = game_item(l);
+            // (not 0: no item Link holds out; his equip slot reads 0 as he is set up, and the log then said "last used
+            // item: Item (item 00)", so a pull before any real item said it was no longer in the inventory)
+            if (it < kNoItem && it != 0 && it != g_lastItem) {
+                g_lastItem = uint8_t(it);
+                LOG("[vr] last used item: %s (item %02X)", item_name(g_lastItem), g_lastItem);
+            }
+        }
+    }
     in.stickX = right.active ? right.stickX : 0.0f;
     in.stickY = right.active ? right.stickY : 0.0f;
     in.cancel = right.stickClick && !g_wheelClickWas;
@@ -4170,10 +5841,53 @@ bool update_item_wheel(const Config& c, const xr::Views* head, float dt) {
         in.emptyHanded = l && g_link.valid && game_item(l) == 0x100 /* kItemNone */ && !carries_overhead(l) &&
                          !g_reach.inside;  // (not while the hand draws the sword at its shoulder)
     }
+    // choosing by hand (vr.itemWheelHand): the hand that opened it (the sword hand for the trigger, the off hand for the
+    // shoulder), at its controller-estimated fingertip (vr.gamepad.touch.fingertip, as for touching the GamePad), in the
+    // wheel's frame. Before it opens nothing reads it
+    in.pointing = c.itemWheelHand;
+    in.wheelSize = c.itemWheelHand ? wheel_size_by_hand(c.itemWheelDistance) : kWheelSize;
+    if (g_wheel.open()) {
+        const int h = g_wheelHand;
+        const auto& ph = g_input.hand[h];
+        const bool tracked = g_input.valid && ph.active && !ph.held && head;
+        // as seen: the item the fingertip covers from the eyes (wheel_seen_point)
+        Vec3 seen;
+        if (tracked) {
+            const Vec3 tip = handheld::fingertip_point(handheld_config(c), ph.grip, h ? 1 : -1);
+            const Quat back = conjugate(g_wheelPose.orientation);
+            const Vec3 eyeLocal = rotate(back, head->head.position - g_wheelPose.position);
+            const Vec3 tipLocal = rotate(back, tip - g_wheelPose.position);
+            in.pointerTracked = wheel_seen_point(eyeLocal, tipLocal, seen);
+            in.pointer = seen;
+            // (diagnostics, logged when it closes: where the hand was while it was open)
+            ++g_wheelDiag.reads;
+            if (!in.pointerTracked) ++(tipLocal.z < -kWheelSeenThrough ? g_wheelDiag.through : g_wheelDiag.nearEye);
+            g_wheelDiag.furthest = std::max(g_wheelDiag.furthest, eyeLocal.z - tipLocal.z);
+        } else {
+            ++g_wheelDiag.untracked;
+        }
+    }
     in.dt = dt;
     const int button = int(c.itemWheelButton);
     const int pageBefore = g_wheel.page(), indexBefore = g_wheel.index();
+    const bool wasOpen = g_wheel.open();
     const WheelEvent e = g_wheel.update(in);
+    // (diagnostics, 2026-11-24: the shoulder's pull "missed") the off hand's grip closed near its shoulder with the
+    // wheel idle and nothing reaching: where the hand was (the body's frame from the head)
+    {
+        static bool gripWas = false;
+        if (in.grip && !gripWas && in.tracked && in.allowed && in.emptyHanded && g_wheel.phase() == WheelPhase::Idle) {
+            const float d = length(in.hand - shoulder_reach_point(in.side));
+            if (d < 0.5f)
+                LOG("[vr] shoulder: the off hand's grip closed %.2f m from the shoulder's point (it reaches %.2f), at %.2f "
+                    "%.2f %.2f m%s: %s", double(d), double(kShoulderReachEnter), double(in.hand.x), double(in.hand.y),
+                    double(in.hand.z), hand.held || hand.estimated ? " (the runtime: not tracked)" : "",
+                    d >= kShoulderReachEnter ? "too far from it"
+                    : !behind_shoulders(in.hand, false, in.side) ? (in.hand.y < kShoulderBottom ? "below the armpit" : "in front of the head")
+                    : "not taken (the hand never left the shoulder since the last pull, or the sword's reach has it)");
+        }
+        gripWas = in.grip;
+    }
     // (diagnostics, 2026-11-06: "on the boat the right trigger isn't opening the item wheel" in first person) the trigger
     // pressed while Link rides the boat and the wheel stays shut: why, once a press
     {
@@ -4189,28 +5903,72 @@ bool update_item_wheel(const Config& c, const xr::Views* head, float dt) {
         trigWas = in.trigger;
     }
     if (e.opened) {
+        g_wheelPointing = g_wheel.pointing();
+        g_wheelByTrigger = g_wheel.by_trigger();
+        g_wheelHand = g_wheelByTrigger ? dominant_side(c) : off;
+        g_wheelOpenFor = 0;
+        g_wheelClosing = -1;
+        g_wheelPulseIn = 0;
+        g_wheelDiag = {};
         g_wheelIcons = wheel_icon_frames();
         read_wheel_pages(button, true);
+        g_wheelGrow.assign(g_wheel.page() < int(g_wheelPages.size()) ? g_wheelPages[g_wheel.page()].entries.size() : 0, 0.0f);
         g_wheelReadIn = 0.25f;
         g_wheelYaw = g_bodyYaw;
-        session().haptic(off, 0.35f, 0.04f);
-        LOG("[vr] item wheel: opened by the %s (%zu pages; the choice goes on %s)",
-            g_wheel.by_trigger() ? "sword hand's trigger" : "shield hand at its shoulder", g_wheelPages.size(),
-            button == 0 ? "X" : button == 1 ? "Y" : "R");
+        session().haptic(g_wheelHand, 0.35f, 0.04f);
+        LOG("[vr] item wheel: opened by the %s (%zu pages; chosen %s; the choice goes on %s)",
+            g_wheelByTrigger ? "sword hand's trigger" : "shield hand at its shoulder", g_wheelPages.size(),
+            g_wheelPointing ? "by hand" : "with the right stick", button == 0 ? "X" : button == 1 ? "Y" : "R");
     } else if (g_wheel.open() && (g_wheelReadIn -= dt) <= 0) {
         g_wheelReadIn = 0.25f;
         read_wheel_pages(button, false);  // the inventory changed while it is open (a pickup, a bottle filled)
     }
-    if (g_wheel.open() && (g_wheel.page() != pageBefore || g_wheel.index() != indexBefore)) {
+    // the page changed: drawn again whole, every highlight down; the chosen item changed: one light pulse on the
+    // choosing hand (by hand only on an item, not for leaving one, and not again within 0.06 s: no buzzing at an edge)
+    g_wheelPulseIn -= dt;
+    if (g_wheel.open() && g_wheel.page() != pageBefore) {
         ++g_wheelVersion;
-        session().haptic(1, 0.15f, 0.02f);
+        g_wheelGrow.assign(g_wheel.page() < int(g_wheelPages.size()) ? g_wheelPages[g_wheel.page()].entries.size() : 0, 0.0f);
+    }
+    if (g_wheel.open() && !e.opened && (g_wheel.page() != pageBefore || g_wheel.index() != indexBefore)) {
+        if ((g_wheel.index() >= 0 || !g_wheelPointing) && g_wheelPulseIn <= 0) {
+            session().haptic(g_wheelPointing ? g_wheelHand : 1, 0.15f, 0.02f);
+            g_wheelPulseIn = 0.06f;
+        }
+    }
+    if (g_wheel.open() && g_wheelPointing && !e.opened) {
+        ++(g_wheel.index() >= 0 ? g_wheelDiag.overItem : g_wheelDiag.overNone);
+        if (g_wheel.index() != indexBefore && g_wheel.index() >= 0) ++g_wheelDiag.changes;
+    }
+    if (wasOpen && g_wheelPointing && (e.committed || e.cancelled)) {
+        const WheelDiag& d = g_wheelDiag;
+        LOG("[vr] item wheel: by hand while open: %d reads; over an item %d, over none %d (the middle or off it), the "
+            "fingertip not out in front of the eyes %d, through the wheel %d, not tracked %d; the item changed %d times; "
+            "the fingertip came %.0f cm out in front of the eyes at most", d.reads, d.overItem, d.overNone, d.nearEye,
+            d.through, d.untracked, d.changes, double(d.furthest) * 100.0);
+    }
+    // the highlights' animation: the chosen item's rising, the others' falling
+    if (g_wheel.open()) {
+        g_wheelOpenFor += dt;
+        if (g_wheelGrow.size() != (g_wheel.page() < int(g_wheelPages.size()) ? g_wheelPages[g_wheel.page()].entries.size() : 0))
+            g_wheelGrow.assign(g_wheel.page() < int(g_wheelPages.size()) ? g_wheelPages[g_wheel.page()].entries.size() : 0, 0.0f);
+        for (size_t i = 0; i < g_wheelGrow.size(); ++i) {
+            const float target = int(i) == g_wheel.index() ? 1.0f : 0.0f;
+            const float step = dt / kWheelGrowTime;
+            g_wheelGrow[i] = target > g_wheelGrow[i] ? std::min(target, g_wheelGrow[i] + step) : std::max(target, g_wheelGrow[i] - step);
+        }
+    }
+    if (wasOpen && (e.committed || e.cancelled)) {
+        g_wheelClosing = 0;  // shrinking away (lit up, with a choice)
+        g_wheelClosedChoice = e.committed;
     }
     if (e.committed) {
         const int p = g_wheel.page(), i = g_wheel.index();
-        if (p < int(g_wheelPages.size()) && i < int(g_wheelPages[p].entries.size())) {
+        if (p < int(g_wheelPages.size()) && i >= 0 && i < int(g_wheelPages[p].entries.size())) {
             const WheelEntry& chosen = g_wheelPages[p].entries[i];
             wheel_assign(button, chosen.key);
-            session().haptic(off, 0.6f, 0.06f);
+            if (i < int(g_wheelGrow.size())) g_wheelGrow[size_t(i)] = 1.0f;
+            session().haptic(g_wheelPointing ? g_wheelHand : off, 0.6f, 0.06f);
             // the forward pull takes the item out: its button pressed for two logic steps from the next (the game reads
             // the new item there), as a swing presses B; not for what a press would use up (wheel_presses_button)
             const bool press = wheel_presses_button(chosen.item);
@@ -4228,16 +5986,77 @@ bool update_item_wheel(const Config& c, const xr::Views* head, float dt) {
         if (in.cancel) g_wheelClickUsed = true;  // the click's release is not the view toggle
         LOG("[vr] item wheel: closed without a choice (%s)", e.why);
     }
-    // where it shows: ahead, a little to the off hand's side and below the eyes, turned towards the head (it was 0.42 m
-    // ahead, 0.17 to the side and 0.12 below: too close to the face and off to the side, said in the headset)
-    if (g_wheel.open() && head) {
-        const Vec3 at = head->head.position + rotate(yaw_quat(g_wheelYaw), Vec3{0.04f * float(in.side), -0.06f, -0.65f});
-        g_wheelPose.position = e.opened ? at : lerp(g_wheelPose.position, at, 1.0f - std::exp(-dt * 10.0f));
-        const Vec3 z = normalize(head->head.position - g_wheelPose.position);
-        const Vec3 x = normalize(cross(Vec3{0, 1, 0}, z));
-        if (finite(z) && finite(x)) g_wheelPose.orientation = from_basis(x, cross(z, x), z);
+    // (2026-11-22, the owner: "now lets just have it pull out your last used item") the off hand's grip at its shoulder:
+    // the last item Link held out taken out again, its item button pressed for two logic steps as the wheel's choice is.
+    // Taken off its button since: put back on vr.itemWheelButton first (if still in the inventory). None used yet: the
+    // item on vr.itemWheelButton
+    if (e.pulled) {
+        uint8_t items[3];
+        for (int i = 0; i < 3; ++i) items[i] = ld8(play() + kPlaySelectItems + i);
+        const uint32_t l = g_link.link;
+        const uint16_t held = l && g_link.valid ? game_item(l) : 0x100;
+        const uint8_t holding = held < kNoItem ? uint8_t(held) : kNoItem;
+        int b = last_item_button(items, g_lastItem, button, holding);
+        uint8_t item = b >= 0 ? items[b] : kNoItem;
+        const char* why = g_lastItem == kNoItem ? "nothing used yet and nothing on the wheel's button"
+                          : g_lastItem == holding ? "Link holds it already" : "it is no longer in the inventory";
+        if (b < 0 && g_lastItem != kNoItem && g_lastItem != holding) {
+            if (const uint32_t sb = save_base()) {
+                for (const auto& pg : wheel_pages(read_wheel_save(sb))) {
+                    for (const auto& en : pg.entries)
+                        if (en.item == g_lastItem) {
+                            wheel_assign(button, en.key);
+                            b = button;
+                            item = g_lastItem;
+                            break;
+                        }
+                    if (b >= 0) break;
+                }
+            }
+        }
+        if (b >= 0 && !wheel_presses_button(item)) {
+            LOG("[vr] shoulder: %s is on %c; not taken out (a press would use it up)", item_name(item), "XYR"[b]);
+            session().haptic(off, 0.25f, 0.03f);
+        } else if (b >= 0) {
+            const uint64_t st = interp::logic_steps();
+            g_wheelPressFrom = st + 1;
+            g_wheelPressTo = st + 3;
+            g_wheelPressBit = b == 0 ? pad::kX : b == 1 ? pad::kY : pad::kR;
+            session().haptic(off, 0.6f, 0.06f);
+            LOG("[vr] shoulder: the last used item taken out: %s (item %02X, button %c)", item_name(item), item, "XYR"[b]);
+        } else {
+            LOG("[vr] shoulder: nothing taken out (%s)", why);
+        }
     }
-    show_wheel(c, g_wheel.open() && head);
+    // where it shows. With the stick: ahead, a little to the off hand's side and below the eyes, turned towards the head,
+    // following the head (it was 0.42 m ahead, 0.17 to the side and 0.12 below: too close to the face and off to the
+    // side, said in the headset). By hand: within arm's reach (vr.itemWheelDistance ahead of the eyes, 0.5 m), lower,
+    // a little to the choosing hand's side, turned to the head once and then still where it opened, so the hand can
+    // reach into it as into something in the room
+    if (g_wheel.open() && head) {
+        if (g_wheelPointing) {
+            if (e.opened) {
+                const float side = g_wheelHand ? 1.0f : -1.0f;
+                g_wheelPose.position = head->head.position +
+                                       rotate(yaw_quat(g_wheelYaw), wheel_offset_by_hand(c.itemWheelDistance, side));
+                const Vec3 z = normalize(head->head.position - g_wheelPose.position);
+                const Vec3 x = normalize(cross(Vec3{0, 1, 0}, z));
+                if (finite(z) && finite(x)) g_wheelPose.orientation = from_basis(x, cross(z, x), z);
+            }
+        } else {
+            const Vec3 at = head->head.position + rotate(yaw_quat(g_wheelYaw), Vec3{0.04f * float(in.side), -0.06f, -0.65f});
+            g_wheelPose.position = e.opened ? at : lerp(g_wheelPose.position, at, 1.0f - std::exp(-dt * 10.0f));
+            const Vec3 z = normalize(head->head.position - g_wheelPose.position);
+            const Vec3 x = normalize(cross(Vec3{0, 1, 0}, z));
+            if (finite(z) && finite(x)) g_wheelPose.orientation = from_basis(x, cross(z, x), z);
+        }
+    }
+    // closing: shrinking away where it was (gone at once when it was cancelled by play: an event, a menu)
+    if (g_wheelClosing >= 0) {
+        g_wheelClosing += dt;
+        if (g_wheelClosing > (g_wheelClosedChoice ? kWheelCloseTime : kWheelCancelTime) || !in.allowed) g_wheelClosing = -1;
+    }
+    show_wheel(c, (g_wheel.open() || g_wheelClosing >= 0) && head);
     return g_wheel.consumes_stick();
 }
 
@@ -4325,6 +6144,524 @@ void update_wrist_hud(const Config& c, const xr::Views* head) {
 }
 
 // ---- input
+
+// ---- the handheld GamePad (vr_handheld.h, docs/VR_HANDHELD_GAMEPAD.md): each pad read, after the item wheel. Drawn
+// from either hip with either hand's grip, held in that hand (its grip and trigger the device's: sync_input_locked),
+// put back at a hip or with that hand's trigger (the fallback), its screen touched with the other hand's fingertip
+void handheld_off(const char* why) {
+    if (g_hhTouch.cancel() || g_hhTouching) LOG("[vr] handheld GamePad: touch let go (%s)", why);
+    g_hhTouching = false;
+    g_hhNoSwing[0] = g_hhNoSwing[1] = false;
+    handheld::set_view({});
+}
+void update_handheld(const Config& c, const xr::Views* head, float dt) {
+    handheld::HandheldConfig hc = handheld_config(c);
+    if (hc.enabled) ::gfxvk::vr_handheld_draw::want_prewarm();  // (made ahead: no freeze at the first pull-out)
+    // one grab zone, the same in every view, both hands (the owner, 2026-11-23: "In God mode for all God modes let the
+    // players grab the tablet if they reach in on their own physical body too", then "Use the same 1 grab zone for both
+    // grips"): the whole body but the back of the shoulders, the God Hands' views too (until then they took it from
+    // behind the shoulders only, docs/VR_GOD_HANDS_PLAN.md stage 3)
+    const bool freeRoam = g_view.mode == ViewMode::FreeRoam && aspect::gameplay_camera();
+    // (2026-11-26, the owner: "King of Red Lion Boat View, can we let the user pull out the Tablet like in free roam boat
+    // view ... Just copy how free roam does it. But dont enable full god hands mode") the boat's views, the Free Roam
+    // Camera and the King of Red Lions' (vr_sail_view.h boat_view_mode), take the tablet the same way: a reach first,
+    // the sail no item, the Cyclos Hands shown while it is out (handheld::hands_for_tablet). Full Cyclos Hands mode (the
+    // toggle, grabbing, the zoom) stays the Free Roam Camera's (godViews)
+    const bool boatView = boat_view_mode(g_view.mode) && aspect::gameplay_camera();
+    const bool godViews = (freeRoam || (kGhThirdPerson && g_view.mode == ViewMode::ThirdPerson && g_ghOn.load())) &&
+                          god_hands_config(c).enabled;
+    hc.shoulders = false;
+    // seated: the lap counts for taking it out (vr_handheld.h kLap; 2026-11-23, the headset: "trouble reaching for the
+    // tablet and taking it out when seated"). vr.posture seated, or the headset under 1.35 m over the floor (the STAGE
+    // space's origin is the floor; up again past 1.45 m: hysteresis), so standing keeps the body alone
+    {
+        static bool seated = false;
+        const bool wasSeated = seated;
+        if (c.posture == Posture::Seated) {
+            seated = true;
+        } else if (head && session().stage_space()) {
+            const float y = head->head.position.y;
+            seated = seated ? y < 1.45f : y < 1.35f;
+        } else {
+            seated = false;
+        }
+        if (seated != wasSeated)
+            LOG("[vr] handheld GamePad: %s (%s): the lap %s for taking it out", seated ? "seated" : "standing",
+                c.posture == Posture::Seated ? "vr.posture" : head && session().stage_space() ? "the headset's height over the floor"
+                                                                                             : "no floor known",
+                seated ? "counts" : "doesn't count");
+        // (not with the Cyclos Hands on: handheld::lap_counts, the space in front is theirs, the tablet reached for on
+        // the body; the hands' rays use the same zone, g_hhInZone)
+        hc.lap = handheld::lap_counts(seated, g_ghOn.load() && godViews);
+    }
+    if (!hc.enabled) {
+        if (g_hh.phase() != handheld::Phase::Holstered) {
+            handheld::HolsterInput off;
+            off.dismiss = true;
+            g_hh.update(off, hc);
+            LOG("[vr] handheld GamePad: put away (the GamePad screen setting is no longer Handheld)");
+        }
+        handheld_off("the handheld is off");
+        g_hhInZone[0] = g_hhInZone[1] = false;  // (no holster: no zones)
+        return;
+    }
+    const int swordSide = dominant_side(c);
+    // the hands' velocities, measured between the poses' own times (the pad is read more often than poses change)
+    static XrTime lastPoseTime = 0;
+    static Vec3 lastPos[2];
+    static Vec3 velocity[2];
+    const XrTime poseTime = display_time();
+    const bool newPose = poseTime != lastPoseTime;
+    const float poseDt = lastPoseTime && poseTime > lastPoseTime ? float(double(poseTime - lastPoseTime) * 1e-9) : 0.0f;
+    handheld::HolsterInput in;
+    // the grips' own controls first (the owner, 2026-11-23: "tablet shows up in 3rd person view and boat views when grip
+    // it press and god mode is off, it should only function when god mode is on ... controller maps don't take
+    // precedence like i told you"): in third person and on the boat (riding it, or its Free Roam Camera and neck view)
+    // the grips are the D-pad's and the block's, so the GamePad is taken there only while the God Hands are on (then the
+    // grips are theirs and the GamePad's, docs/VR_GOD_HANDS_PLAN.md). First person on foot: as before. Turned off there
+    // while out: put away
+    const SailState sail = sail_state();
+    const bool gripsMapped = g_thirdPerson.load() || g_view.mode == ViewMode::ThirdPerson || boat_view_mode(g_view.mode) ||
+                             boat_controls(sail);
+    const bool ghActive = g_ghOn.load() && godViews;
+    // first person on the boat: taken as on land (vr_handheld.h taken_in_view, 2026-11-25)
+    const bool boatFirstPerson = boat_controls(sail) && !g_thirdPerson.load() && g_view.mode == ViewMode::FirstPerson;
+    // the sail all he holds there (sail_in_hands): his hands count as empty, as in the Free Roam Camera
+    const bool sailOnly = boatFirstPerson && handheld::sail_in_hands(boat_hop(sail), g_link.link && g_link.valid &&
+                                                                                       boat_weapon_proc(ld32(g_link.link + kCurProc)));
+    const bool tabletGated = !handheld::taken_in_view(gripsMapped, ghActive, boatView, boatFirstPerson);
+    {
+        static int was = -1;
+        if (int(tabletGated) != was) {
+            was = int(tabletGated);
+            LOG("[vr] handheld GamePad: %s", tabletGated ? "not taken in this view: the grips are its controls' (on with the Cyclos Hands)"
+                                             : gripsMapped ? (ghActive          ? "taken in this view: the Cyclos Hands are on"
+                                                              : boatFirstPerson ? "taken (first person on the boat: a reach first, a resting grip stays the D-pad)"
+                                                                                : g_view.mode == ViewMode::Neck ? "taken in the King of Red Lions' view (the Cyclos Hands shown while it is out)"
+                                                                                : "taken in the Free Roam Camera (the Cyclos Hands shown while it is out)")
+                                                           : "taken (first person)");
+        }
+    }
+    in.allowed = aspect::gameplay_camera() && !g_menuOpen.load() && !conducting() && !tabletGated;
+    if (tabletGated && g_hh.phase() != handheld::Phase::Holstered && g_hh.phase() != handheld::Phase::Reaching) {
+        in.dismiss = true;
+        static bool logged = false;
+        if (!logged) logged = true, LOG("[vr] handheld GamePad: put away (this view's grips are its controls' with the Cyclos Hands off)");
+    }
+    in.dt = dt;
+    for (int h = 0; h < 2; ++h) {
+        const auto& hand = g_input.hand[h];
+        in.tracked[h] = g_input.valid && hand.active && !hand.held && head;
+        if (in.tracked[h]) in.hand[h] = handheld::body_from_tracking(head->head.position, g_bodyYaw, hand.grip.position);
+        g_hhInZone[h] = in.tracked[h] && (handheld::in_grab_zone(hc, in.hand[h], -1) || handheld::in_grab_zone(hc, in.hand[h], 1));
+        if (newPose && poseDt > 0 && hand.active) velocity[h] = (hand.grip.position - lastPos[h]) * (1.0f / poseDt);
+        if (newPose) lastPos[h] = hand.grip.position;
+        in.velocity[h] = velocity[h];
+        in.grip[h] = g_hhGrip[h].closed;
+    }
+    lastPoseTime = poseTime;
+    // busy: the sword hand drawing the sword at its shoulder or holding it; the off hand with the item wheel (its own
+    // feature, only read here: a hand reaching for the wheel doesn't take the GamePad)
+    in.busy[swordSide] = g_reach.inside || g_sword.state != SwordState::Sheathed;
+    in.busy[1 - swordSide] = g_wheel.phase() != WheelPhase::Idle && g_wheel.phase() != WheelPhase::Cooldown;
+    // and both while Link holds anything (the sword, the shield with it, the bow, an item, something carried): the
+    // grab zone is large (the whole body but the back of the shoulders), so a grip there in a fight (a block, the bow's string)
+    // must never take the device out. Taken with empty hands only, as the sword's draw and the wheel's trigger are
+    {
+        const uint32_t l = g_link.link;
+        const bool emptyHanded = l && g_link.valid && game_item(l) == 0x100 /* kItemNone */ && !carries_overhead(l);
+        // (not in the Free Roam Camera: no fighting there, and while sailing Link holds the sail)
+        // (nor sailing in first person: the sail is no item, handheld::sail_in_hands)
+        if (!emptyHanded && !boatView && !sailOnly) in.busy[0] = in.busy[1] = true;
+        // (a God Hand on Link or the boat, or holding one: its grip is the God Hand's, not the GamePad's)
+        if (g_ghOn.load())
+            for (int h = 0; h < 2; ++h) in.busy[h] = in.busy[h] || g_ghHandBusy[h].load();
+        // (the God Hands' views: both grips together are their toggle; a grab not yet pulled out gives way to it)
+        // (only while the God Hands are on, 2026-11-23 audit: "any changes ... gated to God mode")
+        if (godViews && g_ghOn.load() && g_hhGrip[0].closed && g_hhGrip[1].closed) in.cancelGrab = true;
+    }
+    // the fallback: the holding hand's trigger puts it away (never needs the trip back to the hip)
+    const int holding = g_hh.hand();
+    for (int h = 0; h < 2; ++h) {
+        if (g_hh.held() && h == holding && g_hhTrigger[h] && !g_hhTriggerWas[h]) in.dismiss = true;
+        g_hhTriggerWas[h] = g_hhTrigger[h];
+    }
+    // Link takes out an item, a weapon or the sword while it is out: gone from the hand at once (vr_handheld.h
+    // put_away_for_link_item; not in the Free Roam Camera)
+    {
+        const uint32_t l = g_link.link;
+        const uint16_t item = l && g_link.valid ? game_item(l) : uint16_t(0x100);
+        const bool itemInHand = item != 0x100 /* kItemNone */, swordOut = g_sword.state != SwordState::Sheathed;
+        if (handheld::put_away_for_link_item(itemInHand, swordOut, boatView || sailOnly, g_hh.phase())) {
+            static char why[96];
+            if (swordOut || item == 0x103 /* the sword */) std::snprintf(why, sizeof why, "Link took out the sword");
+            else if (item < kNoItem) std::snprintf(why, sizeof why, "Link took out %s (item %02X)", item_name(uint8_t(item)), unsigned(item));
+            else std::snprintf(why, sizeof why, "Link took out a weapon (0x%X)", unsigned(item));
+            in.dismiss = true;
+            in.dismissWhy = why;
+        }
+    }
+    const handheld::Phase before = g_hh.phase();
+    const handheld::HolsterEvent e = g_hh.update(in, hc);
+    const int hand = g_hh.hand() >= 0 ? g_hh.hand() : holding;
+    auto buzz = [&](int h, float amp, float secs) {
+        if (hc.haptics && h >= 0) session().haptic(h, amp, secs);
+    };
+    if (e.reached) {
+        buzz(g_hh.hand(), 0.12f, 0.02f);
+        // where (the whole-body zone, 2026-11-22): the proof in a tester's log that this zone runs, and where hands go
+        static int reachLogs = 0;
+        const int rh = g_hh.hand();
+        if (rh >= 0 && reachLogs < 200) {
+            ++reachLogs;
+            const Vec3 p = in.hand[rh];
+            LOG("[vr] handheld GamePad: %s hand in the whole-body grab zone (%s, %s side) at %.2f %.2f %.2f m", rh ? "right" : "left",
+                hc.shoulders ? "behind the shoulder" : p.y > hc.zoneTop ? "the chest, the neck or the shoulder's front" : "below the armpit",
+                g_hh.hip() < 0 ? "left" : "right", p.x, p.y, p.z);
+        }
+    }
+    if (e.drawn) {
+        buzz(g_hh.hand(), 0.45f, 0.05f);
+        // held rigidly from now on, at the readable turn it came out at (attached_pose)
+        if (head && g_hh.hand() >= 0) {
+            const int dh = g_hh.hand();
+            g_hhAttach = handheld::attach_rotation(g_hhRealGrip[dh], handheld::held_pose(hc, g_hhRealGrip[dh], dh ? 1 : -1, head->head));
+            g_hhAttached = true;
+        }
+        g_hhSmooth.reset();
+        LOG("[vr] handheld GamePad: taken out by the %s hand from the %s hip (%s)", g_hh.hand() ? "right" : "left",
+            g_hh.hip() < 0 ? "left" : "right", e.why[0] ? e.why : "the pull");
+    }
+    if (e.cancelled) LOG("[vr] handheld GamePad: not taken out (%s)", e.why);
+    if (e.refusedHand >= 0) {  // (every grip in the zone that didn't take it, and why: the log shows each refusal)
+        static int refusals = 0;
+        if (++refusals <= 200)
+            LOG("[vr] handheld GamePad: the %s grip in the grab zone didn't take it: %s (the hand moved %.0f cm in the last "
+                "%.2f s; a reach is %.0f cm)", e.refusedHand ? "right" : "left", e.refused, double(e.moved) * 100.0,
+                double(handheld::Holster::kReachWindow), double(handheld::Holster::kReachDistance / hc.sensitivity) * 100.0);
+    }
+    // ready to put away (the holding hand back on the body): a firm buzz, then a light tick every 0.4 s while it stays
+    // there, so the place is felt (2026-11-23, the headset: "the put away point is not rumbling or being indicated")
+    static float returnTick = 0;
+    if (e.aligned) {
+        buzz(hand, 0.5f, 0.06f);
+        returnTick = 0.4f;
+        LOG("[vr] handheld GamePad: on the body, ready to put away (the grip puts it back)");
+    } else if (g_hh.phase() == handheld::Phase::Returning && (returnTick -= dt) <= 0) {
+        buzz(hand, 0.2f, 0.02f);
+        returnTick = 0.4f;
+    }
+    if (e.holstered) {
+        buzz(holding, 0.5f, 0.06f);
+        LOG("[vr] handheld GamePad: put away (%s)", e.why);
+    }
+    if (!g_hh.held()) g_hhAttached = false;  // (put away, or not out yet: the next draw takes its turn again)
+    if (g_hh.phase() != before && g_hh.phase() != handheld::Phase::Holstered && g_hh.phase() != handheld::Phase::Reaching)
+        LOG("[vr] handheld GamePad: %s", handheld::phase_name(g_hh.phase()));
+    // Link's hand space (below): worked out at the controllers the device is 1/k times its size, so that drawn, its place
+    // scaled by k, it is its own size at his hands; the touch's sizes with it (hcLink). k from the last read (eased)
+    static float kNow = 1.0f;
+    handheld::HandheldConfig hcLink = hc;
+    if (kNow > 0.05f && kNow != 1.0f) {
+        const float inv = 1.0f / kNow;
+        hcLink.scale *= inv;
+        hcLink.touchContact *= inv;
+        hcLink.fingerRadius *= inv;
+        hcLink.touchOffset = hcLink.touchOffset * inv;
+    }
+    // the device's pose: from the hip into the hand while it comes out, in the hand, back to the hip
+    handheld::View v;
+    v.scale = hc.scale;
+    const int h = g_hh.hand();
+    if (head && h >= 0 && (g_hh.visible_in_hand() || g_hh.phase() == handheld::Phase::Grabbed)) {
+        const Pose inHand = g_hhSmooth.update(handheld_device(hcLink, h, head->head), dt);
+        // it comes out from where the hand took hold (anywhere in the grab zone), and goes back in at the hip
+        const Pose from = handheld::holster_pose_at(hc, head->head.position, g_bodyYaw, g_hh.hip(), g_hh.grab_point());
+        const Pose hip = handheld::holster_pose(hc, head->head.position, g_bodyYaw, g_hh.hip());
+        switch (g_hh.phase()) {
+        case handheld::Phase::Grabbed:
+        case handheld::Phase::Drawing: v.pose = handheld::blend_pose(from, inHand, g_hh.progress()); break;
+        case handheld::Phase::Returning: v.pose = handheld::blend_pose(hip, inHand, g_hh.progress()); break;
+        default: v.pose = inHand; break;
+        }
+        v.visible = true;
+        v.held = g_hh.held();
+        v.aligned = g_hh.phase() == handheld::Phase::Returning;
+    }
+    // the touch: the other hand's fingertip on the screen (the screen sits a little below the bezel)
+    const int finger = handheld::touch_hand(h);
+    handheld::TouchInput ti;
+    ti.active = g_hh.phase() == handheld::Phase::Held && !g_menuOpen.load();
+    ti.tracked = finger >= 0 && in.tracked[finger] && in.tracked[h];
+    ti.dt = dt;  // (a quick touch held for Touch::kMinHold)
+    if (v.visible) {
+        const handheld::DeviceSize d = handheld::device_size(hcLink);
+        ti.screen = compose(v.pose, Pose{Quat{}, {0, 0, -d.screenRecess}});
+    }
+    if (finger >= 0) ti.fingertip = handheld::fingertip_point(hc, g_input.hand[finger].grip, finger ? 1 : -1);
+    // the God Hands shown (the Free Roam Camera, turned on): the God Hand's own index fingertip touches (it is larger,
+    // its palm at the controller: its finger is not where a normal hand's is; vr_god_hands.h index_tip)
+    const god_hands::GodHandsConfig gc = god_hands_config(c);
+    const bool ghShown = gc.enabled && aspect::gameplay_camera() &&
+                         ((g_ghOn.load() && (g_view.mode == ViewMode::FreeRoam || (kGhThirdPerson && g_view.mode == ViewMode::ThirdPerson))) ||
+                          handheld::hands_for_tablet(boatView, g_ghOn.load(), g_hh.phase()));
+    {
+        if (finger >= 0 && ghShown) ti.fingertip = god_hands::index_tip(g_hhRealGrip[finger], finger ? 1 : -1, gc);
+        static bool ghTouchWas = false;
+        if (ghShown != ghTouchWas && finger >= 0) {
+            ghTouchWas = ghShown;
+            LOG("[vr] handheld GamePad: touched with the %s", ghShown ? "Cyclos Hand's index fingertip" : "controller's fingertip");
+        }
+    }
+    // Link's hand space (the owner's choice, 2026-11-22: "Tablet to Link's hands"; the touch audit: in first person
+    // with True size off Link's hands are drawn at the controllers' offsets from the eyes times k, his arm over yours,
+    // 0.59 in the logs, while the device was drawn at the controllers themselves: his holding hand drawn 41% nearer the
+    // eyes than the device it holds, his touching finger far in front of the screen while the touch was measured at the
+    // controller's). The device is worked out as before, at the controllers; it is drawn scaled by k about the eyes,
+    // its size with it (vr_handheld.h as_drawn), and the touch is measured at Link's own index fingertip worked out the
+    // same way (his hand model's size over k): drawn, both are where his hands are, and his drawn finger on the drawn
+    // screen is the touch. True size (his hands at the controllers), third person and the God Hands: as before
+    float kWant = 1.0f;
+    bool linkHands = false;
+    const bool firstPersonHands = !ghShown && !g_thirdPerson.load() && play_view();
+    if (firstPersonHands && !c.trueSize) {
+        for (int side : {h, finger}) {
+            if (side < 0) continue;
+            const auto& lag = g_lag[side];
+            if (lag.valid && std::isfinite(lag.k) && lag.k > 0.2f && lag.k < 1.5f) {
+                kWant = lag.k;
+                linkHands = true;
+                break;
+            }
+        }
+    }
+    const float linkUnit = 1.0f / (std::max(1.0f, world_scale()) * kNow);  // (metres a model unit, worked out: his size drawn)
+    g_hhWantsHands.store(v.visible && firstPersonHands, std::memory_order_relaxed);
+    // his index fingertip as the game drew it (his hand joint, frame_correct), back into the worked-out space (the
+    // drawn place scaled by 1/k about the head: k 1 with True size); without a drawn hand lately, in Link's hand space
+    // from the controller as his hand would be. Whenever his hands are drawn in first person, True size too: the touch
+    // audit, 2026-11-23, True size (and the moment before his arm's scale is known) measured the touch at the controller's
+    // fingertip estimate while his drawn hand, and the cut-out on it, were elsewhere: the ghost hand's mismatch again
+    Vec3 drawnFinger{};  // (his finger's way as drawn, tracking space; zero: none drawn lately)
+    if (firstPersonHands && finger >= 0) {
+        float m[16];
+        int model = 0;
+        if (head && handheld::drawn_hand(finger ? 1 : -1, m, kDrawnHandAge, &model)) {
+            // (the index fingertip of the very hand the game draws on that joint, his arm's own: vr_god_hands.h
+            // drawn_index_tip. Until 2026-11-23 the God Hands' bent G-pose shape's fingertip: 6.7 units off his drawn
+            // finger, the red dot on a ghost hand)
+            const Vec3 drawnTip = god_hands::drawn_fingertip(m, model);
+            ti.fingertip = handheld::scale_about(Pose{Quat{}, drawnTip}, head->head.position, 1.0f / kNow).position;
+            drawnFinger = god_hands::drawn_finger_dir(m);  // (a turn: the same in the worked-out space)
+        } else if (linkHands) {
+            ti.fingertip = god_hands::link_index_tip(g_hhRealGrip[finger], finger ? 1 : -1, linkUnit);
+        }
+    }
+    {
+        static int was = -1;
+        if (int(linkHands) != was && v.visible) {
+            was = int(linkHands);
+            if (linkHands)
+                LOG("[vr] handheld GamePad: drawn at Link's hands (his arm over yours, k %.2f), the touch at his drawn index "
+                    "fingertip; the touching hand's shape in depth before the device", double(kWant));
+            else
+                LOG("[vr] handheld GamePad: drawn at the controllers (%s)", ghShown ? "the Cyclos Hands" : c.trueSize ? "True size"
+                                                                           : !firstPersonHands ? "not first person" : "no arm scale yet");
+        }
+    }
+    // two pointers, both live (the owner, 2026-11-23: "Current and second one need to work at the same time and switch
+    // when the players hand changes rotation"): the hand's usual point and the extended finger's tip (kPointReach
+    // further along the finger, at Link's size in his hand space). The hand's turn picks the one that leads: the finger
+    // pointing at the screen (vr_handheld.h finger_points_at: its line through the screen's face) the finger's tip,
+    // otherwise the hand's point; it switches the moment the turn does, mid-touch too. A touch goes on while either
+    // point is on the screen (handheld::pick_pointer), so a switch never lets go of it
+    {
+        static bool pointing = false;
+        // (each point's place at the last read, and the screen's then: a switch while not touching judges the new
+        // point's own way in, handheld::Touch::rebase)
+        static Vec3 handWas{}, tipWas{};
+        static Pose screenWas{};
+        static bool haveWas = false;
+        const bool can = finger >= 0 && v.visible && ti.tracked && finite(ti.fingertip);
+        // (his drawn finger's way when his hand is drawn: the extended tip along the finger you see; else the
+        // controller's forward, as the God Hands' finger)
+        const Vec3 fingerDir = finite(drawnFinger) && length(drawnFinger) > 0.5f ? drawnFinger
+                               : finger >= 0 ? god_hands::finger_dir(g_hhRealGrip[finger].orientation) : Vec3{};
+        if (can) {
+            const bool now = handheld::finger_points_at(ti.screen, handheld::device_size(hcLink), ti.fingertip, fingerDir, pointing);
+            if (now != pointing)
+                LOG("[vr touch] the %s hand turned: %s leads", finger ? "right" : "left",
+                    now ? "the finger's tip (pointing at the screen)" : "the hand's point");
+            pointing = now;
+            const float reach = handheld::kPointReach * (linkHands && kNow > 0.05f ? 1.0f / kNow : 1.0f);
+            const Vec3 tip = ti.fingertip + normalize(fingerDir) * reach;
+            const float press = (hcLink.touchContact + hcLink.fingerRadius) * hcLink.touchSensitivity;
+            const handheld::Pointer used = handheld::pick_pointer(ti.screen, handheld::device_size(hcLink), ti.fingertip, tip,
+                                                                  pointing, g_hhTouch.touching(), press + handheld::Touch::kGap);
+            static handheld::Pointer usedWas = handheld::Pointer::Hand;
+            if (used != usedWas && g_hhTouch.touching())
+                LOG("[vr touch] the touch carried on by the %s", used == handheld::Pointer::Finger ? "finger's tip" : "hand's point");
+            if (used != usedWas && haveWas)
+                g_hhTouch.rebase(screenWas, used == handheld::Pointer::Finger ? tipWas : handWas, hcLink);
+            usedWas = used;
+            handWas = ti.fingertip, tipWas = tip, screenWas = ti.screen, haveWas = true;
+            if (used == handheld::Pointer::Finger) ti.fingertip = tip;
+        } else {
+            pointing = false;
+            haveWas = false;
+        }
+        v.pointing = can && pointing;
+    }
+    const handheld::TouchEvent te = g_hhTouch.update(ti, hcLink);
+    touch_log(te, ti, hcLink, dt, linkHands ? kNow : 1.0f);
+    kNow = dt > 0 ? kNow + (kWant - kNow) * (1.0f - std::exp(-dt / kLinkSpaceEase)) : kWant;  // (the next read's)
+    if (std::fabs(kNow - kWant) < 1e-3f) kNow = kWant;
+    if (te.down) {
+        buzz(finger, 0.25f, 0.015f);
+        LOG("[vr] handheld GamePad: touch at %.0f, %.0f", double(te.u * handheld::kScreenPixelsX), double(te.v * handheld::kScreenPixelsY));
+    }
+    if (te.up) {
+        buzz(finger, 0.08f, 0.01f);
+        LOG("[vr] handheld GamePad: touch let go (%s)", te.why);
+    }
+    g_hhTouching = te.touching;
+    g_hhU = te.u, g_hhV = te.v;
+    v.hover = te.hover, v.touching = te.touching, v.u = te.u, v.v = te.v, v.distance = te.distance;
+    v.linkK = kNow;
+    v.holding = v.visible ? h : -1;
+    // the touching hand's shape for the device's depth (first person: Link's hand is drawn there; True size too, k 1)
+    if (firstPersonHands && v.visible && finger >= 0 && in.tracked[finger]) {
+        v.proxy = true;
+        v.proxySide = finger ? 1 : -1;
+        v.proxyFist = g_gripLatch[finger].closed;
+    }
+    // no swings from the hand holding it, nor from the finger near its screen
+    for (int k = 0; k < 2; ++k)
+        g_hhNoSwing[k] = g_hh.owns(k) || (k == finger && g_hh.held() && (te.touching || (te.distance < 0.12f && te.distance > -0.06f)));
+    handheld::set_view(v);
+}
+// ---- God Hands (vr_god_hands.h, docs/VR_GOD_HANDS_PLAN.md): the player's translucent hands, only in the boat's Free
+// Roam Camera in play. Their own model (copied from Link's hand), placed from each controller's real grip pose alone
+// (g_hhRealGrip: before the handheld GamePad turns a holding hand's), never from Link, his arms or the game camera.
+// A held grip shows the fist
+void update_god_hands(const Config& c) {
+    const god_hands::GodHandsConfig gc = god_hands_config(c);
+    // on and off: both grips together in the Free Roam Camera in play; off each time it is entered (and left)
+    const bool freeRoam = running() && g_view.mode == ViewMode::FreeRoam;
+    // (the views the God Hands work in: the Free Roam Camera, and third person, 2026-11-22)
+    // (third person off for now, the owner, 2026-11-22: "disable god mod in 3rd person view ... it caused a crash": a
+    // headset run crashed in the game's draw right after a grab on Link in third person, captures/crash-20261122-234253.log)
+    const bool godView = running() && (g_view.mode == ViewMode::FreeRoam || (kGhThirdPerson && g_view.mode == ViewMode::ThirdPerson));
+    {
+        static bool freeRoamWas = false;
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.1f);
+        last = now;
+        // (once: ready before the first turn-on, and before the first pull-out of the tablet in either boat view, whose
+        // hands are drawn with it: no freeze when it first comes out, 2026-11-26)
+        if ((godView || (running() && boat_view_mode(g_view.mode))) && gc.enabled) ::gfxvk::vr_god_hands_draw::prewarm();
+        static ViewMode godModeWas = ViewMode::FirstPerson;
+        const bool viewChanged = godView && g_view.mode != godModeWas;  // (from the Free Roam Camera to third person or back)
+        godModeWas = g_view.mode;
+        if (godView != freeRoamWas || viewChanged) {
+            freeRoamWas = godView;
+            const bool care = !gh_may_exit();  // (Link in their care: a menu or an event left the view; it comes back on)
+            if (g_ghToggle.on && !care) LOG("[vr god hands] off (%s %s)", g_view.mode == ViewMode::ThirdPerson ? "third person" : "the Free Roam Camera", godView ? "entered" : "left");
+            g_ghToggle.reset();
+            if (godView && care && gc.enabled) {
+                g_ghToggle.on = true;
+                LOG("[vr god hands] kept on: Link is still in their care (%s)", god_hands::god_state_name(god_hands::GodState(g_ghLifeState.load())));
+            } else if (godView && gc.enabled) {
+                LOG("[vr god hands] off on entering %s: press both grips together to turn them on",
+                    g_view.mode == ViewMode::ThirdPerson ? "third person" : "the Free Roam Camera");
+            }
+        }
+        const bool grips[2] = {g_hhGrip[0].closed, g_hhGrip[1].closed};
+        const bool canToggle = godView && gc.enabled && g_input.valid && aspect::gameplay_camera() && !g_menuOpen.load() &&
+                               !g_hh.held() &&  // (not while the handheld GamePad is out: its hand's grip is its own)
+                               !(g_ghToggle.on && !gh_may_exit());  // (not off while a character is in their care)
+        {
+            static bool refusedWas = false;
+            const bool refused = g_ghToggle.on && !gh_may_exit() && grips[0] && grips[1];
+            if (refused && !refusedWas)
+                LOG("[vr god hands] not turned off: Link is still in their care (%s); off once he has landed",
+                    god_hands::god_state_name(god_hands::GodState(g_ghLifeState.load())));
+            refusedWas = refused;
+        }
+        if (g_ghToggle.update(grips, dt, canToggle)) {
+            LOG("[vr god hands] %s with both grips (the Cyclos Hands and Link %s)", g_ghToggle.on ? "on" : "off",
+                g_ghToggle.on ? "shown" : "hidden");
+            if (c.gamepadHaptics)
+                for (int h = 0; h < 2; ++h) session().haptic(h, g_ghToggle.on ? 0.45f : 0.25f, 0.05f);
+        }
+        if (!gc.enabled) g_ghToggle.on = false;
+        g_ghOn = g_ghToggle.on;
+        // the zoom: the left trigger in, the right out, while they are on (not a trigger whose hand's grip is closed: a
+        // full hand on the grip presses the trigger too, and zoomed the camera mid-grab, 2026-11-22); off, back to 0
+        {
+            float z = g_ghZoom.load();
+            for (int h = 0; h < 2; ++h) {
+                if (g_ghOn.load() && godView) g_ghTriggerWait[h] = true;
+                else if (g_ghTriggerWait[h].load() && !(g_input.hand[h].trigger > 0.1f)) g_ghTriggerWait[h] = false;
+            }
+            if (!g_ghOn.load() || !godView) {
+                if (z != 0.0f)
+                    LOG("[vr god hands] zoom reset (%+.0f units let go): the camera back where it was; the triggers their own "
+                        "again (each once let go)", double(z));
+                z = 0.0f;
+            } else if (g_input.valid && aspect::gameplay_camera() && !g_menuOpen.load()) {
+                auto pull = [&](int h) {
+                    const float v = g_input.hand[h].trigger;
+                    if (g_hhGrip[h].closed || !std::isfinite(v) || !(v > kGhZoomDeadZone)) return 0.0f;
+                    return (std::min(v, 1.0f) - kGhZoomDeadZone) / (1.0f - kGhZoomDeadZone);
+                };
+                const float before = z;
+                z = std::clamp(z + (pull(1) - pull(0)) * kGhZoomPerSecond * dt, g_ghZoomMin.load(), g_ghZoomMax.load());
+                static bool moving = false;
+                const bool now = z != before;
+                if (now != moving && !now)
+                    LOG("[vr god hands] zoomed to %+.0f units (%s)", double(z), g_view.mode == ViewMode::ThirdPerson
+                                                                                      ? "third person" : "the Free Roam Camera");
+                moving = now;
+            }
+            g_ghZoom = z;
+        }
+        // Link hidden with them: in the Free Roam Camera in play, the God Hands allowed but off (never while he is in a
+        // hand or just thrown from one: g_ghLinkSession)
+        const bool hide = freeRoam && aspect::gameplay_camera() && gc.enabled && !g_ghToggle.on && !g_ghLinkSession.load();
+        if (hide != g_ghLinkHidden.load()) {
+            g_ghLinkHidden = hide;
+            LOG("[vr god hands] Link %s in the Free Roam Camera", hide ? "hidden" : "shown");
+        }
+    }
+    god_hands::View v;
+    // (shown for the tablet too: handheld::hands_for_tablet; drawn only, the toggle stays off, so they take nothing)
+    // (both boat views, the King of Red Lions' too: drawn for the tablet only there, the toggle never on)
+    const bool forTablet = handheld::hands_for_tablet(running() && boat_view_mode(g_view.mode) && aspect::gameplay_camera(),
+                                                      g_ghToggle.on, g_hh.phase());
+    v.visible = gc.enabled && (g_ghToggle.on || forTablet) && running() && g_input.valid && (godView || forTablet) &&
+                aspect::gameplay_camera() && !g_menuOpen.load();
+    v.opacity = gc.opacity;
+    v.scale = god_hands::model_scale(gc);
+    if (v.visible)
+        for (int h = 0; h < 2; ++h) {
+            v.shown[h] = g_input.hand[h].active;
+            v.pose[h] = god_hands::hand_pose(g_hhRealGrip[h], h ? 1 : -1, gc);
+            v.fist[h] = g_hhGrip[h].closed;
+        }
+    static bool was = false;
+    if (v.visible != was) {
+        was = v.visible;
+        LOG("[vr god hands] %s", v.visible ? (forTablet ? (g_view.mode == ViewMode::Neck ? "shown for the tablet (the King of Red Lions' view)"
+                                                                                        : "shown for the tablet (the Free Roam Camera)")
+                                                        : "shown (the Free Roam Camera, turned on)")
+                                           : "hidden");
+        if (!v.visible) god_hands_reset("the Cyclos Hands are hidden: the view changed, a menu or an event");
+    }
+    god_hands::set_view(v);
+}
+
 void update_laser(const Config& c, const xr::Views* head);  // (the aiming laser, below)
 static void filter_pad_controllers(input::PadState& s) {
     GameWorkTimer workTimer(GameWork::Pad);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)
@@ -4334,8 +6671,10 @@ static void filter_pad_controllers(input::PadState& s) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_wheelShown) {
             g_wheel.reset();
-            show_wheel(Config{}, false);
+            hide_wheel(Config{});
         }
+        handheld_off("VR is not running");
+        god_hands::set_view({});
         test_hammer(interp::logic_steps());  // (test aid)
         hammer_press(s, interp::logic_steps());
         return;
@@ -4403,10 +6742,12 @@ static void filter_pad_controllers(input::PadState& s) {
         }
     }
     if (!g_input.valid) {
+        handheld_off("no controller input");
+        god_hands::set_view({});
         if (g_wheel.phase() != WheelPhase::Idle) {
             if (g_wheel.open()) LOG("[vr] item wheel: closed without a choice (no controller input)");
             g_wheel.reset();
-            show_wheel(c, false);
+            hide_wheel(c);
         }
         return;
     }
@@ -4430,8 +6771,10 @@ static void filter_pad_controllers(input::PadState& s) {
         // the headset while climbing) and not while climbing (ladders, ledges, walls)
         const bool pushed = std::sqrt(right.stickX * right.stickX + right.stickY * right.stickY) > 0.5f;
         const bool climbing = g_link.link && g_link.valid && rig_follows_link_proc(ld32(g_link.link + kCurProc));
+        const bool ghCare = (g_view.mode == ViewMode::FreeRoam || g_view.mode == ViewMode::ThirdPerson) && !gh_may_exit();  // (God Mode kept until he lands)
         const bool allowed = aspect::gameplay_camera() && !subject_zoom_view() && !gfx::display_gamepad_menu_open() &&
-                             !pushed && !climbing;
+                             !pushed && !climbing && !ghCare;
+        if (toggled && ghCare) LOG("[vr] view: the right stick's click ignored (Link is in the Cyclos Hands' care until he lands)");
         if (toggled && !allowed && (pushed || climbing))
             LOG("[vr] view: the right stick's click ignored (%s)", climbing ? "climbing" : "the stick pushed");
         if (toggled && allowed && !g_wheelClickUsed && !g_wheel.consumes_stick()) {
@@ -4516,6 +6859,8 @@ static void filter_pad_controllers(input::PadState& s) {
     // while choosing)
     const bool wheel = update_item_wheel(c, haveHead ? &head : nullptr, dt);
     update_wrist_hud(c, haveHead ? &head : nullptr);
+    update_handheld(c, haveHead ? &head : nullptr, dt);
+    update_god_hands(c);
     // (the passes set it each frame, g_laserPassAt; here only when no pass has for a moment: no first-person view drawn)
     if (std::chrono::steady_clock::now() - g_laserPassAt > std::chrono::milliseconds(100))
         update_laser(c, haveHead ? &head : nullptr);
@@ -4530,7 +6875,19 @@ static void filter_pad_controllers(input::PadState& s) {
                            !conducting();
     const bool gripDpad = left_grip_dpad(boatCtl, g_thirdPerson.load(), thirdPlay);
     const int dpadSide = dpad_grip_side(boatCtl);
-    const bool boatDpad = gripDpad && g_gripLatch[dpadSide].closed;
+    const bool ghHolding = [] { std::lock_guard<std::mutex> lock(g_ghMu); return g_ghGrab.held; }();
+    // (not while the God Hands are on in the Free Roam Camera: their grips take and hold, and the D-pad's buttons pressed
+    // with them opened menus mid-grab, the headset, 2026-11-22: "the boat's views end: a menu" twice)
+    // (and third person: "the God hand control over rides the players controls for the Dpad only", 2026-11-22)
+    const bool ghOnNow = g_ghOn.load() && (g_view.mode == ViewMode::FreeRoam || (kGhThirdPerson && g_view.mode == ViewMode::ThirdPerson));
+    const bool boatDpad = gripDpad && g_gripLatch[dpadSide].closed && !ghHolding && !ghOnNow;
+    {
+        static bool loggedGh = false;
+        if (gripDpad && g_gripLatch[dpadSide].closed && ghOnNow && !loggedGh) {
+            loggedGh = true;
+            LOG("[vr] boat: the grip D-pad is off while the Cyclos Hands are on (their grips take and hold)");
+        }
+    }
     if (boatCtl) held &= ~(1u << int(c.leftHanded ? Action::OffGrip : Action::MainGrip));  // (the right grip: the boat's D-pad)
     // On the boat the left grip is a D-pad too, with the right stick (asked for, 2026-11-10: "let left grip toggle dpad
     // too then, but make it left grip + rstick dpad"; it had been R for a moment, the right trigger being R in third
@@ -4549,7 +6906,9 @@ static void filter_pad_controllers(input::PadState& s) {
         // hook, and the view did not turn) not while the bow is in his hand: the left grip is its string there, and the
         // right stick turns. The right grip's D-pad (with the left stick) stays
         const bool bowOut = g_link.link && g_link.valid && bow_in_hand(game_item(g_link.link));
-        const bool on = boatCtl && g_gripLatch[0].closed && !atShoulder && !g_wheel.consumes_stick() && !bowOut;
+        // (nor with the God Hands on: their grips are theirs alone, every grip D-pad off, the owner, 2026-11-22)
+        const bool on = boatCtl && g_gripLatch[0].closed && !atShoulder && !g_wheel.consumes_stick() && !bowOut && !ghHolding &&
+                        !ghOnNow;
         BoatDpad d = BoatDpad::None;
         if (on) {
             d = boat_dpad(right.stickX, right.stickY);
@@ -4589,9 +6948,12 @@ static void filter_pad_controllers(input::PadState& s) {
         const Action rightGrip = c.leftHanded ? Action::OffGrip : Action::MainGrip;
         held &= ~(1u << int(leftGrip));
         held &= ~(1u << int(rightGrip));  // (the right grip: the D-pad, on foot and on the boat)
-        if (g_gripLatch[dpadSide].closed && !gripDpad) s.buttons |= pad::kUp;
+        // (the God Hands on: the grips are theirs alone. The headset, 2026-11-22: "I saw a shield appear in the god
+        // hands hand": the left grip that took Link was also the block, ZR, and Link raised his own shield in the hand;
+        // the right grip alone was D-pad up, the Wind Waker)
+        if (g_gripLatch[dpadSide].closed && !gripDpad && !ghOnNow) s.buttons |= pad::kUp;
         static bool guardWas = false;
-        const bool guard = left_grip_guards(boatCtl, true, thirdPlay) && g_gripLatch[0].closed;
+        const bool guard = left_grip_guards(boatCtl, true, thirdPlay) && g_gripLatch[0].closed && !ghOnNow;
         if (guard) s.buttons |= pad::kZR;
         if (guard != guardWas) LOG("[vr] third person: the left grip %s", guard ? "held: the block (ZR held)" : "let go: the block ends");
         guardWas = guard;
@@ -4618,7 +6980,12 @@ static void filter_pad_controllers(input::PadState& s) {
     // third person: the right trigger is R, the item on R (asked for, 2026-11-10: "make R trigger the item button on 3rd
     // person"; the right grip that was R is the D-pad there now). Not with the bow out (either trigger draws and shoots
     // it, triggers_fire_bow, below) nor in the Free Roam Camera (its zoom: the bits are taken off just above)
-    if (g_thirdPerson.load()) {
+    if (g_thirdPerson.load() && ghOnNow)  // (the God Hands on: the triggers are their zoom, update_god_hands)
+        held &= ~((1u << int(Action::MainTrigger)) | (1u << int(Action::OffTrigger)));
+    for (int h = 0; h < 2; ++h)  // (off again: each trigger its old mapping once let go)
+        if (g_ghTriggerWait[h].load())
+            held &= ~(1u << int(h == dominant_side(c) ? Action::MainTrigger : Action::OffTrigger));
+    if (g_thirdPerson.load() && !ghOnNow) {
         const uint32_t rightTrigger = 1u << int(c.leftHanded ? Action::OffTrigger : Action::MainTrigger);
         const uint32_t lk = g_link.link;
         const bool bowOut = lk && g_link.valid && bow_in_hand(game_item(lk));
@@ -4657,8 +7024,13 @@ static void filter_pad_controllers(input::PadState& s) {
         // the leaf in his hands. Not given with the leaf out
         const bool leafOut = l && g_link.valid && !g_thirdPerson.load() && ld16(l + 0x69B0) == kItemDekuLeaf;
         // (on the boat the right stick is the camera's, never ZR: the hop is A there, boat_controls; asked for, 2026-11-06)
+        // (2026-11-26, the owner's log: on the boat in first person the arrows could not be changed) except with the bow
+        // aimed there (SHIP_BOW 0x8D), as on land: the game's boat bow (0243333C) runs the same arrow code as the land's
+        // (023EB208: Link's trigger flag +0x690D bit 0x40, the game's R, changes the type, 0205578C), so ZR is Swap
+        // Modes on the boat too. The stick's turn is unchanged (its sideways push), and the boat's grip D-pads are off
+        // with the bow out already
         if ((aimingItem && !bowAimed) || leafOut || subject_zoom_view() || !aspect::gameplay_camera() ||
-            gfx::display_gamepad_menu_open() || conducting() || boatCtl)  // (conducting: the right stick is the Wind Waker's beat)
+            gfx::display_gamepad_menu_open() || conducting() || (boatCtl && !bowAimed))  // (conducting: the right stick is the Wind Waker's beat)
             held &= ~(1u << int(Action::RightStickDown));
         static bool swapWas = false;
         const bool swap = bowAimed && (held & (1u << int(Action::RightStickDown))) != 0;
@@ -4843,9 +7215,11 @@ static void filter_pad_controllers(input::PadState& s) {
             // (2026-11-14, a player's log after a hit: the string was taken, no arrow came, and the bow's button was never
             // pressed: this block ran only in the game's aim. The bow in his hand with its string drawn is let in, so its
             // button raises it again: the bow branch below)
-            (mods::camera_mouse::aiming_item(proc) || (bow_in_hand(heldItem) && g_bowOnBow) || heldItem == kItemBoomerang ||
+            (mods::camera_mouse::aiming_item(proc) || (bow_in_hand(heldItem) && g_bowOnBow) ||
              heldItem == kItemDekuLeaf ||  // (the leaf held: the left trigger is its button, not Z-targeting)
-             (heldItem == kItemGrapplingHook && proc >= 4 && proc <= 9))) {  // (8, 9: locked on, the right trigger)
+             // (the boomerang always; the hookshot and the grappling hook standing, walking, locked on (8, 9: the right
+             // trigger) or rolling: after a roll they stayed in his hand unusable, vr_sword.h trigger_raises_item)
+             trigger_raises_item(heldItem, proc))) {
             const uint16_t item = ld16(l + 0x69B0);
             // (the physical left trigger is the sword hand's in left-handed play: Action::MainTrigger)
             const Action leftTrigger = c.leftHanded ? Action::MainTrigger : Action::OffTrigger;
@@ -4859,7 +7233,18 @@ static void filter_pad_controllers(input::PadState& s) {
             const int b = item_button(items, uint8_t(item));
             const uint32_t button = b == 0 ? pad::kX : b == 1 ? pad::kY : pad::kR;
             if (b >= 0 && fired_by_trigger(item)) {
-                if (held & trigger) s.buttons |= button;
+                // (out of the aim: tapped on alternate steps until the game raises it, then held: vr_sword.h taps_to_raise)
+                const bool tapping = taps_to_raise(item, mods::camera_mouse::aiming_item(proc));
+                if ((held & trigger) && tapped_press(tapping, interp::logic_steps())) s.buttons |= button;
+                static bool raising = false;
+                const bool raisingNow = tapping && (held & trigger) != 0;
+                if (raisingNow != raising) {
+                    raising = raisingNow;
+                    if (raising) LOG("[vr] item 0x%X: its trigger out of the aim (action 0x%X): the button tapped until the game raises it",
+                                     unsigned(item), unsigned(proc));
+                    else LOG("[vr] item 0x%X: %s (action 0x%X)", unsigned(item),
+                             mods::camera_mouse::aiming_item(proc) ? "raised again: the game's aim" : "its trigger let go", unsigned(proc));
+                }
                 held &= ~trigger;
             }
             // the grappling hook: the physical right trigger locks on (ZL), the left trigger, its own button, having
@@ -4887,6 +7272,24 @@ static void filter_pad_controllers(input::PadState& s) {
                     else LOG("[vr] bow: raised again (the game's aim, action 0x%X)", unsigned(g_link.link ? ld32(g_link.link + kCurProc) : 0));
                 }
             }
+        }
+    }
+    // (diagnostics) a pull of an aimed item's trigger that doesn't reach it: the hookshot, grappling hook or boomerang in
+    // his hand in first person, the trigger held, and none of the cases above (Link's action logged, so a case still
+    // missed after a roll or a hit shows in the log). Each action once
+    {
+        const uint32_t l = g_link.link;
+        const uint32_t proc = l ? ld32(l + kCurProc) : 0;
+        const uint16_t it = l && g_link.valid ? ld16(l + 0x69B0) : 0;
+        const bool aimedItem = it == kItemHookshot || it == kItemGrapplingHook || it == kItemBoomerang;
+        const uint32_t trig = (1u << int(Action::MainTrigger)) | (1u << int(Action::OffTrigger));
+        static uint32_t loggedProc[16] = {};
+        static int loggedN = 0;
+        if (aimedItem && !g_thirdPerson.load() && aspect::gameplay_camera() && (held & trig) &&
+            !mods::camera_mouse::aiming_item(proc) && !trigger_raises_item(it, proc) && loggedN < 16 &&
+            std::find(loggedProc, loggedProc + loggedN, proc) == loggedProc + loggedN) {
+            loggedProc[loggedN++] = proc;
+            LOG("[vr] item 0x%X in hand: a trigger pulled in action 0x%X, not given to it (not one of its cases)", unsigned(it), unsigned(proc));
         }
     }
     // third person with the bow out: either trigger draws it (its item button held) and shoots it when let go
@@ -5454,6 +7857,13 @@ static void filter_pad_controllers(input::PadState& s) {
             logged = true;
             LOG("[vr] telescope: the right stick goes to the game (its Look Around)");
         }
+    } else if (free_roam_head_turn(c)) {
+        // the Free Roam Camera with the Cyclos Hands on: the right stick turns the view about the head, as the neck view
+        // (smooth each frame in CameraOverride, or snap here); nothing to the game's camera
+        if (c.turn == Turn::Smooth)
+            g_smoothTurn.read = std::chrono::steady_clock::now();
+        else
+            g_head.boat_turn(g_turner.update(right.stickX, dt, c));
     } else if (g_view.mode == ViewMode::FreeRoam && aspect::gameplay_camera()) {
         // the Free Roam Camera: the right stick slides it (CameraOverride), nothing to the game's camera
         g_turner.update(0, dt, c);
@@ -5494,7 +7904,8 @@ static void filter_pad_controllers(input::PadState& s) {
     }
     g_smoothTurn.allowed = c.turn == Turn::Smooth && !wheel && !g_baton.conducting() && !windCompass && !aiming &&
                            !telescope_view() &&
-                           !(g_thirdPerson.load() && aspect::gameplay_camera() && g_view.mode != ViewMode::Neck) &&
+                           !(g_thirdPerson.load() && aspect::gameplay_camera() && g_view.mode != ViewMode::Neck &&
+                             !free_roam_head_turn(c)) &&
                            !ladder && !lockOn && !spin;
     // the body's facing (docs/VR_BODY_FOLLOW.md): in first-person play it is Link's while the game turns him (moving,
     // lock-on, attacks, items, events: his heading back into the tracking space), and follows the head while he
@@ -7971,6 +10382,36 @@ static bool hide_arms(uint32_t link, uint32_t model, uint32_t n, uint32_t* w) {
     }
     return done;
 }
+// Link's hand joints as drawn (model units, the game's world, big-endian 3x4 rows) into the tracking space: from this
+// pass's head in the game (the camera) to its head in the tracking space, the game's turn undone, its units to metres
+void drawn_hands_out(uint32_t n, const uint32_t* w) {
+    const float ws = std::max(1.0f, world_scale());
+    const Quat back = conjugate(game_rotation(g_map));
+    for (int side = 0; side < 2; ++side) {
+        const uint32_t hand = uint32_t(kArmJoints[g_jointSet[side]][2]);
+        if (hand >= n) continue;
+        float f[12];
+        for (int i = 0; i < 12; ++i) f[i] = be_float(w[12 * hand + i]);
+        const Vec3 ax[3] = {{f[0], f[4], f[8]}, {f[1], f[5], f[9]}, {f[2], f[6], f[10]}};
+        const Vec3 t{f[3], f[7], f[11]};
+        if (!finite(t) || !finite(ax[0]) || !finite(ax[1]) || !finite(ax[2])) continue;
+        float m[16] = {};
+        for (int c = 0; c < 3; ++c) {
+            const Vec3 a = rotate(back, ax[c]) * (1.0f / ws);
+            m[c * 4 + 0] = a.x, m[c * 4 + 1] = a.y, m[c * 4 + 2] = a.z;
+        }
+        const Vec3 p = g_passXrHead.position + rotate(back, t - g_passHead.position) * (1.0f / ws);
+        m[12] = p.x, m[13] = p.y, m[14] = p.z, m[15] = 1.0f;
+        handheld::set_drawn_hand(side ? 1 : -1, m, g_jointSet[side] ? 1 : -1);  // (his arm: the shape drawn there)
+        static bool logged[2] = {};
+        if (!logged[side]) {
+            logged[side] = true;
+            const float det = dot(ax[0], cross(ax[1], ax[2]));
+            LOG("[vr] handheld GamePad: Link's %s hand as drawn taken for its touching hand's shape (joint %u, its matrix's "
+                "determinant %.3f: %s)", side ? "right" : "left", hand, double(det), det < 0 ? "mirrored" : "as modelled");
+        }
+    }
+}
 bool frame_correct(uint32_t model, uint32_t n, uint32_t* w, float t) {
     bool changed = frame_correct_pose(model, n, w, t);
     if (!model || !w || !n || !running() || !play_view()) return changed;
@@ -8000,6 +10441,11 @@ bool frame_correct(uint32_t model, uint32_t n, uint32_t* w, float t) {
         }
     }
     changed |= hide_arms(link, model, n, w);  // (before the body: it reads the hands' places, the body keeps the arms)
+    // (the handheld GamePad out) his hand joints as drawn, into the tracking space: the touching hand's depth shape
+    // there exactly (the headset, 2026-11-22: "the hands add a weird second hand layer when they pass through the
+    // tablet": the shape had been put at the controller, off his drawn hand, and the hole showed the world as a hand)
+    if (g_hhWantsHands.load(std::memory_order_relaxed) && model == ld32(link + kBodyModel) && g_passHeadValid)
+        drawn_hands_out(n, w);
     if (!hides_from_view(link, model)) return changed;
     // the body: all but the arms onto the neck's base (its drawn place: hide_head collapsed it onto itself); what is on his
     // back: everything onto its root's place
@@ -8026,6 +10472,13 @@ bool frame_correct(uint32_t model, uint32_t n, uint32_t* w, float t) {
 // not these)
 void filter_pad(input::PadState& s) {
     filter_pad_controllers(s);
+    // the handheld GamePad's touch (update_handheld): the game's own touch screen, as the GamePad window's mouse is;
+    // only while the finger is on it (otherwise the desktop's touch, or none, is left as it was)
+    if (g_hhTouching && running()) {
+        s.touch = true;
+        s.tx = std::clamp(g_hhU, 0.0f, 1.0f);
+        s.ty = std::clamp(g_hhV, 0.0f, 1.0f);
+    }
     static uint32_t held = 0;
     if (!running()) {  // (the desktop: the overlay's own gate, as before)
         held = 0;
@@ -8433,6 +10886,25 @@ constexpr float kLaserMissMetres = 15.0f;
 constexpr float kLaserMinMetres = 1.0f;
 constexpr float kSightHoldSeconds = 0.5f;  // the game's sight kept for the laser this long after it stops being drawn  // a sight point nearer ahead than this: drawn as a miss (a laser that short is not seen)  // the line's length when the game's sight is not shown (nothing aimed at)
 void update_laser(const Config& c, const xr::Views* head) {
+    // the God Hands' palm ray in the Free Roam Camera (god_hands_boat: set each frame while they are on)
+    {
+        const int idx = g_ghRayIdx.load(std::memory_order_acquire);
+        const LaserView rv = g_ghRayBuf[idx], rv2 = g_ghRay2Buf[idx];
+        const bool fresh = g_ghOn.load() && (g_freeRoamView.load() || g_thirdPerson.load()) && rv.visible &&
+                           gh_now_ns() - g_ghRayAtNs.load(std::memory_order_acquire) < 200000000LL;
+        static bool second = false;  // (the second ray shown: cleared once it isn't)
+        if (fresh && running() && !gfx::display_gamepad_menu_open()) {
+            g_laserLast = rv;
+            set_laser(rv);
+            set_laser2(rv2);
+            second = rv2.visible;
+            return;
+        }
+        if (second) {
+            set_laser2({});
+            second = false;
+        }
+    }
     LaserView v;
     const uint32_t l = g_link.link;
     // from the hand that aims the item (the bow: the arrow's, the left)
@@ -8657,8 +11129,10 @@ void hook_laser_drawn(Vec3 muzzleGame, Vec3 barrelGame) {
 // telescope: unchanged.
 bool third_person_view() { return g_thirdPerson.load(); }
 bool boat_view() { return g_boatView.load(); }
-bool link_hidden() { return running() && free_roam_hides_link(g_freeRoamView.load() ? ViewMode::FreeRoam : ViewMode::FirstPerson,
-                                                              aspect::gameplay_camera()); }
+bool link_hidden() {
+    return running() && (g_ghLinkHidden.load() ||
+                         free_roam_hides_link(g_freeRoamView.load() ? ViewMode::FreeRoam : ViewMode::FirstPerson, aspect::gameplay_camera()));
+}
 bool conducting_view() { return running() && conducting(); }
 // (the VR UI's overlay rule, vr_ui.h: the Picto Boxes' viewfinder overlay, with N_Mode_00 in its N_All_00 as the
 // telescope's has, is shown while one is aimed, as the telescope's while looking through it)
@@ -8763,11 +11237,18 @@ constexpr float kWallMargin = 6.0f;   // game units the eyes stay from a wall: t
 // the free distance (game units) from `from` along `to - from`, or -1: nothing in the way, or no check in this build.
 // dBgS_LinChk built as the game's actors build theirs on the stack (d_a_bb.h dBgS_LinChk_ct/_dt, that unit's
 // vtables), in memory of its own; the guest's registers are put back after
+bool line_hit(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to, Vec3& at);
 float free_distance(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to) {
+    Vec3 at;
+    if (!line_hit(cpu, link, from, to, at)) return -1;
+    return length(Vec3{at.x - from.x, 0, at.z - from.z});
+}
+// the game's line check from `from` to `to` (game units): true on a hit, `at` the hit point
+bool line_hit(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to, Vec3& at) {
     static const uint32_t vt[6] = {GD_OPTIONAL(0x10007C3C), GD_OPTIONAL(0x10007C5C), GD_OPTIONAL(0x10007C6C),
                                    GD_OPTIONAL(0x10007C4C), GD_OPTIONAL(0x10007BFC), GD_OPTIONAL(0x10007BEC)};
-    if (!cpu || !kLineCross || !kLinChkCt || !kLinChkSet || !kLinChkDt || !finite(from) || !finite(to)) return -1;
-    for (uint32_t v : vt) if (!v) return -1;
+    if (!cpu || !kLineCross || !kLinChkCt || !kLinChkSet || !kLinChkDt || !finite(from) || !finite(to)) return false;
+    for (uint32_t v : vt) if (!v) return false;
     static const uint32_t chk = mem::host_alloc(kLinChkBytes, 16), points = mem::host_alloc(24, 16);
     const Cpu saved = *cpu;
     guest_call(cpu, kLinChkCt, {chk});
@@ -8783,14 +11264,43 @@ float free_distance(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to) {
     st_vec(points + 12, to);
     guest_call(cpu, kLinChkSet, {chk, points, points + 12, link});
     const bool hit = guest_call(cpu, kLineCross, {guest_call(cpu, kGameInfo) + kPlayBgS, chk}) & 0xFF;
-    const Vec3 at = ld_vec(chk + kLinChkEnd);
+    at = ld_vec(chk + kLinChkEnd);
     st32(chk + 0x58, vt[2]);
     st32(chk + 0x64, vt[4]);
     st32(chk + 0x20, vt[5]);
     guest_call(cpu, kLinChkDt, {chk, 0});
     *cpu = saved;
-    if (!hit || !finite(at)) return -1;
-    return length(Vec3{at.x - from.x, 0, at.z - from.z});
+    return hit && finite(at);
+}
+// the God Hands' palm rays: the world between each palm and its target, once a step (from Link's
+// logic, before it), only for a palm whose ray is on a target (god_hands_boat asks and reads). Timed, and
+// summed in the log every 10 s while used
+void god_hands_line_checks(Cpu* cpu, uint32_t link) {
+    if (gh_now_ns() - g_ghLineReq.at() > 200000000LL) return;  // (nothing asked lately: the hands off or idle)
+    const GhLineRequest req = g_ghLineReq.get();
+    if (!req.active[0] && !req.active[1]) return;
+    GhLineResult res;
+    static int checks = 0, hits = 0;
+    static double us = 0;
+    static auto since = std::chrono::steady_clock::now();
+    for (int h = 0; h < 2; ++h) {
+        if (!req.active[h]) continue;
+        const auto t0 = std::chrono::steady_clock::now();
+        Vec3 at;
+        res.blocked[h] = line_hit(cpu, link, req.from[h], req.to[h], at);
+        res.to[h] = req.to[h];
+        if (res.blocked[h]) res.hit[h] = at, ++hits;
+        us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        ++checks;
+    }
+    g_ghLineRes.put(res);
+    if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) {
+        if (checks)
+            LOG("[vr god hands] reach line checks (10 s): %d, %d blocked, %.1f us each on average", checks, hits, us / checks);
+        checks = hits = 0;
+        us = 0;
+        since = std::chrono::steady_clock::now();
+    }
 }
 // Link's eye point now (before his logic: his position, the eye point of the last step)
 Vec3 eyes_now(uint32_t link) {
@@ -8934,6 +11444,10 @@ void back_slide(uint32_t link, Cpu* cpu) {  // g_mutex held
 void link_executing(uint32_t link, Cpu* cpu) {
     GameWorkTimer workTimer(GameWork::Execute);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)
     test_body_follow(link);
+    if (running() && link) {
+        god_hands_link_before(link, cpu);  // (held in a God Hand's palm: set before his logic too)
+        god_hands_line_checks(cpu, link);  // (the extended reach: the world in the way, once a step)
+    }
     // the body follows the head (docs/VR_BODY_FOLLOW.md): while Link stands in first-person play he faces where the
     // body faces (and while he conducts), set before his logic so his animation, model, arms and what he holds all
     // turn with him this step

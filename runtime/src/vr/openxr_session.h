@@ -28,6 +28,8 @@
 #define XR_USE_PLATFORM_ANDROID  // the loader's and the instance's Android structures (docs/VR_ANDROID.md)
 #endif
 #include <openxr/openxr.h>
+
+#include "vr_headset.h"
 #include <openxr/openxr_platform.h>
 
 #include "vr_bindings.h"
@@ -137,6 +139,7 @@ public:
     bool running() const { return state_.load() == State::Running; }
     // the runtime's own session state (XR_SESSION_STATE_*): VISIBLE shows the frames, FOCUSED also gets input
     XrSessionState xr_state() const { return xrState_.load(); }
+    uint32_t session_begins() const { return sessionBegins_.load(std::memory_order_relaxed); }  // (xrBeginSession calls)
     // xrWaitFrame + xrBeginFrame; false when the session does not run. shouldRender: the runtime shows
     // this frame (otherwise end_frame without layers)
     bool begin_frame(bool& shouldRender);
@@ -255,6 +258,7 @@ public:
     // Link or Steam Link): the Quest-only fixes (docs/VR_ANDROID.md) apply to it alone, other headsets (PS VR2) run as
     // before. WWHD_VR_QUEST_FIXES=1 or 0 forces them on or off
     bool quest() const { return quest_; }
+    HeadsetModel headset_model() const { return headsetModel_; }  // (vr_headset.h) the profile used
     // a streamed headset on a PC (docs/VR_STREAMING.md): the pictures go to it compressed, over Wi-Fi or a cable: Virtual
     // Desktop's VDXR, ALVR, a Quest or a Pico on any PC runtime (Link, Air Link, Steam Link, Pico Connect), or any other
     // headset not known to be wired whose display times turn out irregular in the session's first minute (begin_frame).
@@ -268,6 +272,11 @@ public:
     // end-frame thread call it; a no-op elsewhere
     enum class XrThread : int { GameMain = 0, RenderMain = 1, RenderWorker = 2 };
     void declare_thread(XrThread kind);
+    // (2026-11-25, a Quest 3S's logs: the drawing threads' draws 35.7 us against the render thread's 15 us, the same
+    // work, with only the game, render and end-frame threads declared) the calling thread declared a renderer worker,
+    // once per session and thread: the drawing threads (the scene's two, the sun atlas's, eye 1's) as Meta's runtime
+    // schedules its render workers. Android only; nothing logged
+    void declare_worker_thread();
     // (docs/diagnosis/QUEST3_IMPLEMENTATION_ROADMAP.md) the CPU's performance level hinted to the runtime with XR_EXT_performance_settings
     // (standalone builds, when offered): Boost while the game is stalled (loads, shaders: the render thread showing its
     // last frame again), back to Sustained High (the runtime's default) after. Render thread; a no-op elsewhere
@@ -329,6 +338,7 @@ private:
     } streamDetect_;
     bool steamvr_ = false;
     std::string runtimeName_;  // the runtime's name, lower case (streamed_)
+    HeadsetModel headsetModel_ = HeadsetModel::Generic;  // (vr_headset.h) the profile used
     // display-time steadiness, a streamed headset only (begin_frame, every 10 s): successive predicted display times
     // against whole refresh periods
     struct StreamDiag {
@@ -396,6 +406,7 @@ private:
     std::vector<XrPath> perfPaths_;
     std::vector<std::string> perfNames_;
     std::vector<double> perfSums_, perfMax_;
+    std::vector<double> lastAverages_;  // (the last 10 s log's averages, per counter: the game's cores' use, Android)
     uint32_t perfReads_ = 0;
     std::chrono::steady_clock::time_point perfLastRead_{}, perfLastLog_{};
     mutable std::mutex perfMutex_;

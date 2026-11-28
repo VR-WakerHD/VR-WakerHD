@@ -32,9 +32,30 @@ static bool save(const char* p, const std::vector<uint8_t>& d) {
     return f && f.write((const char*)d.data(), (std::streamsize)d.size());
 }
 
+// one shape's triangles as a Wavefront OBJ (the God Hands: Link's hand, docs/VR_GOD_HANDS_PLAN.md)
+static int mesh_obj(const char* packPath, const char* model, const char* shape, const char* outPath) {
+    std::vector<uint8_t> pack;
+    if (!load(packPath, pack)) return 1;
+    try {
+        const auto files = gcmodel::sarc_read(gcmodel::yaz0_decode(gcmodel::link_szs(pack)));
+        const auto m = gcmodel::shape_mesh(files.at("Link.bfres"), model, shape);
+        FILE* f = fopen(outPath, "w");
+        if (!f) return 1;
+        for (auto& p : m.points) fprintf(f, "v %.5f %.5f %.5f\n", p[0], p[1], p[2]);
+        for (auto& t : m.triangles) fprintf(f, "f %u %u %u\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        fclose(f);
+        printf("%s/%s: %zu points, %zu triangles\n", model, shape, m.points.size(), m.triangles.size());
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
+}
+
 static int usage() {
     fprintf(stderr, "usage: gcmodel_tool convert Link.arc permanent_3d.pack Link.szs\n"
-                    "       gcmodel_tool synth permanent_3d.pack Link.arc\n");
+                    "       gcmodel_tool synth permanent_3d.pack Link.arc\n"
+                    "       gcmodel_tool mesh permanent_3d.pack <model> <shape> out.obj\n");
     return 2;
 }
 
@@ -165,6 +186,7 @@ static int extents(const char* packPath, const char* model) {
 }
 int main(int argc, char** argv) {
     if (argc == 4 && !strcmp(argv[1], "extents")) return extents(argv[2], argv[3]);
+    if (argc == 6 && !strcmp(argv[1], "mesh")) return mesh_obj(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !strcmp(argv[1], "parts")) return parts(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "synth")) return synth(argv[2], argv[3]);
     if (argc != 5 || strcmp(argv[1], "convert")) return usage();

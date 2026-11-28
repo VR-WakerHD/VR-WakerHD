@@ -31,6 +31,10 @@
 #include "vr/vr_item_wheel.h"
 #include "vr/vr_sail_view.h"
 #include "vr/vr_bud_view.h"
+#include "vr/vr_handheld.h"
+#include "vr/vr_god_hands.h"
+#include "vr/vr_handheld_skin.h"
+#include "vpad_touch.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -765,6 +769,32 @@ static void test_bow_and_hands() {
           !off_hand_item(0x27) && !off_hand_item(0x36));
     CHECK(fired_by_off_trigger(kItemGrapplingHook) && fired_by_off_trigger(kItemBoomerang) && !fired_by_off_trigger(kItemHookshot));
     CHECK(fired_by_both_triggers(kItemHookshot) && !fired_by_both_triggers(kItemGrapplingHook) && !fired_by_both_triggers(kItemBoomerang));
+    // after a roll (2026-11-22, as the bow's fix): the hookshot and grappling hook in his hand take their trigger while he
+    // stands (4), walks (6), is locked on (8, 9) or rolls (0x1E); the boomerang always; not in other actions (swimming,
+    // climbing) nor for other items
+    for (uint32_t proc : {4u, 5u, 6u, 7u, 8u, 9u, kProcFrontRoll}) {
+        CHECK(trigger_raises_item(kItemHookshot, proc) && trigger_raises_item(kItemGrapplingHook, proc));
+        CHECK(!trigger_raises_item(0x27, proc) && !trigger_raises_item(kItemDekuLeaf, proc));
+    }
+    for (uint32_t proc : {0u, 3u, 0x0Au, 0x37u, 0x68u, 0x78u})
+        CHECK(!trigger_raises_item(kItemHookshot, proc) && !trigger_raises_item(kItemGrapplingHook, proc) &&
+              trigger_raises_item(kItemBoomerang, proc));
+    // out of the aim the button is tapped (pressed on alternate steps: fresh presses the game can take as a roll ends),
+    // in the aim held; the bow has its own (g_bowRaise)
+    for (uint16_t it : {kItemHookshot, kItemGrapplingHook, kItemBoomerang}) CHECK(taps_to_raise(it, false) && !taps_to_raise(it, true));
+    CHECK(!taps_to_raise(0x27, false) && !taps_to_raise(kItemDekuLeaf, false));
+    {
+        int presses = 0, edges = 0;
+        bool was = false;
+        for (uint64_t st = 100; st < 110; ++st) {
+            const bool p = tapped_press(true, st);
+            presses += p;
+            edges += p && !was;
+            was = p;
+        }
+        CHECK(presses == 5 && edges == 5);  // tapping: a fresh press every other step
+        for (uint64_t st = 0; st < 10; ++st) CHECK(tapped_press(false, st));  // held: every step
+    }
     // the same physical hands in either handedness: the bow right, the hookshot and grappling hook left, the rest by it
     CHECK(fixed_item_side(0x27) == 1 && fixed_item_side(0x36) == 1 && fixed_item_side(kItemHookshot) == 0 &&
           fixed_item_side(kItemGrapplingHook) == 0 && fixed_item_side(kItemBoomerang) == 0 && fixed_item_side(0x33) == -1);
@@ -1068,15 +1098,37 @@ static void test_vr_ui() {
     deskTalk.event = true;  // (state() never sets it without a session; the rule draws it on the desktop regardless)
     CHECK(draws_particle_group(4, off) && draws_particle_group(4, deskTalk));
     for (uint32_t g : {0u, 1u, 2u, 3u, 5u, 6u, 9u, 10u}) CHECK(draws_particle_group(g, talk));
-    // Disable heat haze (vr.heatHaze off, the default): the projection group not drawn in play either; the world's other
-    // groups are, and the desktop keeps it
+    // Disable heat haze (vr.heatHaze off, the default): the projection group still drawn in play (it holds every effect
+    // that bends the picture, the fire jets' columns among them: the tester's Dragon Roost Cavern video, 2026-11-22);
+    // only the haze's own emitters are left out (HazeEmitters), and the desktop keeps all of it
     State noHaze = play;
     noHaze.noHeatHaze = true;
-    CHECK(!draws_particle_group(4, noHaze));
+    CHECK(draws_particle_group(4, noHaze) && hides_heat_haze(noHaze));
     for (uint32_t g : {0u, 1u, 2u, 3u, 5u, 6u, 9u, 10u}) CHECK(draws_particle_group(g, noHaze));
     State deskNoHaze{};
     deskNoHaze.noHeatHaze = true;  // (state() never sets it without a session)
-    CHECK(draws_particle_group(4, deskNoHaze));
+    CHECK(draws_particle_group(4, deskNoHaze) && !hides_heat_haze(deskNoHaze));
+    CHECK(!hides_heat_haze(play));
+    // the haze's effects by id: o kagerou00, heatfloor00/01; not the fire hole's shimmer (0xC06B, taken out 2026-11-28)
+    // nor the fire's own particles (0x805A/0x805B)
+    CHECK(heat_haze_effect(0x4004) && heat_haze_effect(0x8120) && heat_haze_effect(0x814C));
+    for (uint16_t id : {0xC06B, 0x805A, 0x805B, 0xC1D6, 0x0000}) CHECK(!heat_haze_effect(id));
+    {
+        HazeEmitters h;
+        h.made(0x30000000, 0x4004);  // a haze emitter
+        // (the fire's own particles, 0x805A: not haze)
+        h.made(0x30001000, 0x805A);  // the fire: not one
+        CHECK(h.has(0x30000000) && !h.has(0x30001000) && h.count == 1);
+        h.made(0x30000000, 0x805A);  // its address reused for the fire: no longer haze
+        CHECK(!h.has(0x30000000) && h.count == 0);
+        h.made(0x30002000, 0x8120);
+        h.made(0x30002000, 0x8120);  // (made twice at one address: listed once)
+        CHECK(h.count == 1);
+        h.made(0, 0x4004);           // (none made: nothing listed)
+        CHECK(h.count == 1);
+        for (uint32_t i = 0; i < 100; ++i) h.made(0x31000000 + i * 0x400, 0x4004);
+        CHECK(h.count == HazeEmitters::kMax);  // (never past its room)
+    }
     CHECK(!Config{}.heatHaze);
     {
         Config h;
@@ -1137,8 +1189,46 @@ static void test_config() {
         const Config q = from_saved({{"vr.calibration.quest3s.pitch", "35"}, {"vr.calibration.quest3s.roll", "-120"}});
         CHECK(q.calibQuest3SPitch == 35 && q.calibQuest3SRoll == -90 && q.calibQuest3Pitch == 0 && q.calibOtherPitch == 0);
     }
+    // (2026-11-25, vr_headset.h) the headset's profile: the Quest 3S told apart from the Quest 3 by the runtime's own
+    // words (as real runtimes report them), a Quest through SteamVR not guessed, the override chosen and saved
+    {
+        CHECK(identify_headset("Meta Quest 3S", "Oculus", false).model == HeadsetModel::Quest3S);
+        CHECK(identify_headset("Meta Quest 3", "Oculus", false).model == HeadsetModel::Quest3);
+        CHECK(identify_headset("Monado: PS VR2 HMD", "Monado", false).model == HeadsetModel::PSVR2);
+        CHECK(identify_headset("SteamVR/OpenXR : playstation_vr2", "SteamVR/OpenXR", false).model == HeadsetModel::PSVR2);
+        CHECK(identify_headset("SteamVR/OpenXR : oculus", "SteamVR/OpenXR", false).model == HeadsetModel::Generic);
+        CHECK(identify_headset("Valve Index", "SteamVR/OpenXR", false).model == HeadsetModel::Generic);
+        CHECK(identify_headset("", "", true).model == HeadsetModel::SteamFrame);
+        // (a standalone headset's own model when the runtime's name does not say: Android's ro.product.model)
+        CHECK(identify_headset("Oculus Headset", "Oculus", false, "Oculus Quest 3S").model == HeadsetModel::Quest3S);
+        CHECK(identify_headset("Oculus Headset", "Oculus", false, "Quest 3").model == HeadsetModel::Quest3);
+        CHECK(identify_headset("Meta Quest 3", "Oculus", false, "Quest 3S").model == HeadsetModel::Quest3);  // (the runtime's first)
+        CHECK(!identify_headset("SteamVR/OpenXR : oculus", "SteamVR/OpenXR", false).reason.empty());
+        // the profiles: each Quest its own calibration and the Quest fixes; the others neither
+        CHECK(headset_profile(HeadsetModel::Quest3S).calibration == HeadsetProfile::Calibration::Quest3S &&
+              headset_profile(HeadsetModel::Quest3S).questFixes);
+        CHECK(headset_profile(HeadsetModel::Quest3).calibration == HeadsetProfile::Calibration::Quest3);
+        CHECK(!headset_profile(HeadsetModel::PSVR2).questFixes && !headset_profile(HeadsetModel::SteamFrame).questFixes &&
+              headset_profile(HeadsetModel::Generic).calibration == HeadsetProfile::Calibration::Other);
+        // the override: its model while on, the identified one while off
+        const HeadsetId q3s = identify_headset("Meta Quest 3S", "Oculus", false);
+        CHECK(choose_headset(q3s, false, HeadsetModel::PSVR2).model == HeadsetModel::Quest3S && !choose_headset(q3s, false, HeadsetModel::PSVR2).overridden);
+        CHECK(choose_headset(q3s, true, HeadsetModel::PSVR2).model == HeadsetModel::PSVR2 && choose_headset(q3s, true, HeadsetModel::PSVR2).overridden);
+        // saved and read back; off by default; a word not in the list ignored
+        // (2026-11-25) the arrow sliders' old keys, from a settings file saved while they existed: read without harm
+        CHECK(from_saved({{"vr.bow.arrowUp", "-6"}}).fieldOfView == Config{}.fieldOfView);
+        CHECK(!Config{}.headsetOverride);
+        const Config o = from_saved({{"vr.headset.override", "1"}, {"vr.headset.model", "quest3s"}});
+        CHECK(o.headsetOverride && o.headsetModel == HeadsetModel::Quest3S);
+        CHECK(from_saved({{"vr.headset.model", "psvr2"}}).headsetModel == HeadsetModel::PSVR2);
+        CHECK(from_saved({{"vr.headset.model", "steamFrame"}}).headsetModel == HeadsetModel::SteamFrame);
+        CHECK(from_saved({{"vr.headset.model", "nonsense"}}).headsetModel == Config{}.headsetModel);
+        bool saved = false;
+        for (const auto& [k, v] : to_kv(o)) saved |= k == "vr.headset.model" && v == "quest3s";
+        CHECK(saved);
+    }
     // (2026-11-12) the field of view: 0.85 on a Quest, 1 elsewhere; saved, read back, clamped to 0.75 .. 1
-    CHECK(Config{}.fieldOfView == (quest_headset() ? 0.85f : 1.0f));
+    CHECK(Config{}.fieldOfView == (quest_headset() ? 0.75f : 1.0f));
     CHECK(from_saved({{"vr.fieldOfView", "0.8"}}).fieldOfView == 0.8f);
     CHECK(from_saved({{"vr.fieldOfView", "0.5"}}).fieldOfView == 0.75f && from_saved({{"vr.fieldOfView", "1.4"}}).fieldOfView == 1.0f);
     CHECK(from_saved({{"vr.format", "23"}, {"vr.moveDirection", "head"}}).moveDirection == MoveDirection::Head);
@@ -3346,6 +3436,60 @@ static void test_sword_state() {
     CHECK(r.update({0.15f, -0.05f, 0.1f + 0.3f}, 1));     // a little beyond the entry: still in (hysteresis)
     CHECK(!r.update({0.15f, 0.4f, 0.4f}, 1));             // well away: out
     CHECK(!r.update({-0.15f, -0.05f, 0.1f}, 1));          // over the other shoulder: not this hand's
+    // only behind the body's front (the front of the neck and the chest are the handheld GamePad's): in front of the
+    // shoulder, inside the reach's sphere, no; behind it yes; out again a little ahead of the front (hysteresis)
+    {
+        ShoulderReach f;
+        CHECK(!f.update({0.05f, -0.15f, -0.03f}, 1));       // the front of the neck: the GamePad's
+        CHECK(!f.update({0.04f, -0.10f, -0.05f}, 1));       // (nearer the middle than the shoulder: the plane as before)
+        // (2026-11-24, easier over the shoulder: the owner's choice) the top and front of the shoulder itself, up to
+        // 10 cm in front of the head's plane: the reach
+        CHECK(f.update({0.15f, -0.10f, -0.05f}, 1));        // the front of the shoulder
+        CHECK(f.update({0.15f, -0.05f, -0.12f}, 1));        // a little further forward again: still in (hysteresis)
+        CHECK(!f.update({0.15f, -0.05f, -0.16f}, 1));       // past it: out
+        ShoulderReach g;
+        CHECK(!g.update({0.15f, -0.05f, -0.12f}, 1));       // 12 cm ahead of the plane: not in
+        CHECK(g.update({0.15f, -0.05f, 0.02f}, 1));         // over it, behind the plane: in, as ever
+        ShoulderReach lf;
+        CHECK(!lf.update({-0.15f, -0.08f, -0.06f}, 1));     // the other shoulder's front: not this hand's
+        ShoulderReach b;
+        CHECK(!b.update({0.15f, -0.30f, 0.12f}, 1));        // behind, below the armpit (the GamePad's): no
+        CHECK(b.update({0.15f, -0.18f, 0.12f}, 1));         // behind, above it: yes
+        CHECK(b.update({0.15f, -0.24f, 0.12f}, 1));         // a little lower again: still in
+        CHECK(!b.update({0.15f, -0.28f, 0.12f}, 1));        // past the hysteresis: out
+        CHECK(near(kShoulderBottom, vr::handheld::HandheldConfig{}.zoneTop));  // one armpit line for both
+        // the GamePad's zone leaves out the same place: the shoulder's front now too, the neck's front not
+        CHECK(at_back_of_shoulders({0.15f, -0.08f, -0.06f}) && at_back_of_shoulders({-0.15f, -0.08f, -0.06f}) &&
+              at_back_of_shoulders({0.15f, -0.05f, 0.02f}) && !at_back_of_shoulders({0.0f, -0.12f, -0.05f}));
+        CHECK(!vr::handheld::in_grab_zone(vr::handheld::HandheldConfig{}, {0.15f, -0.08f, -0.06f}, 1));
+        CHECK(vr::handheld::in_grab_zone(vr::handheld::HandheldConfig{}, {0.02f, -0.20f, -0.08f}, 1));  // the neck's foot
+        CHECK(vr::handheld::in_grab_zone(vr::handheld::HandheldConfig{}, {0.10f, -0.19f, -0.08f}, 1));  // the collarbone's front
+        ShoulderReach cb;
+        CHECK(!cb.update({0.10f, -0.19f, -0.08f}, 1));          // (not the reach's)
+        // the item wheel's shoulder (the off hand's pull): the same
+        ItemWheel w;
+        WheelInput wi;
+        wi.allowed = wi.tracked = wi.emptyHanded = true;
+        wi.side = -1;
+        wi.shoulderOpens = false;                                 // (the pull: the last used item)
+        wi.dt = 0.05f;
+        wi.hand = {-0.6f, -0.3f, -0.4f};
+        w.update(wi);                                             // (away first: armed)
+        wi.hand = {-0.15f, -0.08f, -0.06f};
+        wi.grip = true;
+        bool pulled = false;
+        for (int i = 0; i < 6; ++i) pulled = pulled || w.update(wi).pulled;
+        CHECK(pulled);
+        ItemWheel ws;
+        wi.hand = {-0.6f, -0.3f, -0.4f};
+        wi.grip = false;
+        ws.update(wi);
+        wi.hand = {-0.02f, -0.12f, -0.05f};
+        wi.grip = true;
+        pulled = false;
+        for (int i = 0; i < 6; ++i) pulled = pulled || ws.update(wi).pulled;
+        CHECK(!pulled);                                           // the front of the neck: the GamePad's, not the pull
+    }
 }
 
 static void test_filters() {
@@ -3499,6 +3643,40 @@ static void test_item_wheel() {
         }
         if (last) *last = any;
     };
+    // (2026-11-22) the shoulder's pull, vr.shoulderItemWheel off: held at the shoulder, one pull, the wheel never opens;
+    // again only after the hand has left the shoulder
+    {
+        ItemWheel pw;
+        pw.set_pages({5});
+        auto pull = [&](Vec3 hand, int frames, bool grip = true) {
+            int pulls = 0;
+            bool opened = false;
+            for (int i = 0; i < frames; ++i) {
+                WheelInput pin = input(hand);
+                pin.shoulderOpens = false;
+                pin.grip = grip;
+                const WheelEvent pe = pw.update(pin);
+                pulls += pe.pulled;
+                opened |= pe.opened;
+            }
+            return std::make_pair(pulls, opened);
+        };
+        CHECK(pull(shoulder, 3).first == 0);                     // passing through: nothing
+        pull(side, 5);
+        CHECK(pull(shoulder, 3, false).first == 0);              // no grip: nothing
+        pull(side, 5);
+        const auto held = pull(shoulder, 60);
+        CHECK(held.first == 1 && !held.second && !pw.open());   // held: one pull, no wheel
+        pull(side, 40);                                          // left the shoulder (past the cooldown)
+        CHECK(pull(shoulder, 30).first == 1);                    // again
+        // which button: the one holding the last item; none holding it: -1 (put back first); none used: the fallback
+        const uint8_t xyr[3] = {0x20, 0x27, kNoItem};            // bow on X, hookshot on Y, nothing on R
+        CHECK(last_item_button(xyr, 0x27, 0, kNoItem) == 1);
+        CHECK(last_item_button(xyr, 0x31, 0, kNoItem) == -1);    // taken off its button
+        CHECK(last_item_button(xyr, 0x27, 0, 0x27) == -1);       // Link holds it already
+        CHECK(last_item_button(xyr, kNoItem, 0, kNoItem) == 0);  // none used yet: X's item
+        CHECK(last_item_button(xyr, kNoItem, 2, kNoItem) == -1); // and R holds nothing
+    }
     ItemWheel w;
     w.set_pages({5, 1});
     WheelEvent e;
@@ -3623,6 +3801,172 @@ static void test_item_wheel() {
         t = trig(true);
         t.triggerHand = false;  // the sword hand lost: cancelled, not committed
         e = tw.update(t);
+        CHECK(e.cancelled && !e.committed);
+    }
+    // ---- choosing by hand (vr.itemWheelHand): the item under the hand's point, slices of the ring, kept near an edge
+    {
+        const float size = 0.42f, m = size / float(kWheelPixels);
+        auto at = [&](int i, int n, float share = 1.0f, float z = 0.0f) {  // on item i's centre (share of its radius)
+            const WheelLayout l = wheel_layout(float(kWheelPixels), n);
+            float x, y;
+            ring_position(i, n, l.centres * share, x, y);
+            return Vec3{x * m, -y * m, z};  // (picture y down; the wheel's frame y up)
+        };
+        for (int n : {1, 2, 5, 8, 16}) {
+            for (int i = 0; i < n; ++i) CHECK(wheel_hover(at(i, n), size, n, -1) == i);  // every item can be chosen
+            CHECK(wheel_hover(Vec3{0, 0, 0}, size, n, -1) == -1);                       // the middle: none
+            CHECK(wheel_hover(at(0, n, 1.0f, 0.35f), size, n, -1) == -1);               // well in front: none
+            CHECK(wheel_hover(at(0, n, 1.0f, -0.3f), size, n, -1) == -1);               // far behind: none
+            CHECK(wheel_hover(at(0, n, 1.0f, 0.15f), size, n, -1) == 0);                // near in front: counts
+            CHECK(wheel_hover(Vec3{0.5f, 0.5f, 0}, size, n, -1) == -1);                 // off the picture
+            CHECK(wheel_hover(Vec3{NAN, 0, 0}, size, n, -1) == -1);
+        }
+        // as seen (2026-11-23, the headset: "I had to push my hand too far forward"): the eyes 50 cm in front of the
+        // wheel; a fingertip only 20 cm out from the eyes, over an item as seen, chooses it (it was 30 cm or more before
+        // anything counted); the same line further out lands on the same place; a fingertip at the eyes, or behind them,
+        // chooses nothing; far through the wheel nothing
+        {
+            const Vec3 eye{0.0f, 0.14f, 0.50f};
+            for (int n : {5, 8, 16})
+                for (int i = 0; i < n; ++i) {
+                    const Vec3 target = at(i, n);  // (an item's centre on the wheel's face)
+                    for (float out : {0.15f, 0.20f, 0.35f, 0.50f, 0.60f}) {
+                        const Vec3 tip = eye + (target - eye) * (out / 0.50f);  // (the fingertip on the line, `out` along it)
+                        Vec3 seen;
+                        CHECK(wheel_seen_point(eye, tip, seen) && near(seen, target, 1e-4f));
+                        CHECK(wheel_hover(seen, size, n, -1) == i);
+                    }
+                }
+            Vec3 seen;
+            CHECK(!wheel_seen_point(eye, eye + Vec3{0.05f, -0.1f, -0.03f}, seen));  // (at the eyes: not out in front)
+            CHECK(!wheel_seen_point(eye, eye + Vec3{0.0f, -0.2f, 0.10f}, seen));    // (behind the eyes)
+            CHECK(!wheel_seen_point(eye, Vec3{0.0f, 0.0f, -0.40f}, seen));          // (far through the wheel)
+            CHECK(!wheel_seen_point(Vec3{0, 0, -0.2f}, Vec3{0, 0, -0.5f}, seen));   // (the eyes behind its face)
+            // a small move near the body sweeps the wheel: 4 cm across at 20 cm out moves 10 cm on the wheel
+            Vec3 a1, a2;
+            CHECK(wheel_seen_point(eye, eye + Vec3{0.0f, -0.05f, -0.20f}, a1) &&
+                  wheel_seen_point(eye, eye + Vec3{0.04f, -0.05f, -0.20f}, a2) && near(a2.x - a1.x, 0.10f, 1e-3f));
+        }
+        // closer and sooner (2026-11-23, the owner: "bring the item wheel closer ... right now they need to reach to far
+        // to get there, so make it not just closer but let the interaction happen sooner"): opened 0.35 m ahead (0.5
+        // before), its size and its offsets with the distance (the same part of the view, nearer); a fingertip 5 cm out
+        // from the eyes counts (8 cm before); the middle's no-item part 30 % of the icons' circle (45 %); an item's slice
+        // past the gold ring too; a hand resting low still chooses nothing
+        {
+            CHECK(near(wheel_size_by_hand(0.5f), 0.42f, 1e-6f) && near(wheel_size_by_hand(0.35f), 0.42f * 0.7f, 1e-6f));
+            CHECK(near(wheel_size_by_hand(0.1f), wheel_size_by_hand(kWheelHandMin), 1e-6f));  // (clamped)
+            const Vec3 o5 = wheel_offset_by_hand(0.5f, 1.0f), o35 = wheel_offset_by_hand(0.35f, -1.0f);
+            CHECK(near(o5, Vec3{0.06f, -0.14f, -0.5f}, 1e-6f) && near(o35, Vec3{-0.042f, -0.098f, -0.35f}, 1e-6f));
+            CHECK(near(Config{}.itemWheelDistance, 0.35f, 1e-6f));
+            const float s35 = wheel_size_by_hand(0.35f), m35 = s35 / float(kWheelPixels);
+            auto at35 = [&](int i, int n, float share) {
+                const WheelLayout l = wheel_layout(float(kWheelPixels), n);
+                float x, y;
+                ring_position(i, n, l.centres * share, x, y);
+                return Vec3{x * m35, -y * m35, 0.0f};
+            };
+            const Vec3 eye = -wheel_offset_by_hand(0.35f, 0.0f);  // (the eyes, in the wheel's frame)
+            for (int n : {5, 8, 16})
+                for (int i = 0; i < n; ++i) {
+                    const Vec3 target = at35(i, n, 1.0f);
+                    Vec3 seen;
+                    // 5 cm out along the line from the eyes
+                    const Vec3 tip = eye + normalize(target - eye) * 0.05f;
+                    CHECK(wheel_seen_point(eye, tip, seen) && wheel_hover(seen, s35, n, -1) == i);
+                    // nearer the middle (35 % of the icons' circle) and past the gold ring (1.45 times it): that item
+                    CHECK(wheel_hover(at35(i, n, 0.35f), s35, n, -1) == i);
+                    CHECK(wheel_hover(at35(i, n, 1.45f), s35, n, -1) == i);
+                    CHECK(wheel_hover(at35(i, n, 3.0f), s35, n, -1) == -1);  // (far off the picture: none)
+                }
+            // a hand resting low (40 cm under the eyes, 25 cm out): nothing
+            Vec3 seen;
+            CHECK(!wheel_seen_point(eye, eye + Vec3{0.0f, -0.40f, -0.25f}, seen) || wheel_hover(seen, s35, 8, -1) == -1);
+            CHECK(wheel_hover(Vec3{0, 0, 0}, s35, 8, -1) == -1);  // (the middle: none)
+            // saved settings at the old default take the new one; a distance chosen since stays
+            Config old;
+            old.itemWheelDistance = 0.5f;
+            migrate_config(old, 31);
+            CHECK(near(old.itemWheelDistance, 0.35f, 1e-6f));
+            old.itemWheelDistance = 0.6f;
+            migrate_config(old, 31);
+            CHECK(near(old.itemWheelDistance, 0.6f, 1e-6f));
+        }
+        // a hand on the line between items 0 and 1 of 8: kept on the one it came from either way (no flicker); well past
+        // the margin, the other one
+        const int n = 8;
+        const WheelLayout l = wheel_layout(float(kWheelPixels), n);
+        auto angle = [&](float a) { return Vec3{l.centres * m * std::sin(a), l.centres * m * std::cos(a), 0}; };
+        const float slice = 2.0f * kPi / float(n);
+        CHECK(wheel_hover(angle(slice * 0.52f), size, n, -1) == 1);
+        CHECK(wheel_hover(angle(slice * 0.52f), size, n, 0) == 0);
+        CHECK(wheel_hover(angle(slice * 0.48f), size, n, 1) == 1);
+        CHECK(wheel_hover(angle(slice * 0.75f), size, n, 0) == 1);
+        CHECK(wheel_hover(angle(-slice * 0.3f), size, n, 0) == 0);  // wrapping past the top
+        CHECK(wheel_hover(angle(-slice * 0.6f), size, n, -1) == n - 1);
+
+        // the gesture by hand, opened by the trigger: nothing chosen at first; the hand onto an item chooses it; the
+        // stick's left / right no longer change it (up / down still the page); let go over it: committed with it; let go
+        // in the middle: cancelled, nothing equipped
+        auto trig = [&](bool held, Vec3 p, bool tracked = true) {
+            WheelInput t = input(side);
+            t.grip = false, t.trigger = held, t.triggerHand = true, t.emptyHanded = true;
+            t.pointing = true, t.pointerTracked = tracked, t.pointer = p, t.wheelSize = size;
+            return t;
+        };
+        ItemWheel hw;
+        hw.set_pages({n, 3});
+        hw.update(trig(false, Vec3{}));
+        CHECK(hw.update(trig(true, Vec3{})).opened && hw.pointing() && hw.index() == -1);
+        CHECK(!hw.update(trig(true, at(3, n))).committed && hw.index() == 3);
+        WheelInput t = trig(true, at(3, n));
+        t.stickX = 0.9f;
+        hw.update(t);
+        CHECK(hw.index() == 3);  // the stick's left / right: nothing
+        hw.update(trig(true, at(5, n)));
+        CHECK(hw.index() == 5);
+        e = hw.update(trig(false, at(5, n)));
+        CHECK(e.committed && hw.index() == 5 && hw.phase() == WheelPhase::Cooldown);
+        for (int i = 0; i < 30; ++i) hw.update(trig(false, Vec3{}));
+        CHECK(hw.update(trig(true, Vec3{})).opened && hw.index() == -1);
+        hw.update(trig(true, at(2, n)));
+        hw.update(trig(true, Vec3{}));  // back to the middle: none chosen
+        CHECK(hw.index() == -1);
+        e = hw.update(trig(false, Vec3{}));
+        CHECK(e.cancelled && !e.committed);
+        // the page by the stick's up / down: nothing chosen on the new page until the hand is over an item there
+        for (int i = 0; i < 30; ++i) hw.update(trig(false, Vec3{}));
+        hw.update(trig(true, Vec3{}));
+        hw.update(trig(true, at(1, n)));
+        t = trig(true, Vec3{});
+        t.stickY = -0.9f;
+        hw.update(t);
+        CHECK(hw.page() == 1 && hw.index() == -1);
+        hw.update(trig(true, at(1, 3)));
+        CHECK(hw.index() == 1);
+        // the hand's tracking lost: nothing chosen (a let go then equips nothing)
+        hw.update(trig(true, at(1, 3), false));
+        CHECK(hw.index() == -1);
+        CHECK(hw.update(trig(false, at(1, 3), false)).cancelled);
+
+        // by hand, opened at the shoulder with the grip: let go of the grip over an item equips it (no forward pull);
+        // let go at the shoulder (over no item): cancelled
+        auto grip = [&](bool held, Vec3 hand, Vec3 p) {
+            WheelInput g = input(hand);
+            g.grip = held, g.pointing = true, g.pointerTracked = true, g.pointer = p, g.wheelSize = size;
+            return g;
+        };
+        ItemWheel gw;
+        gw.set_pages({n});
+        for (int i = 0; i < 20; ++i) e = gw.update(grip(true, shoulder, Vec3{1, 1, 1}));
+        CHECK(gw.open() && gw.pointing() && gw.index() == -1);
+        for (int i = 0; i < 5; ++i) e = gw.update(grip(true, front, at(4, n)));
+        CHECK(!e.committed && gw.phase() == WheelPhase::Selecting && gw.index() == 4);  // in front: not taken by itself
+        e = gw.update(grip(false, front, at(4, n)));
+        CHECK(e.committed && gw.index() == 4);
+        for (int i = 0; i < 40; ++i) gw.update(grip(false, side, Vec3{1, 1, 1}));
+        for (int i = 0; i < 20; ++i) gw.update(grip(true, shoulder, Vec3{1, 1, 1}));
+        CHECK(gw.open());
+        e = gw.update(grip(false, shoulder, Vec3{1, 1, 1}));
         CHECK(e.cancelled && !e.committed);
     }
     // the right shoulder for a left-handed player's off hand
@@ -3830,6 +4174,23 @@ static void test_sailing_views() {
         s.shipMode = m;
         CHECK(!sailing_eligible(s));
     }
+    // Link in a God Hand (his jump off the boat: its getting-off modes, then on again as he lands, or thrown): the
+    // Free Roam Camera stays (the headset, 2026-11-22: each grab of him had ended it); events, talks, tornados, warps,
+    // a whirlpool still end it
+    for (uint8_t m : {0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 16}) {
+        SailState s = ok;
+        s.godHandLink = true;
+        s.shipMode = m;
+        CHECK(sailing_eligible(s));
+        ViewCycle v{ViewMode::FreeRoam};
+        CHECK(!v.update(sailing_eligible(s)) && v.mode == ViewMode::FreeRoam);
+    }
+    for (uint8_t m : {7, 8, 12, 13, 14, 15, 0xFF}) {
+        SailState s = ok;
+        s.godHandLink = true;
+        s.shipMode = m;
+        CHECK(!sailing_eligible(s));
+    }
     {
         SailState s = ok;
         s.playCamera = false;  // 4. a cutscene, an event, a talk
@@ -4009,7 +4370,7 @@ static void test_sailing_views() {
         CHECK(boat_dpad(0, 0.49f) == BoatDpad::None && boat_dpad(0, 0.5f) == BoatDpad::Up);
         CHECK(boat_dpad(std::nanf(""), 1) == BoatDpad::None && boat_dpad(1, INFINITY) == BoatDpad::None);
         // the Free Roam Camera: Link not drawn there in play; the label not shown
-        CHECK(free_roam_hides_link(ViewMode::FreeRoam, true));
+        CHECK(free_roam_hides_link(ViewMode::FreeRoam, true) == kFreeRoamHidesLink);  // (Link shown there since 2026-11-22)
         CHECK(!free_roam_hides_link(ViewMode::FreeRoam, false));  // (an event, a talk: the game's camera, Link seen)
         for (ViewMode m : {ViewMode::FirstPerson, ViewMode::ThirdPerson, ViewMode::Neck})
             CHECK(!free_roam_hides_link(m, true));
@@ -4210,6 +4571,16 @@ static void test_sailing_views() {
             n.begin_boat_view(start, int(ViewMode::Neck));
             CHECK(near(game_heading(rotate(n.boat_view_pose(start, anchor, heading, 1.0f, scale).orientation, {0, 0, -1})),
                        heading, 1e-4f));
+            // (2026-11-26, the Free Roam Camera with the Cyclos Hands on turns about the head; off, it faces the bow
+            // again) the turns taken back: as it began, the head still at the anchor; nothing to take back the second time
+            HeadController f = h;
+            f.begin_boat_view(start, int(ViewMode::FreeRoam));
+            f.boat_turn(0.7f);
+            f.boat_turn(0.4f);
+            CHECK(near(f.boat_view_pose(start, anchor, heading, 1.0f, scale).position, anchor, 1e-2f));
+            CHECK(f.boat_turn_reset() && !f.boat_turn_reset());
+            const Pose back = f.boat_view_pose(start, anchor, heading, 1.0f, scale);
+            CHECK(near(game_heading(rotate(back.orientation, {0, 0, -1})), heading, 1e-4f) && near(back.position, anchor, 1e-2f));
         }
         // the first-person mapping and calibration are not touched
         CHECK(h.calibrated() && h.calibrated_for(0x1234));
@@ -4474,6 +4845,2108 @@ static void test_frame_synthesis() {
     }
 }
 
+// ---- the handheld GamePad (vr_handheld.h, docs/VR_HANDHELD_GAMEPAD.md)
+namespace hh = vr::handheld;
+// one holster step: hand h at body-frame point p (the other hand idle far away), grip held or not
+static hh::HolsterEvent hh_step(hh::Holster& hs, const hh::HandheldConfig& c, int h, Vec3 p, bool grip,
+                                Vec3 vel = {}, bool busy = false, float dt = 1.0f / 90) {
+    hh::HolsterInput in;
+    in.allowed = true;
+    in.tracked[0] = in.tracked[1] = true;
+    in.hand[0] = {-0.25f, 0.0f, -0.45f};  // (the other hand idle out of the grab zone: at eye height, ahead)
+    in.hand[1] = {0.25f, 0.0f, -0.45f};
+    in.hand[h] = p;
+    in.velocity[h] = vel;
+    in.grip[h] = grip;
+    in.busy[h] = busy;
+    in.dt = dt;
+    // (a hand arriving: with the device not out, each step without the grip comes onto its place from 40 cm in front,
+    // where the hands are held, as a real reach does: the holster takes a grip only on a reach onto the body)
+    if (!grip && (hs.phase() == hh::Phase::Holstered || hs.phase() == hh::Phase::Reaching)) {
+        hh::HolsterInput from = in;
+        from.hand[h] = p + Vec3{0, 0, -0.40f};
+        hs.update(from, c);
+    }
+    return hs.update(in, c);
+}
+static void hh_draw(hh::Holster& hs, const hh::HandheldConfig& c, int h, int side) {
+    const Vec3 hip = hh::hip_offset(c, side);
+    hh_step(hs, c, h, hip, false);
+    hh_step(hs, c, h, hip, true);
+    for (int i = 1; i <= 12; ++i) hh_step(hs, c, h, hip + Vec3{0.03f * float(side), 0.02f * float(i), -0.01f * float(i)}, true);
+}
+static void test_handheld() {
+    hh::HandheldConfig c;
+    // ---- 15. defaults and invalid values
+    {
+        const hh::HandheldConfig s = hh::sanitize(c);
+        CHECK(s.enabled && s.holster && s.touch && s.haptics);
+        CHECK(near(s.reachRadius, 0.16f) && near(s.pullDistance, 0.04f) && near(s.scale, 1.0f));  // (4 cm since 2026-11-23)
+        CHECK(s.leftHip.x < 0 && s.rightHip.x > 0 && near(s.leftHip.y, s.rightHip.y));
+        hh::HandheldConfig bad;
+        bad.scale = 9.0f;
+        bad.reachRadius = -1.0f;
+        bad.pullDistance = NAN;
+        bad.leftHip = {NAN, 0, 0};
+        bad.touchSensitivity = INFINITY;
+        bad.gripRotation = 400.0f;
+        const hh::HandheldConfig f = hh::sanitize(bad);
+        CHECK(near(f.scale, 1.6f) && near(f.reachRadius, 0.06f) && near(f.pullDistance, 0.04f));
+        CHECK(near(f.leftHip, c.leftHip) && near(f.touchSensitivity, 1.0f) && near(f.gripRotation, 90.0f));
+        const hh::DeviceSize d = hh::device_size(f);
+        CHECK(near(d.width, 0.272f * 1.6f) && near(d.screenWidth / d.screenHeight, 854.0f / 480.0f, 1e-3f));
+        CHECK(d.screenWidth < d.width && d.screenHeight < d.height);
+    }
+    // ---- 1, 2. retrieval with either hand, from either hip; 7. attached to that hand
+    for (int h = 0; h < 2; ++h)
+        for (int side : {-1, 1}) {
+            hh::Holster hs;
+            const Vec3 hip = hh::hip_offset(c, side);
+            CHECK(hh_step(hs, c, h, hip + Vec3{0, 0.05f, 0}, false).reached);
+            CHECK(hs.phase() == hh::Phase::Reaching && hs.hand() == h && hs.hip() == side);
+            CHECK(!hs.owns(h));  // reaching alone takes nothing from the hand
+            hh_step(hs, c, h, hip, true);
+            // grabbed, but the grip is still the game's until the pull starts (the boat's grip D-pad keeps working)
+            CHECK(hs.phase() == hh::Phase::Grabbed && !hs.owns(h) && !hs.owns(1 - h));
+            bool drawn = false;
+            for (int i = 1; i <= 12 && !drawn; ++i)
+                drawn = hh_step(hs, c, h, hip + Vec3{0.02f * float(side), 0.02f * float(i), -0.008f * float(i)}, true).drawn;
+            CHECK(drawn && hs.phase() == hh::Phase::Held && hs.held() && hs.owns(h));
+            // held without the grip (it stays in the hand: the grip is free again)
+            hh_step(hs, c, h, {0.0f, -0.25f, -0.35f}, false);
+            CHECK(hs.phase() == hh::Phase::Held);
+        }
+    // the device on the hand: always readable, whatever the wrist does (faces the head, upright to the view, not
+    // mirrored), the screen's centre to the inside of the holding hand
+    {
+        const Pose head{axis_angle({0, 1, 0}, 0.4f) * axis_angle({0, 0, 1}, 0.15f), {0.05f, 1.6f, 0.1f}};  // turned, rolled
+        const Vec3 headUp = rotate(head.orientation, {0, 1, 0}), headRight = rotate(head.orientation, {1, 0, 0});
+        int bad = 0;
+        for (int side : {-1, 1})
+            for (float a : {0.0f, 1.2f, 2.5f, -1.9f, 3.1f})       // the wrist turned every which way, upside down too
+                for (Vec3 at : {Vec3{-0.15f, 1.25f, -0.25f}, Vec3{0.25f, 1.1f, -0.3f}, Vec3{0.0f, 1.5f, -0.45f}}) {
+                    const Pose grip{normalize(axis_angle(normalize(Vec3{0.3f, 1.0f, -0.5f}), a) * axis_angle({1, 0, 0}, a * 0.7f)), at};
+                    const Pose p = hh::held_pose(c, grip, side, head);
+                    const Vec3 face = rotate(p.orientation, {0, 0, 1}), up = rotate(p.orientation, {0, 1, 0});
+                    const Vec3 toHead = normalize(head.position - p.position);
+                    if (dot(face, toHead) < 0.999f) ++bad;                       // facing the eyes squarely
+                    if (dot(up, normalize(headUp - toHead * dot(headUp, toHead))) < 0.999f) ++bad;  // upright to the view
+                    if (dot(rotate(p.orientation, {1, 0, 0}), headRight) < 0.3f) ++bad;  // the viewer's right: not mirrored
+                    // the screen's centre to the inside: towards the viewer's right of a left hand, left of a right one
+                    const float across = dot(p.position - grip.position, rotate(p.orientation, {1, 0, 0}));
+                    if (side < 0 ? across < 0.1f : across > -0.1f) ++bad;
+                }
+        CHECK(bad == 0);
+        // a tilt asked for: the top tilted back from the eyes, the face up a little
+        hh::HandheldConfig tilt = c;
+        tilt.gripRotation = 30.0f;
+        const Pose flat{Quat{}, {0, 1.6f, 0}};
+        const Pose t = hh::held_pose(tilt, {Quat{}, {-0.12f, 1.6f, -0.4f}}, -1, flat);
+        CHECK(near(dot(rotate(t.orientation, {0, 0, 1}), normalize(flat.position - t.position)), std::cos(30.0f * kPi / 180), 2e-3f));
+        CHECK(rotate(t.orientation, {0, 0, 1}).y > 0.3f);
+    }
+    // (2026-11-25: "sometimes ... it comes out upside down") taken at the waist anywhere, in front of the eyes, straight
+    // below them, behind them (the hips, the lower back) or at either side, the head turned too: the turn it comes out at
+    // is always the same way, its top forward and up, its face towards the player (never the other way round)
+    {
+        int bad = 0;
+        for (float yaw : {0.0f, 0.7f, -1.2f})
+            for (float pitch : {0.0f, -0.6f}) {  // (looking ahead, and down at the waist)
+                const Pose head{normalize(axis_angle({0, 1, 0}, yaw) * axis_angle({1, 0, 0}, pitch)), {0, 1.6f, 0}};
+                const Vec3 f = normalize(rotate(axis_angle({0, 1, 0}, yaw), {0, 0, -1}));
+                const Vec3 r = normalize(rotate(axis_angle({0, 1, 0}, yaw), {1, 0, 0}));
+                for (float ahead : {0.12f, 0.0f, -0.08f, -0.15f})
+                    for (float across : {-0.3f, 0.0f, 0.3f})
+                        for (int side : {-1, 1}) {
+                            const Vec3 at = head.position + f * ahead + r * across + Vec3{0, -0.6f, 0};
+                            const Pose p = hh::held_pose(c, {axis_angle({0, 0, 1}, 2.0f), at}, side, head);
+                            const Vec3 top = rotate(p.orientation, {0, 1, 0}), face = rotate(p.orientation, {0, 0, 1});
+                            if (!(dot(top, f) > 0.1f && top.y > -0.05f)) ++bad;  // top forward (and not down)
+                            if (!(face.y > 0.5f && dot(face, f) < 0.05f)) ++bad;  // face up towards the eyes, not away
+                        }
+            }
+        CHECK(bad == 0);
+    }
+    // ---- 3. cancelled: the grip let go before it was out
+    {
+        hh::Holster hs;
+        const Vec3 hip = hh::hip_offset(c, 1);
+        hh_step(hs, c, 1, hip, false);
+        hh_step(hs, c, 1, hip, true);
+        hh_step(hs, c, 1, hip + Vec3{0, 0.02f, 0}, true);  // (half the 4 cm pull)
+        CHECK(hs.phase() == hh::Phase::Drawing && hs.progress() > 0.2f && hs.progress() < 1.0f);
+        const auto e = hh_step(hs, c, 1, hip + Vec3{0, 0.025f, 0}, false);
+        CHECK(e.cancelled && hs.phase() == hh::Phase::Holstered && !hs.owns(1));
+        // (2026-11-23, the headset: grips let go before the pull, then refused) the same hand's next grip there is
+        // taken at once: no wait, no new reach (Holster::kReachCredit)
+        hh::HolsterInput again;
+        again.allowed = true;
+        again.tracked[0] = again.tracked[1] = true;
+        again.dt = 1.0f / 90;
+        again.hand[0] = {-0.25f, 0.0f, -0.45f};
+        again.hand[1] = hip + Vec3{0, 0.025f, 0};
+        hs.update(again, c);  // (still, the grip open)
+        again.grip[1] = true;
+        hs.update(again, c);
+        CHECK(hs.phase() == hh::Phase::Grabbed && hs.hand() == 1);
+    }
+    // ---- 3b. (the headset, 2026-11-22: "I can't grab tablet with right hand") the left hand resting at the side, in the
+    // whole-body zone (reaching), the right comes in and grips: the right takes it; and both arriving at once, the one
+    // pressing its grip is taken
+    {
+        hh::Holster hs;
+        const Vec3 leftHip = hh::hip_offset(c, -1), rightHip = hh::hip_offset(c, 1);
+        hh::HolsterInput in;
+        in.allowed = true;
+        in.tracked[0] = in.tracked[1] = true;
+        in.dt = 1.0f / 90.0f;
+        in.hand[0] = {-0.3f, 0.3f, -0.5f};
+        in.hand[1] = {0.3f, 0.3f, -0.5f};  // (out in front, away from the body)
+        hs.update(in, c);
+        in.hand[0] = leftHip;              // (the left reaches down to the side)
+        hs.update(in, c);
+        CHECK(hs.phase() == hh::Phase::Reaching && hs.hand() == 0);
+        in.hand[1] = rightHip;
+        hs.update(in, c);
+        CHECK(hs.hand() == 0);  // (no press yet: the left still the one reaching)
+        in.grip[1] = true;
+        hs.update(in, c);
+        CHECK(hs.phase() == hh::Phase::Grabbed && hs.hand() == 1);
+        hh::Holster both;
+        hh::HolsterInput b2 = in;
+        b2.grip[0] = false, b2.grip[1] = false;
+        b2.hand[0] = leftHip, b2.hand[1] = rightHip;
+        hh::HolsterInput first = b2;
+        first.hand[0] = first.hand[1] = {0.3f, 0.3f, -0.5f};
+        first.hand[0].x = -0.3f;
+        both.update(first, c);
+        b2.grip[1] = true;  // (both arrive, the right pressing)
+        both.update(b2, c);
+        CHECK(both.phase() == hh::Phase::Grabbed && both.hand() == 1);
+    }
+    // ---- 3c. (the headset, 2026-11-23: "tablet comes out all the time now and time grip is pressed ... there need to be
+    // a reach in motion") a hand resting in the zone doesn't take it with its grip; one that leaves and comes back in
+    // does, its grip pressed soon after (kReachWindow)
+    {
+        hh::Holster hs;
+        hh::HolsterInput in;
+        in.allowed = true;
+        in.tracked[0] = in.tracked[1] = true;
+        in.dt = 1.0f / 30.0f;
+        const Vec3 hip = hh::hip_offset(c, 1), away{0.35f, 0.3f, -0.55f};
+        in.hand[0] = {-0.35f, 0.3f, -0.55f};
+        in.hand[1] = hip;
+        for (int i = 0; i < 60; ++i) hs.update(in, c);  // (2 s resting at the side: past kReachWindow)
+        CHECK(!hh::in_grab_zone(c, away, 1) && !hh::in_grab_zone(c, away, -1));
+        in.grip[1] = true;
+        hs.update(in, c);
+        CHECK(hs.phase() != hh::Phase::Grabbed);  // a grip at rest: nothing
+        in.grip[1] = false;
+        in.hand[1] = away;
+        hs.update(in, c);
+        hs.update(in, c);
+        in.hand[1] = hip;                          // the reach in
+        hs.update(in, c);
+        in.grip[1] = true;
+        hs.update(in, c);
+        CHECK(hs.phase() == hh::Phase::Grabbed && hs.hand() == 1);
+        // in, then the grip only after kReachWindow: nothing
+        hh::Holster late;
+        hh::HolsterInput l2 = in;
+        l2.grip[1] = false;
+        l2.hand[1] = away;
+        late.update(l2, c);
+        l2.hand[1] = hip;
+        for (int i = 0; i < 55; ++i) late.update(l2, c);  // (1.83 s in: past kReachWindow)
+        l2.grip[1] = true;
+        late.update(l2, c);
+        CHECK(late.phase() != hh::Phase::Grabbed);
+    }
+    // ---- 3c2. (the headset, 2026-11-23: "just standing there and holding grip brings it out ... the hit box need to be
+    // behind the hands enough to where the human's body would be") the zone is the body: a hand held out in front is off
+    // it; a hand resting on the body (at the side) doesn't take it with its grip; held out in front, then brought onto
+    // the side and gripping, at the pad's 30 reads a second: taken
+    {
+        hh::Holster hs;
+        hh::HolsterInput in;
+        in.allowed = true;
+        in.tracked[0] = in.tracked[1] = true;
+        in.dt = 1.0f / 30.0f;
+        const Vec3 front{0.15f, -0.45f, -0.35f}, hip = hh::hip_offset(c, 1);
+        CHECK(!hh::in_grab_zone(c, front, 1) && hh::in_grab_zone(c, hip, 1));  // (in front: off the body; the hip on it)
+        in.hand[0] = {-0.35f, 0.3f, -0.55f};
+        in.hand[1] = hip;
+        for (int i = 0; i < 60; ++i) hs.update(in, c);  // (2 s resting at the side)
+        in.grip[1] = true;
+        hh::HolsterEvent e = hs.update(in, c);
+        CHECK(hs.phase() != hh::Phase::Grabbed && e.refusedHand == 1 && std::strstr(e.refused, "no reach"));
+        in.grip[1] = false;
+        in.hand[1] = front;  // (out in front, where hands are held)
+        for (int i = 0; i < 15; ++i) hs.update(in, c);
+        e = hs.update(in, c);
+        for (int i = 1; i <= 9; ++i) {  // (0.3 s onto the side)
+            in.hand[1] = lerp(front, hip, float(i) / 9.0f);
+            hs.update(in, c);
+        }
+        in.grip[1] = true;
+        e = hs.update(in, c);
+        CHECK(hs.phase() == hh::Phase::Grabbed && hs.hand() == 1 && e.refusedHand < 0);
+        // (the headset, the misses: the hand on the body over a second, then moved 10 cm along it and gripping) taken;
+        // a hand on the body moving 3 cm (at rest): not
+        {
+            hh::Holster m;
+            hh::HolsterInput mi = in;
+            mi.grip[1] = false;
+            mi.hand[1] = hip;
+            for (int i = 0; i < 75; ++i) m.update(mi, c);  // (2.5 s on the body)
+            for (int i = 1; i <= 6; ++i) {
+                mi.hand[1] = hip + Vec3{0, 0.10f * float(i) / 6.0f, 0};  // (up the side 10 cm)
+                m.update(mi, c);
+            }
+            mi.grip[1] = true;
+            m.update(mi, c);
+            CHECK(m.phase() == hh::Phase::Grabbed);
+            hh::Holster r;
+            mi.grip[1] = false;
+            mi.hand[1] = hip;
+            for (int i = 0; i < 75; ++i) r.update(mi, c);
+            mi.hand[1] = hip + Vec3{0, 0.03f, 0};
+            r.update(mi, c);
+            mi.grip[1] = true;
+            const hh::HolsterEvent re = r.update(mi, c);
+            CHECK(r.phase() != hh::Phase::Grabbed && re.refusedHand == 1);
+        }
+        // gripping in front, off the body: nothing (not even a refusal: not the GamePad's)
+        hh::Holster f;
+        hh::HolsterInput fi = in;
+        fi.grip[1] = false;
+        fi.hand[1] = front;
+        f.update(fi, c);
+        fi.grip[1] = true;
+        e = f.update(fi, c);
+        CHECK(f.phase() == hh::Phase::Holstered && e.refusedHand < 0);
+    }
+    // ---- 3d. (2026-11-23: "it should only function when god mode is on" in third person and the boat's views) the
+    // views' own grip controls first: taken there only with the God Hands on; a draw under way when it stops being
+    // allowed is let go
+    {
+        CHECK(hh::taken_in_view(false, false) && hh::taken_in_view(false, true));  // first person on foot
+        CHECK(!hh::taken_in_view(true, false) && hh::taken_in_view(true, true));   // third person, the boat
+        // (2026-11-25) the boat's Free Roam Camera takes it with the Cyclos Hands off too; third person still doesn't
+        CHECK(hh::taken_in_view(true, false, true) && hh::taken_in_view(true, true, true));
+        // (2026-11-25, "link can't pull out the tablet" in first person on the boat) first person on the boat takes it as
+        // on land, the Cyclos Hands off (a reach first: a resting grip stays the boat's D-pad); third person still doesn't
+        CHECK(hh::taken_in_view(true, false, false, true));
+        CHECK(!hh::taken_in_view(true, false, false, false));
+        // the sail and the tiller are no item in his hands while he sails; a boat weapon (bow, boomerang, hookshot) is,
+        // and so is the cannon or the salvage arm (no sailing mode then)
+        CHECK(hh::sail_in_hands(true, false));
+        CHECK(!hh::sail_in_hands(true, true));
+        CHECK(!hh::sail_in_hands(false, false));
+        // (the headset, 2026-11-25: gripping for Link with the hands held low in front took the tablet: the seated lap is
+        // where the hands point from) with the Cyclos Hands on, the lap doesn't count: the tablet is reached for on the
+        // body, as standing in first person on land; seated with them off it does
+        CHECK(hh::lap_counts(true, false));
+        CHECK(!hh::lap_counts(true, true));
+        CHECK(!hh::lap_counts(false, false));
+        // the Cyclos Hands shown for the tablet: out of the holster in Free Roam play with the hands off; gone once put away
+        CHECK(hh::hands_for_tablet(true, false, hh::Phase::Held) && hh::hands_for_tablet(true, false, hh::Phase::Drawing) &&
+              hh::hands_for_tablet(true, false, hh::Phase::Grabbed) && hh::hands_for_tablet(true, false, hh::Phase::Returning));
+        CHECK(!hh::hands_for_tablet(true, false, hh::Phase::Holstered) && !hh::hands_for_tablet(true, false, hh::Phase::Reaching));
+        CHECK(!hh::hands_for_tablet(false, false, hh::Phase::Held));  // not outside the Free Roam Camera
+        CHECK(!hh::hands_for_tablet(true, true, hh::Phase::Held));    // turned on: shown as the Cyclos Hands already
+        // (2026-11-26, "King of Red Lion Boat View ... pull out the Tablet like in free roam boat view") both boat views
+        // (update_handheld's boatView: boat_view_mode) take it with the Cyclos Hands off, the hands shown while it is out;
+        // third person (grips its controls') doesn't
+        for (ViewMode m : {ViewMode::FreeRoam, ViewMode::Neck}) {
+            CHECK(hh::taken_in_view(true, false, boat_view_mode(m)));
+            CHECK(hh::hands_for_tablet(boat_view_mode(m), false, hh::Phase::Held));
+            CHECK(!hh::hands_for_tablet(boat_view_mode(m), false, hh::Phase::Holstered));
+        }
+        CHECK(!hh::taken_in_view(true, false, boat_view_mode(ViewMode::ThirdPerson)));
+        CHECK(!hh::hands_for_tablet(boat_view_mode(ViewMode::ThirdPerson), false, hh::Phase::Held));
+        hh::Holster hs;
+        hh::HolsterInput in;
+        in.allowed = false;
+        in.tracked[0] = in.tracked[1] = true;
+        in.dt = 1.0f / 30.0f;
+        const Vec3 hip = hh::hip_offset(c, 1), away{0.35f, 0.3f, -0.55f};
+        in.hand[0] = {-0.35f, 0.3f, -0.55f};
+        in.hand[1] = away;
+        hs.update(in, c);
+        in.hand[1] = hip;
+        hs.update(in, c);
+        in.grip[1] = true;
+        hs.update(in, c);
+        CHECK(hs.phase() == hh::Phase::Holstered);  // a reach and grip, not allowed: nothing
+        hh::Holster d;
+        in.allowed = true;
+        in.grip[1] = false;
+        in.hand[1] = away;
+        d.update(in, c);
+        in.hand[1] = hip;
+        d.update(in, c);
+        in.grip[1] = true;
+        d.update(in, c);
+        CHECK(d.phase() == hh::Phase::Grabbed);
+        in.allowed = false;  // (God Hands off mid-draw)
+        const hh::HolsterEvent e = d.update(in, c);
+        CHECK(e.cancelled && d.phase() == hh::Phase::Holstered);
+    }
+    // ---- 3e. (2026-11-23) pointing at the screen: the finger's line through its face, the hand near, in front
+    {
+        const hh::DeviceSize d = hh::device_size(c);
+        const Pose screen{axis_angle({1, 0, 0}, -0.4f), {0.0f, 1.1f, -0.35f}};
+        auto at = [&](Vec3 p) { return transform(screen, p); };
+        auto dir = [&](Vec3 v) { return rotate(screen.orientation, normalize(v)); };
+        CHECK(hh::finger_points_at(screen, d, at({0, 0, 0.15f}), dir({0, 0, -1}), false));            // straight at it
+        CHECK(hh::finger_points_at(screen, d, at({0.05f, 0.02f, 0.10f}), dir({-0.3f, 0, -1}), false)); // at a part of it
+        CHECK(!hh::finger_points_at(screen, d, at({0, 0, 0.15f}), dir({0, 1, 0}), false));            // along it, not at it
+        CHECK(!hh::finger_points_at(screen, d, at({0, 0, 0.15f}), dir({0, 0, 1}), false));            // away from it
+        CHECK(!hh::finger_points_at(screen, d, at({d.screenWidth, 0, 0.10f}), dir({0, 0, -1}), false));  // beside it
+        CHECK(!hh::finger_points_at(screen, d, at({0, 0, 0.60f}), dir({0, 0, -1}), false));           // too far out
+        CHECK(!hh::finger_points_at(screen, d, at({0, 0, -0.05f}), dir({0, 0, -1}), false));          // behind its face
+        // 65 degrees off its face: not to start, but kept once pointing
+        const Vec3 tilt{0, std::sin(65.0f * kPi / 180.0f), -std::cos(65.0f * kPi / 180.0f)};
+        CHECK(!hh::finger_points_at(screen, d, at({0, -0.05f, 0.05f}), dir(tilt), false));
+        CHECK(hh::finger_points_at(screen, d, at({0, -0.05f, 0.05f}), dir(tilt), true));
+    }
+    // ---- 3f. (2026-11-23: "Both fingers pointers need to be able to be used at the same time and just alternate based
+    // off players hand rotation") the hand's turn picks the leading pointer; a touch goes on by the other while the
+    // leading one has left the screen
+    {
+        const hh::DeviceSize d = hh::device_size(c);
+        const Pose screen{Quat{}, {0, 1.1f, -0.35f}};
+        auto at = [&](float x, float y, float z) { return transform(screen, {x, y, z}); };
+        const float rel = 0.02f;
+        const Vec3 handOn = at(0.02f, 0, 0.004f), handOff = at(0.02f, 0, 0.05f), tipOn = at(0.03f, 0.01f, 0.003f),
+                   tipOff = at(0.03f, 0.01f, 0.06f), tipBeside = at(d.screenWidth, 0, 0.0f);
+        using P = hh::Pointer;
+        CHECK(hh::pick_pointer(screen, d, handOff, tipOff, false, false, rel) == P::Hand);   // not touching: the turn picks
+        CHECK(hh::pick_pointer(screen, d, handOff, tipOff, true, false, rel) == P::Finger);
+        CHECK(hh::pick_pointer(screen, d, handOn, tipOff, true, true, rel) == P::Hand);     // pointing, but the hand is on it
+        CHECK(hh::pick_pointer(screen, d, handOff, tipOn, false, true, rel) == P::Finger);  // turned flat, the tip still on it
+        CHECK(hh::pick_pointer(screen, d, handOn, tipOn, true, true, rel) == P::Finger);    // both on it: the turn's
+        CHECK(hh::pick_pointer(screen, d, handOff, tipBeside, true, true, rel) == P::Finger);  // neither on it: the turn's (let go)
+    }
+    // ---- 4. thresholds: the grab zone (the whole body but the back of the shoulders, standing or sitting back), a
+    // hand passing fast, a busy hand, a tiny pull
+    {
+        // on the body (2026-11-23: a real body's torso and hips, vr_handheld.h kBodyVolume, its skin kBodySkin): the
+        // chest's front, the ribs at the side, the collarbone's front, the waist, the stomach, the hip, a hand at the
+        // side of the hip, the thigh, the lower back; on either side
+        const Vec3 inside[] = {{0.05f, -0.30f, -0.10f}, {0.24f, -0.30f, 0.0f}, {0.10f, -0.19f, -0.08f}, {0.20f, -0.55f, 0.0f},
+                               {0.05f, -0.55f, -0.12f}, {0.20f, -0.62f, 0.02f}, {0.27f, -0.75f, 0.0f}, {0.20f, -0.88f, -0.05f},
+                               {0.05f, -0.55f, 0.18f}};
+        for (const Vec3& p : inside)
+            for (int side : {-1, 1}) CHECK(hh::in_grab_zone(c, {p.x * float(side), p.y, p.z}, side));
+        // off it: the hands held out in front (where they rest), out to the side past the body, the back of the shoulders
+        // (the sword's draw, the item), above the collarbone, the head, in front of the face, below the knees
+        CHECK(hh::in_grab_zone(c, {0.45f, -0.55f, 0.0f}, 1) && hh::in_grab_zone(c, {0.55f, -0.75f, 0.05f}, 1));  // (twice as wide)
+        const Vec3 outside[] = {{0.15f, -0.45f, -0.35f}, {0.25f, -0.55f, -0.30f}, {0.05f, -0.30f, -0.25f}, {0.62f, -0.55f, 0.0f},
+                                {0.15f, -0.08f, 0.12f}, {0.20f, -0.10f, 0.0f}, {0.0f, 0.0f, -0.10f}, {0.10f, -0.15f, -0.40f},
+                                {0.20f, -1.10f, 0.0f}};
+        for (const Vec3& p : outside) CHECK(!hh::in_grab_zone(c, p, 1));
+        CHECK(!hh::in_grab_zone(c, {0.20f, -0.6f, 0.0f}, -1));
+        // the middle line: either side's (the left is tried first), a hand a little over it only its own side's
+        CHECK(hh::in_grab_zone(c, {0.0f, -0.4f, -0.1f}, -1) && hh::in_grab_zone(c, {0.0f, -0.4f, -0.1f}, 1));
+        CHECK(!hh::in_grab_zone(c, {0.08f, -0.4f, -0.1f}, -1) && hh::in_grab_zone(c, {0.08f, -0.4f, -0.1f}, 1));
+        // nowhere both the GamePad's and the sword's or the item's shoulder (entering): a 2 cm grid over the upper body
+        {
+            int both = 0, grid = 0;
+            for (int ix = -25; ix <= 25; ++ix)
+                for (int iy = -25; iy <= 5; ++iy)
+                    for (int iz = -25; iz <= 25; ++iz) {
+                        const Vec3 p{0.02f * float(ix), 0.02f * float(iy), 0.02f * float(iz)};
+                        for (int side : {-1, 1}) {
+                            ShoulderReach a, b;
+                            if (hh::in_grab_zone(c, p, side) && (a.update(p, -1) || b.update(p, 1))) ++both;
+                        }
+                        ++grid;
+                    }
+            CHECK(both == 0 && grid > 10000);
+        }
+        // a bigger zone reaches further out; a smaller one less far
+        hh::HandheldConfig big = c, small = c;
+        big.zoneScale = 1.5f;
+        small.zoneScale = 0.5f;
+        CHECK(hh::in_grab_zone(big, {0.70f, -0.75f, 0.0f}, 1) && !hh::in_grab_zone(c, {0.70f, -0.75f, 0.0f}, 1));
+        CHECK(!hh::in_grab_zone(small, {0.45f, -0.75f, 0.0f}, 1) && hh::in_grab_zone(c, {0.45f, -0.75f, 0.0f}, 1));
+        hh::Holster hs;
+        const Vec3 armpit{-0.20f, -0.26f, 0.0f}, seated{0.20f, -0.62f, 0.02f};  // (the hip: standing)
+        CHECK(!hh_step(hs, c, 0, armpit, false, {2.0f, 0, 0}).reached);  // swinging past
+        CHECK(!hh_step(hs, c, 0, armpit, false, {}, true).reached);      // busy (holding something)
+        CHECK(hh_step(hs, c, 0, armpit, false).reached && hs.hip() == -1);  // just below the armpit
+        // hysteresis: out again only past the zone's margin (a little past its outer side: still reaching); up into
+        // the back of the shoulder: out at once (the sword's draw and the item's reach are there)
+        {  // (moved straight there, not through the helper's arrival from in front)
+            hh::HolsterInput m;
+            m.allowed = true;
+            m.tracked[0] = m.tracked[1] = true;
+            m.dt = 1.0f / 90;
+            m.hand[1] = {0.25f, 0.0f, -0.45f};
+            m.hand[0] = {-0.58f, -0.26f, 0.0f};  // (just past the zone's side: within the margin)
+            hs.update(m, c);
+            CHECK(hs.phase() == hh::Phase::Reaching);
+            m.hand[0] = {-0.62f, -0.26f, 0.0f};
+            hs.update(m, c);
+            CHECK(hs.phase() == hh::Phase::Holstered);
+        }
+        for (int i = 0; i < 40; ++i) hh_step(hs, c, 0, {-0.25f, 0.0f, -0.45f}, false);  // (the cooldown: none, never taken)
+        CHECK(hh_step(hs, c, 0, armpit, false).reached);
+        hh_step(hs, c, 0, armpit + Vec3{0, 0.06f, 0.02f}, false);
+        CHECK(hs.phase() == hh::Phase::Holstered);
+        // at the hip, taken with the right hand
+        hh::Holster r;
+        hh_step(r, c, 1, seated, false);
+        hh_step(r, c, 1, seated, true);
+        CHECK(r.phase() == hh::Phase::Grabbed && near(r.grab_point(), seated));
+        bool drawn = false;
+        for (int i = 1; i <= 10 && !drawn; ++i) drawn = hh_step(r, c, 1, seated + Vec3{0, 0.015f * i, -0.01f * i}, true).drawn;
+        CHECK(drawn && r.held() && r.owns(1));
+        // a small wiggle after the grab stays grabbed, not drawn (and the grip stays the game's)
+        hh::Holster g;
+        hh_step(g, c, 0, armpit, false);
+        hh_step(g, c, 0, armpit, true);
+        hh_step(g, c, 0, armpit + Vec3{0.003f, 0.003f, 0}, true);
+        CHECK(g.phase() == hh::Phase::Grabbed && !g.owns(0));
+        // the pull counts whichever way the hand goes (forward out of the side, too)
+        hh_step(g, c, 0, armpit + Vec3{0, 0, -0.03f}, true);
+        CHECK(g.phase() == hh::Phase::Drawing && g.owns(0));
+        // higher sensitivity: a shorter pull draws it
+        hh::HandheldConfig sens = c;
+        sens.sensitivity = 2.0f;
+        hh::Holster q;
+        const Vec3 hip = hh::hip_offset(c, -1);
+        hh_step(q, sens, 0, hip, false);
+        hh_step(q, sens, 0, hip, true);
+        CHECK(hh_step(q, sens, 0, hip + Vec3{0, 0.065f, 0}, true).drawn);
+    }
+    // the shoulders too (the God Hands' views): behind either shoulder takes it, and the whole body as in every other
+    // view (2026-11-23: "let the players grab the tablet if they reach in on their own physical body too")
+    {
+        hh::HandheldConfig sh = c;
+        sh.shoulders = true;
+        for (int side : {-1, 1}) {
+            const float x = 0.16f * float(side);
+            CHECK(hh::in_grab_zone(sh, {x, -0.05f, 0.15f}, side));        // behind the shoulder
+            CHECK(hh::in_grab_zone(sh, {x * 0.8f, 0.05f, 0.25f}, side));  // over it, reaching back
+            CHECK(hh::in_grab_zone(sh, {0.22f * float(side), -0.62f, 0.02f}, side));  // the hip: the body's zone too
+            for (const Vec3 p : {Vec3{x, -0.2f, -0.45f}, Vec3{0.3f * float(side), -0.4f, -0.1f}, Vec3{x, 0.3f, -0.2f}})
+                CHECK(hh::in_grab_zone(sh, p, side) == hh::in_grab_zone(c, p, side));  // (elsewhere as the body's zone)
+        }
+        hh::Holster hs;
+        CHECK(hh_step(hs, sh, 0, {-0.16f, -0.05f, 0.15f}, false).reached && hs.hip() == -1);
+        hh_step(hs, sh, 0, {-0.16f, -0.05f, 0.15f}, true);
+        bool drawn = false;
+        for (int i = 1; i <= 12 && !drawn; ++i) drawn = hh_step(hs, sh, 0, {-0.16f, -0.05f, 0.15f - 0.02f * i}, true).drawn;
+        CHECK(drawn && hs.held());  // pulled forward over the shoulder
+    }
+    // held rigidly once out: moving the head doesn't move the device; moving and turning the hand moves and turns it
+    // with it, as one object; at the moment it comes out it is the readable pose
+    {
+        const Pose head0{Quat{}, {0, 1.6f, 0}};
+        const Pose grip0{axis_angle({1, 0, 0}, -0.6f), {-0.15f, 1.25f, -0.35f}};
+        const Pose readable = hh::held_pose(c, grip0, -1, head0);
+        const Quat attach = hh::attach_rotation(grip0, readable);
+        const Pose a0 = hh::attached_pose(c, grip0, -1, attach);
+        CHECK(near(a0.position, readable.position, 1e-5f) && angle_between(a0.orientation, readable.orientation) < 1e-3f);
+        // the head turns and moves side to side: hh::attached_pose doesn't depend on it at all; held_pose did
+        const Pose head1{axis_angle({0, 1, 0}, 0.5f), {0.12f, 1.58f, 0.03f}};
+        const Pose wobble = hh::held_pose(c, grip0, -1, head1);
+        CHECK(length(wobble.position - readable.position) > 0.005f);  // (what moved the tablet before)
+        // the hand moves 10 cm and turns 30 degrees: the device follows rigidly (its place against the hand unchanged)
+        const Pose grip1{normalize(axis_angle({0, 1, 0}, 0.52f) * grip0.orientation), grip0.position + Vec3{0.1f, 0.02f, 0}};
+        const Pose a1 = hh::attached_pose(c, grip1, -1, attach);
+        CHECK(near(transform(inverse(grip1), a1.position), transform(inverse(grip0), a0.position), 1e-5f));
+        CHECK(angle_between(normalize(conjugate(grip1.orientation) * a1.orientation),
+                            normalize(conjugate(grip0.orientation) * a0.orientation)) < 1e-3f);
+    }
+    // ---- 5. the holster follows the body's turn; 6. stays with the head through locomotion
+    {
+        const Vec3 head{0.1f, 1.6f, -0.2f};
+        for (float yaw : {0.0f, 1.0f, -2.5f}) {
+            const Pose hp = hh::holster_pose(c, head, yaw, 1);
+            // the hip, in the body frame, is the same whatever the turn
+            CHECK(near(hh::body_from_tracking(head, yaw, hp.position), hh::hip_offset(c, 1), 1e-4f));
+            // the right hip is on the body's right
+            CHECK(dot(hp.position - head, rotate(yaw_quat(yaw), {1, 0, 0})) > 0.1f);
+            // its screen faces out to that side
+            CHECK(dot(rotate(hp.orientation, {0, 0, 1}), rotate(yaw_quat(yaw), {1, 0, 0})) > 0.8f);
+        }
+        // moving the head (walking in the room; artificial locomotion moves the world, not the tracking space) moves
+        // the holster by as much: no drift
+        const Pose a = hh::holster_pose(c, head, 0.4f, -1), b = hh::holster_pose(c, head + Vec3{0.5f, 0, -0.3f}, 0.4f, -1);
+        CHECK(near(b.position - a.position, Vec3{0.5f, 0, -0.3f}, 1e-5f) && angle_between(a.orientation, b.orientation) < 1e-3f);
+        // a hand at the hip in the room, with the body turned: found at the hip in the body frame
+        const Vec3 handWorld = hh::tracking_from_body(head, 1.3f, hh::hip_offset(c, -1));
+        CHECK(near(hh::body_from_tracking(head, 1.3f, handWorld), hh::hip_offset(c, -1), 1e-4f));
+    }
+    // smoothing: noise settles, a real move is followed without more lag than the noise band
+    {
+        hh::PoseSmoother sm;
+        Pose t{Quat{}, {0, 1, 0}};
+        sm.update(t, 0.011f);
+        const Pose n = sm.update({Quat{}, {0.002f, 1, 0}}, 0.011f);
+        CHECK(n.position.x > 0 && n.position.x < 0.002f);  // eased
+        const Pose m = sm.update({Quat{}, {0.10f, 1, 0}}, 0.011f);
+        CHECK(0.10f - m.position.x <= hh::PoseSmoother::kNoise + 1e-5f);  // followed at once, less the band
+    }
+    // ---- 8. screen coordinates
+    {
+        const hh::DeviceSize d = hh::device_size(c);
+        float u, v;
+        hh::screen_uv(d, 0, 0, u, v);
+        CHECK(near(u, 0.5f) && near(v, 0.5f));
+        hh::screen_uv(d, -d.screenWidth / 2, d.screenHeight / 2, u, v);
+        CHECK(near(u, 0) && near(v, 0));  // top left
+        hh::screen_uv(d, d.screenWidth / 2, -d.screenHeight / 2, u, v);
+        CHECK(near(u, 1) && near(v, 1));  // bottom right
+        int px, py;
+        hh::uv_pixels(0.5f, 0.25f, px, py);
+        CHECK(px == 427 && py == 120);
+        hh::uv_pixels(1.0f, 1.0f, px, py);
+        CHECK(px == 853 && py == 479);
+        // through a turned, moved screen pose
+        const Pose screen{axis_angle({0, 1, 0}, 0.7f) * axis_angle({1, 0, 0}, -0.5f), {0.2f, 1.1f, -0.4f}};
+        const Vec3 local{0.03f, -0.02f, 0.004f};
+        CHECK(near(hh::screen_local(screen, transform(screen, local)), local, 1e-5f));
+    }
+    // ---- 9. touch down and release; 10. dragging; 11. cancelled when tracking is lost
+    {
+        const hh::DeviceSize d = hh::device_size(c);
+        const Pose screen{axis_angle({1, 0, 0}, -0.6f), {0, 1.1f, -0.35f}};
+        auto at = [&](float x, float y, float z) { return transform(screen, {x, y, z}); };
+        hh::Touch t;
+        hh::TouchInput in;
+        in.active = in.tracked = true;
+        in.screen = screen;
+        in.fingertip = at(0.02f, 0.01f, 0.04f);
+        auto e = t.update(in, c);
+        CHECK(e.hover && !e.touching && !e.down && near(e.distance, 0.04f, 1e-4f));
+        in.fingertip = at(0.02f, 0.01f, 0.003f);
+        e = t.update(in, c);
+        CHECK(e.down && e.touching);
+        float u, v;
+        hh::screen_uv(d, 0.02f, 0.01f, u, v);
+        CHECK(near(e.u, u) && near(e.v, v));
+        // resting on it: within the release gap, still touching, no flicker
+        in.fingertip = at(0.02f, 0.01f, 0.012f);
+        e = t.update(in, c);
+        CHECK(e.touching && !e.up && !e.down && !e.moved);
+        // dragging across
+        in.fingertip = at(-0.03f, -0.02f, 0.002f);
+        e = t.update(in, c);
+        CHECK(e.moved && e.touching && e.u < u && e.v > v);
+        // lifted: let go
+        in.fingertip = at(-0.03f, -0.02f, 0.03f);
+        e = t.update(in, c);
+        CHECK(e.up && !e.touching);
+        // several taps in a row
+        int downs = 0, ups = 0;
+        for (int i = 0; i < 3; ++i) {
+            in.fingertip = at(0.0f, 0.0f, 0.03f);
+            ups += t.update(in, c).up;
+            in.fingertip = at(0.0f, 0.0f, 0.001f);
+            downs += t.update(in, c).down;
+        }
+        in.fingertip = at(0.0f, 0.0f, 0.03f);
+        ups += t.update(in, c).up;
+        CHECK(downs == 3 && ups == 3);
+        // (2026-11-25, the owner: menu buttons too hard to press; 18 of 23 tries refused "from its side") entering from
+        // the side touches, as does a finger already a little into the device; one far behind it (past kNewThrough)
+        // doesn't begin one
+        in.fingertip = at(d.screenWidth, 0, 0.002f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        in.fingertip = at(0, 0, 0.05f);
+        CHECK(t.update(in, c).up);
+        in.fingertip = at(0, 0, -0.03f);
+        CHECK(t.update(in, c).down);
+        in.fingertip = at(0, 0, 0.05f);
+        CHECK(t.update(in, c).up);
+        in.fingertip = at(0, 0, -0.10f);
+        CHECK(!t.update(in, c).down);
+        in.fingertip = at(0, 0, 0.05f);
+        t.update(in, c);
+        // just past the screen's edge (within kEdge): a touch at the edge (its buttons)
+        {
+            hh::Touch g;
+            in.fingertip = at(0, d.screenHeight * 0.5f + 0.008f, 0.03f);
+            g.update(in, c);
+            in.fingertip = at(0, d.screenHeight * 0.5f + 0.008f, 0.002f);
+            const auto ge = g.update(in, c);
+            CHECK(ge.down && near(ge.v, 0.0f));
+        }
+        {
+            // (2026-11-24, the Save plate at the screen's top) a quick poke near the top edge: the read before beyond the
+            // edge's margin, in front; it crossed the press depth over the screen, so it touches, where it crossed
+            const float hy = d.screenHeight * 0.5f;
+            hh::Touch q;
+            in.fingertip = at(0, hy + 0.02f, 0.05f);
+            q.update(in, c);
+            in.fingertip = at(0, hy - 0.03f, -0.01f);
+            e = q.update(in, c);
+            CHECK(e.down && e.touching && e.v > 0.0f && e.v < 0.3f);
+            // (since 2026-11-25) crossing it beyond the edge and sliding on touches too
+            hh::Touch b;
+            in.fingertip = at(0, hy + 0.04f, 0.02f);
+            b.update(in, c);
+            in.fingertip = at(0, hy - 0.002f, -0.005f);
+            CHECK(b.update(in, c).down);
+            // (the same day's log: 9 of 10 refused the read after the lead went to the hand's point) the point fed in
+            // switched from one that went past the screen's edge to one coming down over it: its own way in counts
+            hh::Touch r;
+            in.fingertip = at(0, hy + 0.03f, 0.004f);   // the finger's tip: off the screen's top, at the press depth
+            r.update(in, c);
+            r.rebase(screen, at(0, 0.0f, 0.03f), c);    // the hand's point at that read: over the screen, in front
+            in.fingertip = at(0, 0.0f, -0.012f);        // the hand's point now: through the screen
+            CHECK(r.update(in, c).down);
+            // (since 2026-11-25) without the switch a finger off the edge at the press depth sliding in touches too
+            hh::Touch n;
+            in.fingertip = at(0, hy + 0.03f, 0.004f);
+            n.update(in, c);
+            in.fingertip = at(0, 0.0f, 0.004f);
+            CHECK(n.update(in, c).down);
+            hh::Touch w;  // (used below)
+            // (the Save plate: taps that reached the game slid 10 to 31 px) a tap shaking 3 mm and lifting 4 mm aside
+            // stays where it went down until it is let go
+            hh::Touch j;
+            in.fingertip = at(0.01f, hy - 0.006f, 0.03f);
+            j.update(in, c);
+            in.fingertip = at(0.01f, hy - 0.006f, 0.002f);
+            const auto jd = j.update(in, c);
+            CHECK(jd.down);
+            bool still = true;
+            for (Vec3 q : {Vec3{0.013f, hy - 0.004f, 0.0f}, Vec3{0.008f, hy - 0.008f, -0.004f}, Vec3{0.014f, hy - 0.006f, 0.008f}}) {
+                in.fingertip = at(q.x, q.y, q.z);
+                const auto je = j.update(in, c);
+                still = still && je.touching && !je.moved && near(je.u, jd.u) && near(je.v, jd.v);
+            }
+            CHECK(still);
+            in.fingertip = at(0.014f, hy - 0.006f, 0.03f);
+            const auto ju = j.update(in, c);
+            CHECK(ju.up && !ju.touching);  // (the game saw it last at the down: the release itself carries no place to it)
+            // a drag past it follows the finger
+            in.fingertip = at(0.0f, 0.0f, 0.03f);
+            j.update(in, c);
+            in.fingertip = at(0.0f, 0.0f, 0.002f);
+            CHECK(j.update(in, c).down);
+            in.fingertip = at(0.02f, 0.0f, 0.002f);
+            const auto jm = j.update(in, c);
+            CHECK(jm.moved && jm.u > 0.6f);
+            in.fingertip = at(0.025f, 0.0f, 0.002f);
+            CHECK(j.update(in, c).moved);  // (then every move, not a slop again)
+            // the point switching mid-touch (7 cm apart): no jump
+            hh::Touch k;
+            in.fingertip = at(0.0f, 0.0f, 0.03f);
+            k.update(in, c);
+            in.fingertip = at(0.0f, 0.0f, 0.002f);
+            const auto kd = k.update(in, c);
+            k.rebase(screen, at(0.0f, -0.07f, 0.0f), c);  // the other point at the last read
+            in.fingertip = at(0.0f, -0.07f, 0.0f);
+            const auto ke = k.update(in, c);
+            CHECK(ke.touching && !ke.up && !ke.moved && near(ke.u, kd.u) && near(ke.v, kd.v));
+            in.fingertip = at(0.03f, -0.07f, 0.0f);       // then dragging with it moves from where the touch was
+            const auto kf = k.update(in, c);
+            CHECK(kf.touching && kf.moved && kf.u > kd.u && near(kf.v, kd.v, 0.01f));
+        }
+        // sliding off the edge lets go; a finger pushed through the device lets go
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        in.fingertip = at(d.screenWidth / 2 + 0.02f, 0, 0.002f);
+        CHECK(t.update(in, c).up);
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        // (2026-11-21, a player's log: every touch let go at once, the finger through the device at 5 cm) 6 cm behind the
+        // screen still touches; past the whole hand (15 cm) it lets go
+        in.fingertip = at(0, 0, -0.06f);
+        e = t.update(in, c);
+        CHECK(e.touching && !e.up);
+        in.fingertip = at(0, 0, -0.16f);
+        CHECK(t.update(in, c).up);
+        // the player's poke: the finger at 1 m/s straight through the screen, 90 updates a second. It touches, stays
+        // down at least Touch::kMinHold (the game reads touch 30 times a second), and lets go once, where it touched
+        {
+            hh::Touch q;
+            hh::TouchInput pin = in;
+            pin.dt = 1.0f / 90.0f;
+            pin.fingertip = at(0.01f, 0.0f, 0.05f);
+            q.update(pin, c);  // (in front first)
+            int downs = 0, ups = 0;
+            float downAt = -1, upAt = -1, upU = -1;
+            for (int i = 0; i < 40; ++i) {
+                pin.fingertip = at(0.01f, 0.0f, 0.04f - 0.0111f * float(i + 1));  // 1.11 cm a frame
+                const auto ev = q.update(pin, c);
+                if (ev.down) ++downs, downAt = float(i) * pin.dt;
+                if (ev.up) ++ups, upAt = float(i) * pin.dt, upU = ev.u;
+            }
+            float u0, v0;
+            hh::screen_uv(d, 0.01f, 0.0f, u0, v0);
+            CHECK(downs == 1 && ups == 1 && upAt - downAt >= hh::Touch::kMinHold - 1e-4f && near(upU, u0, 1e-3f));
+            // a quick tap (in and out in 2 frames) is held for kMinHold too, then let go
+            hh::Touch r;
+            pin.fingertip = at(0, 0, 0.05f);
+            r.update(pin, c);
+            pin.fingertip = at(0, 0, 0.002f);
+            CHECK(r.update(pin, c).down);
+            pin.fingertip = at(0, 0, 0.05f);
+            int held = 0;
+            bool upSeen = false;
+            for (int i = 0; i < 20 && !upSeen; ++i) {
+                const auto ev = r.update(pin, c);
+                upSeen = ev.up;
+                if (!ev.up && ev.touching) ++held;
+            }
+            CHECK(upSeen && held >= 7 && held <= 10);  // (0.1 s at 90 a second: about 9 updates)
+            // a touch held and then lifted after the minimum: let go at once
+            hh::Touch w;
+            pin.fingertip = at(0, 0, 0.05f);
+            w.update(pin, c);
+            pin.fingertip = at(0, 0, 0.002f);
+            w.update(pin, c);
+            for (int i = 0; i < 20; ++i) CHECK(w.update(pin, c).touching);
+            pin.fingertip = at(0, 0, 0.05f);
+            CHECK(w.update(pin, c).up);
+        }
+        // tracking lost mid-touch: let go at once, and no touch until the finger is seen in front again
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        in.tracked = false;
+        e = t.update(in, c);
+        CHECK(e.up && !e.touching);
+        in.tracked = true;
+        CHECK(!t.update(in, c).down);  // (still there: not a second touch until the finger has left the screen)
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);   // (left and back: a touch)
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        // the device put away / touch turned off mid-touch: let go
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        in.active = false;
+        CHECK(t.update(in, c).up);
+        in.active = true;
+        hh::HandheldConfig off = c;
+        off.touch = false;
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        CHECK(t.update(in, c).down);
+        CHECK(t.update(in, off).up && !t.touching());
+        // cancel() (a menu took the screen): reports a touch let go
+        in.fingertip = at(0, 0, 0.03f);
+        t.update(in, c);
+        in.fingertip = at(0, 0, 0.002f);
+        t.update(in, c);
+        CHECK(t.cancel() && !t.touching() && !t.cancel());
+        // the fingertip from either hand's controller: forward of the fist, mirrored across
+        const Pose g{Quat{}, {0, 1, 0}};
+        const Vec3 fl = hh::fingertip_point(c, g, -1), fr = hh::fingertip_point(c, g, 1);
+        CHECK(fl.z < 1.0f && fr.z < 0 && near(fl.y, fr.y) && near(fl.x, -fr.x));
+    }
+    // ---- 12. putting it away (2026-11-23, the headset: "I also can't put it away at all ... not rumbling or being
+    // indicated anywhere on my body"): the holding hand back anywhere on the body (either side: the hip, the waist, the
+    // chest), its grip pressed there. Ready only once the hand has left the body since it came out; nothing by a timer;
+    // off the body again: still held; the lap never (seated reading)
+    for (int side : {-1, 1})
+        for (const Vec3 spot : {Vec3{0.20f, -0.57f, 0.02f}, Vec3{0.24f, -0.30f, 0.0f}, Vec3{0.05f, -0.55f, -0.12f}}) {
+            const Vec3 onBody{spot.x * float(side), spot.y, spot.z};
+            hh::Holster hs;
+            hh_draw(hs, c, 1, 1);
+            CHECK(hs.held());
+            const Vec3 front{0.15f, -0.35f, -0.40f};  // (held out in front, reading it)
+            // still on the body where it came out: not ready yet (no buzz at the pull)
+            for (int i = 0; i < 10; ++i) CHECK(!hh_step(hs, c, 1, onBody, false).aligned);
+            CHECK(hs.phase() == hh::Phase::Held);
+            hh_step(hs, c, 1, front, false);
+            CHECK(hs.phase() == hh::Phase::Held);
+            auto e = hh_step(hs, c, 1, onBody, false);
+            CHECK(e.aligned && hs.phase() == hh::Phase::Returning);
+            // taken off the body again before the grip: still held
+            hh_step(hs, c, 1, front, false);
+            CHECK(hs.phase() == hh::Phase::Held);
+            // resting on the body for 3 s: ready, never put away by itself
+            for (int i = 0; i < 270; ++i) CHECK(!hh_step(hs, c, 1, onBody, false).holstered);
+            CHECK(hs.phase() == hh::Phase::Returning);
+            // the grip there puts it away
+            CHECK(hh_step(hs, c, 1, onBody, true).holstered && hs.phase() == hh::Phase::Holstered && !hs.owns(1));
+        }
+    // seated (2026-11-23, the headset: "trouble reaching for the tablet and taking it out when seated"): a hand reaching
+    // down from in front onto the lap, either hand, either thigh, the grip, a 4 cm pull: out. Standing, the same reach is
+    // a hand held out in front: nothing. A hand resting on the lap and gripping: nothing (no reach)
+    for (int h = 0; h < 2; ++h)
+        for (const Vec3 spot : {Vec3{0.12f, -0.62f, -0.30f}, Vec3{0.25f, -0.70f, -0.20f}, Vec3{0.05f, -0.58f, -0.45f}}) {
+            const float sx = h ? 1.0f : -1.0f;
+            const Vec3 lap{spot.x * sx, spot.y, spot.z};
+            for (bool sit : {true, false}) {
+                hh::HandheldConfig cfg = c;
+                cfg.lap = sit;
+                hh::Holster hs;
+                for (int i = 0; i < 30; ++i) hh_step(hs, cfg, h, lap + Vec3{0, 0.30f, -0.05f}, false);  // (in front, chest high)
+                for (int i = 1; i <= 10; ++i) hh_step(hs, cfg, h, lap + Vec3{0, 0.03f * float(10 - i), -0.005f * float(10 - i)}, false);
+                hh_step(hs, cfg, h, lap, true);
+                CHECK((hs.phase() == hh::Phase::Grabbed) == sit);
+                bool drawn = false;
+                for (int i = 1; i <= 8 && !drawn; ++i) drawn = hh_step(hs, cfg, h, lap + Vec3{0, 0.01f * float(i), -0.004f * float(i)}, true).drawn;
+                CHECK(drawn == sit && hs.held() == sit);
+            }
+            // resting on the lap for 3 s, then the grip: nothing
+            hh::HandheldConfig cfg = c;
+            cfg.lap = true;
+            hh::Holster rest;
+            hh::HolsterInput in;
+            in.allowed = true;
+            in.tracked[0] = in.tracked[1] = true;
+            in.dt = 1.0f / 90;
+            in.hand[1 - h] = {0.0f, 0.0f, -0.45f};
+            in.hand[h] = lap;
+            for (int i = 0; i < 270; ++i) rest.update(in, cfg);
+            in.grip[h] = true;
+            rest.update(in, cfg);
+            CHECK(rest.phase() == hh::Phase::Holstered);
+        }
+    // seated, the lap takes it out but never puts it back (reading it low in the lap)
+    {
+        hh::HandheldConfig seated = c;
+        seated.lap = true;
+        const Vec3 lap{0.12f, -0.62f, -0.30f};
+        CHECK(hh::in_grab_zone(seated, lap, 1) && !hh::in_grab_zone(c, lap, 1));
+        CHECK(!hh::in_grab_zone(seated, lap, 1, 0.0f, false));
+        hh::Holster hs;
+        hh_draw(hs, seated, 1, 1);
+        hh_step(hs, seated, 1, {0.15f, -0.35f, -0.40f}, false);
+        for (int i = 0; i < 90; ++i) CHECK(!hh_step(hs, seated, 1, lap, false).aligned);
+        CHECK(!hh_step(hs, seated, 1, lap, true).holstered && hs.phase() == hh::Phase::Held);
+    }
+    {
+        hh::Holster hs;
+        hh_draw(hs, c, 0, -1);
+        hh::HolsterInput in;
+        in.allowed = true;
+        in.dismiss = true;
+        CHECK(hs.update(in, c).holstered && hs.phase() == hh::Phase::Holstered);
+        // (2026-11-24, the owner: "if the tablet is in the players hand and the player uses and item, weapon or sword, the
+        // tablet should disappear out of the players hand") put away at once with its own reason; out of the hand only
+        // (not while put away or reaching), not in the Free Roam Camera (Link holds the sail there, the God Hands use it)
+        {
+            hh::Holster held;
+            hh_draw(held, c, 0, -1);
+            hh::HolsterInput away;
+            away.allowed = true;
+            away.dismiss = true;
+            away.dismissWhy = "Link took out the sword";
+            const hh::HolsterEvent ev = held.update(away, c);
+            CHECK(ev.holstered && held.phase() == hh::Phase::Holstered && std::string(ev.why) == "Link took out the sword");
+            using P = hh::Phase;
+            for (P p : {P::Grabbed, P::Drawing, P::Held, P::Returning}) {
+                CHECK(hh::put_away_for_link_item(true, false, false, p));   // an item or a weapon in his hand
+                CHECK(hh::put_away_for_link_item(false, true, false, p));   // the sword out
+                CHECK(!hh::put_away_for_link_item(false, false, false, p)); // empty hands: stays
+                CHECK(!hh::put_away_for_link_item(true, true, true, p));    // the Free Roam Camera: stays
+            }
+            CHECK(!hh::put_away_for_link_item(true, true, false, P::Holstered));
+            CHECK(!hh::put_away_for_link_item(true, true, false, P::Reaching));
+        }
+        // and summoned into a chosen hand without the holster
+        hh::HandheldConfig noHolster = c;
+        noHolster.holster = false;
+        for (int i = 0; i < 40; ++i) {
+            hh::HolsterInput idle;
+            idle.dt = 1.0f / 90;
+            hs.update(idle, noHolster);
+        }
+        in = {};
+        in.allowed = true;
+        in.summon = true;
+        in.summonHand = 1;
+        CHECK(hs.update(in, noHolster).drawn && hs.held() && hs.hand() == 1);
+        // with the holster off, a hand at the hip does nothing
+        hh::Holster h2;
+        CHECK(!hh_step(h2, noHolster, 0, hh::hip_offset(c, -1), false).reached);
+    }
+    // ---- 13. conflicts: only the holding hand's actions are taken; a busy hand can't start a draw; the other hand
+    // stays free for the touch screen
+    {
+        hh::Holster hs;
+        hh_draw(hs, c, 1, 1);
+        CHECK(hs.owns(1) && !hs.owns(0));
+        hh::Holster b;
+        CHECK(!hh_step(b, c, 1, hh::hip_offset(c, 1), true, {}, true).reached);
+        CHECK(b.phase() == hh::Phase::Holstered && !b.owns(1));
+    }
+    // the settings: handheld by default, saved and read back, three-number values, the old default migrated
+    {
+        Config d;
+        CHECK(d.gamepadScreen == GamePadScreen::Handheld && handheld_config(d).enabled);
+        Config m = d;
+        m.gamepadScreen = GamePadScreen::Menus;
+        CHECK(!handheld_config(m).enabled);  // another GamePad screen choice: no handheld
+        Config e = d;
+        {  // the tablet 25% larger by default (the owner, 2026-11-26), F1's Handheld size still sets it
+            const Config def;
+            const hh::HandheldConfig h = handheld_config(def);
+            CHECK(near(def.gamepadScale, 1.25f) && near(h.scale, 1.25f));
+            CHECK(near(hh::device_size(h).width, hh::DeviceSize{}.width * 1.25f));
+            CHECK(near(hh::device_size(h).screenWidth, hh::DeviceSize{}.screenWidth * 1.25f));
+        }
+        e.gamepadScale = 1.3f;
+        e.gamepadLeftHip[1] = -0.7f;
+        e.gamepadGripOffset[0] = 0.09f;
+        e.gamepadTouch = false;
+        const Config r = from_saved(to_kv(e));
+        CHECK(r.gamepadScreen == GamePadScreen::Handheld && near(r.gamepadScale, 1.3f) && near(r.gamepadLeftHip[1], -0.7f));
+        CHECK(near(r.gamepadGripOffset[0], 0.09f) && !r.gamepadTouch);
+        const hh::HandheldConfig h = handheld_config(r);
+        CHECK(near(h.leftHip.y, -0.7f) && near(h.scale, 1.3f) && !h.touch);
+        Config v;
+        CHECK(from_kv(v, "vr.gamepad.holster.rightOffset", "0.25,-0.5,0.05") && near(v.gamepadRightHip[2], 0.05f));
+        CHECK(!from_kv(v, "vr.gamepad.holster.rightOffset", "0.25,-0.5") && near(v.gamepadRightHip[0], 0.25f));
+        CHECK(from_kv(v, "vr.gamepad.gripOffset", "5,0,0") && near(v.gamepadGripOffset[0], 0.3f));  // clamped
+        CHECK(from_kv(v, "vr.gamepad.scale", "7") && near(v.gamepadScale, 1.6f));
+        // format 29's saved "menus" (the old default) takes the handheld; "always" chosen stays
+        Config old = from_saved({{"vr.format", "29"}, {"vr.gamepadScreen", "menus"}});
+        CHECK(old.gamepadScreen == GamePadScreen::Handheld);
+        old = from_saved({{"vr.format", "29"}, {"vr.gamepadScreen", "always"}});
+        CHECK(old.gamepadScreen == GamePadScreen::Always);
+        old = from_saved({{"vr.format", "30"}, {"vr.gamepadScreen", "menus"}});
+        CHECK(old.gamepadScreen == GamePadScreen::Menus);  // chosen after the change: kept
+    }
+    // the mesh (the owner's mockup, 2026-11-21): every triangle wound counter-clockwise from outside (its winding's
+    // normal agrees with its own normal and points away from its part's centre), the parts in order, the screen's
+    // picture the right way up, the raised parts on the face, inside the slab and off the screen
+    {
+        const hh::DeviceSize d;
+        const hh::FaceLayout f;
+        const hh::Mesh m = hh::build_mesh(d, f);
+        CHECK(m.v.size() % 3 == 0 && m.v.size() < 6000);
+        CHECK(m.slab.first == 0 && m.screen.first == m.slab.first + m.slab.count);
+        CHECK(m.raised.size() == 12);  // (4 bezel bars, 2 D-pad bars, X Y A B, START, SELECT)
+        CHECK(m.raised.front().first == m.screen.first + m.screen.count);
+        CHECK(int(m.v.size()) == m.raised.back().first + m.raised.back().count);
+        std::vector<const hh::MeshPart*> parts{&m.slab};
+        for (const auto& r : m.raised) parts.push_back(&r);
+        int wrong = 0, inward = 0;
+        for (const hh::MeshPart* part : parts)
+            for (int i = part->first; i < part->first + part->count; i += 3) {
+                const Vec3 w = cross(m.v[i + 1].p - m.v[i].p, m.v[i + 2].p - m.v[i].p);
+                if (length(w) < 1e-12f) continue;
+                if (dot(w, m.v[i].n) <= 0) ++wrong;
+                const Vec3 mid = (m.v[i].p + m.v[i + 1].p + m.v[i + 2].p) * (1.0f / 3);
+                if (dot(mid - part->centre, m.v[i].n) <= 0) ++inward;
+            }
+        CHECK(wrong == 0 && inward == 0);
+        // the screen faces +Z, its top left is u, v = 0 at -X, +Y
+        for (int i = m.screen.first; i < m.screen.first + m.screen.count; i += 3)
+            CHECK(dot(cross(m.v[i + 1].p - m.v[i].p, m.v[i + 2].p - m.v[i].p), Vec3{0, 0, 1}) > 0);
+        bool topLeft = false;
+        for (int i = m.screen.first; i < m.screen.first + m.screen.count; ++i)
+            if (m.v[i].material == hh::kScreen && m.v[i].u == 0 && m.v[i].v == 0) topLeft = m.v[i].p.x < 0 && m.v[i].p.y > 0;
+        CHECK(topLeft);
+        // the raised parts: standing on the face (0 .. a few mm), inside the slab's outline, none over the screen
+        int outside = 0, overScreen = 0, offFace = 0;
+        for (const auto& r : m.raised)
+            for (int i = r.first; i < r.first + r.count; ++i) {
+                const Vec3& p = m.v[i].p;
+                if (std::fabs(p.x) > d.width * 0.5f - f.trim || std::fabs(p.y) > d.height * 0.5f - f.trim) ++outside;
+                if (std::fabs(p.x) < d.screenWidth * 0.5f && std::fabs(p.y) < d.screenHeight * 0.5f) ++overScreen;
+                if (p.z < -1e-6f || p.z > 0.004f) ++offFace;
+            }
+        CHECK(outside == 0 && overScreen == 0 && offFace == 0);
+        // the bezel round the screen with the dark band between them; the side columns clear of the bezel
+        CHECK(hh::bezel_half_width(d, f) > d.screenWidth * 0.5f + f.border && hh::bezel_half_width(d, f) < f.columnX - f.dpadSize * 0.5f);
+        CHECK(f.columnX + f.buttonSpacing + f.buttonRadius < d.width * 0.5f - f.trim);
+    }
+    // the face's picture (vr_handheld_skin.h): its size in the slab's proportion, brass on the bezel (its alpha), wood
+    // where nothing is painted, the screen's band dark; painted without a font too
+    {
+        const hh::DeviceSize d;
+        const hh::FaceLayout f;
+        const hh::Skin sk = hh::paint_skin(512, nullptr, d, f);
+        CHECK(sk.width == 512 && sk.height == int(std::lround(d.height * 512.0f / d.width)) &&
+              sk.rgba.size() == size_t(sk.width) * sk.height * 4);
+        auto at = [&](float x, float y) {
+            const int px = std::clamp(int((x + d.width * 0.5f) / d.width * float(sk.width)), 0, sk.width - 1);
+            const int py = std::clamp(int((d.height * 0.5f - y) / d.height * float(sk.height)), 0, sk.height - 1);
+            return &sk.rgba[(size_t(py) * sk.width + px) * 4];
+        };
+        const uint8_t* bezel = at(hh::bezel_half_width(d, f) - f.bezel * 0.5f, 0.0f);
+        CHECK(bezel[3] > 200 && bezel[0] > bezel[2] + 40);  // (brass: shines, gold)
+        const uint8_t* wood = at(-0.098f, 0.018f);          // (left column, between the plaque and the D-pad)
+        CHECK(wood[3] < 20 && wood[0] > wood[2] && wood[0] < 140);
+        const uint8_t* band = at(0.0f, d.screenHeight * 0.5f + f.border * 0.5f);
+        CHECK(band[0] < 50 && band[1] < 50 && band[2] < 50 && band[3] < 20);
+    }
+    // the touch screen's states, the finger's size, the contact distance and the offset
+    {
+        const Pose screen{axis_angle({1, 0, 0}, -0.4f), {0, 1.1f, -0.35f}};
+        auto at = [&](float x, float y, float z) { return transform(screen, {x, y, z}); };
+        hh::Touch t;
+        hh::TouchInput in;
+        in.active = in.tracked = true;
+        in.screen = screen;
+        auto step = [&](float x, float y, float z, const hh::HandheldConfig& cfg) {
+            in.fingertip = at(x, y, z);
+            return t.update(in, cfg);
+        };
+        CHECK(step(0, 0, 0.2f, c).state == hh::TouchState::Idle);          // far away
+        CHECK(step(0, 0, 0.04f, c).state == hh::TouchState::Hovering);     // near, over it
+        CHECK(step(0.07f, 0.04f, 0.04f, c).state == hh::TouchState::Hovering);
+        CHECK(step(0.15f, 0.0f, 0.04f, c).state == hh::TouchState::Idle);  // beside it, not over it
+        step(0, 0, 0.04f, c);
+        auto e = step(0, 0, 0.005f, c);
+        CHECK(e.state == hh::TouchState::Touching && e.down);
+        CHECK(step(0, 0, 0.004f, c).state == hh::TouchState::Touching);    // still: touching
+        e = step(0.02f, 0, 0.004f, c);
+        CHECK(e.state == hh::TouchState::Dragging && e.moved);
+        CHECK(step(0.02f, 0, 0.004f, c).state == hh::TouchState::Dragging);  // stays dragging once moved
+        e = step(0.02f, 0, 0.03f, c);
+        CHECK(e.state == hh::TouchState::Releasing && e.up && e.u > 0.5f);  // where it let go
+        CHECK(step(0.02f, 0, 0.03f, c).state == hh::TouchState::Hovering);
+        // a bigger finger touches from further out; a contact distance does too; less sensitivity needs nearer
+        hh::HandheldConfig big = c;
+        big.fingerRadius = 0.012f;
+        step(0, 0, 0.04f, big);
+        CHECK(step(0, 0, 0.011f, big).down);
+        step(0, 0, 0.05f, big);
+        hh::HandheldConfig dull = c;
+        dull.touchSensitivity = 0.5f;
+        step(0, 0, 0.04f, dull);
+        CHECK(!step(0, 0, 0.005f, dull).down && step(0, 0, 0.0025f, dull).down);
+        step(0, 0, 0.05f, c);
+        // the offset moves where the touch lands: 1 cm to the right
+        hh::HandheldConfig off = c;
+        off.touchOffset = {0.01f, 0, 0};
+        step(0, 0, 0.04f, off);
+        e = step(0, 0, 0.004f, off);
+        const hh::DeviceSize d = hh::device_size(c);
+        CHECK(e.down && near(e.u, 0.5f + 0.01f / d.screenWidth, 1e-3f));
+        step(0, 0, 0.05f, c);
+        // the free hand: the one not holding it (switching hands switches it)
+        CHECK(hh::touch_hand(0) == 1 && hh::touch_hand(1) == 0 && hh::touch_hand(-1) == -1);
+    }
+    // the coordinates all the way: the finger on the screen -> 0..1 -> the touch panel's raw values (VPADRead) -> the
+    // screen pixels the game's calibration gives it (VPADGetTPCalibratedPoint: 1280 x 720; Ex: 854 x 480 too). The
+    // corners, the centre, the edges' middles: what is under the finger is what the game is told
+    {
+        const hh::DeviceSize d = hh::device_size(c);
+        const Pose screen{axis_angle({0, 1, 0}, 0.5f) * axis_angle({1, 0, 0}, -0.7f), {0.1f, 1.2f, -0.3f}};
+        struct P { float x, y; int px, py; };  // across the screen (fractions of its half sizes), the expected pixel
+        const P points[] = {{-1, 1, 0, 0}, {1, 1, 1280, 0}, {-1, -1, 0, 720}, {1, -1, 1280, 720}, {0, 0, 640, 360},
+                            {0, 1, 640, 0}, {0, -1, 640, 720}, {-1, 0, 0, 360}, {1, 0, 1280, 360}, {-0.5f, 0.5f, 320, 180}};
+        int bad = 0;
+        for (const P& q : points) {
+            hh::Touch t;
+            hh::TouchInput in;
+            in.active = in.tracked = true;
+            in.screen = screen;
+            // a point just inside the edge (exactly on it is outside the screen's touch)
+            const float x = q.x * d.screenWidth * 0.5f * 0.9999f, y = q.y * d.screenHeight * 0.5f * 0.9999f;
+            in.fingertip = transform(screen, {x, y, 0.03f});
+            t.update(in, c);
+            in.fingertip = transform(screen, {x, y, 0.002f});
+            const hh::TouchEvent e = t.update(in, c);
+            uint16_t rx, ry, sx, sy;
+            vpad_touch::raw_from_uv(e.u, e.v, rx, ry);
+            vpad_touch::screen_from_raw(rx, ry, 1280, 720, sx, sy);
+            if (!e.down || std::abs(int(sx) - q.px) > 2 || std::abs(int(sy) - q.py) > 2) {
+                std::fprintf(stderr, "touch at %.2f,%.2f: down %d, pixel %u,%u (wanted %d,%d)\n", double(q.x), double(q.y),
+                             int(e.down), sx, sy, q.px, q.py);
+                ++bad;
+            }
+            vpad_touch::screen_from_raw(rx, ry, 854, 480, sx, sy);
+            if (std::abs(int(sx) - q.px * 854 / 1280) > 2 || std::abs(int(sy) - q.py * 480 / 720) > 2) ++bad;
+        }
+        CHECK(bad == 0);
+        // the raw values' range, as the hardware's: left 92, right 3975; top 3841, bottom 147
+        uint16_t rx, ry;
+        vpad_touch::raw_from_uv(0, 0, rx, ry);
+        CHECK(rx == 92 && ry == 3841);
+        vpad_touch::raw_from_uv(1, 1, rx, ry);
+        CHECK(rx == 3975 && ry == 147);
+    }
+    // put away while touching: the touch is let go that update (the game sees the finger lift), and the hand switched
+    {
+        const Pose screen{Quat{}, {0, 1.1f, -0.35f}};
+        hh::Touch t;
+        hh::TouchInput in;
+        in.active = in.tracked = true;
+        in.screen = screen;
+        in.fingertip = transform(screen, {0, 0, 0.03f});
+        t.update(in, c);
+        in.fingertip = transform(screen, {0, 0, 0.002f});
+        CHECK(t.update(in, c).down);
+        in.active = false;  // (update_handheld: active only while held)
+        const hh::TouchEvent e = t.update(in, c);
+        CHECK(e.up && e.state == hh::TouchState::Releasing && !t.touching());
+        CHECK(t.update(in, c).state == hh::TouchState::Idle);
+    }
+    // (the touch audit, 2026-11-22) a finger coming down onto the screen while moving across it goes down where it met
+    // the surface, between the two reads, not at the read after (11 of 27 touches in a headset run went down in the
+    // screen's top quarter)
+    {
+        const Pose screen{axis_angle({1, 0, 0}, -0.4f), {0, 1.1f, -0.35f}};
+        hh::Touch t;
+        hh::TouchInput in;
+        in.active = in.tracked = true;
+        in.screen = screen;
+        const float press = (c.touchContact + c.fingerRadius) * c.touchSensitivity;
+        in.fingertip = transform(screen, {0.0f, 0.04f, press + 0.004f});  // above it, near the top
+        CHECK(!t.update(in, c).down);
+        in.fingertip = transform(screen, {0.0f, 0.0f, press - 0.004f});    // the next read: through it, 4 cm lower
+        const hh::TouchEvent e = t.update(in, c);
+        CHECK(e.down);
+        const hh::DeviceSize d = hh::device_size(c);
+        float u, v;
+        hh::screen_uv(d, 0.0f, 0.02f, u, v);  // (halfway: where its depth crossed the press depth)
+        CHECK(std::fabs(e.v - v) < 0.01f && std::fabs(e.u - u) < 0.01f);
+        CHECK(!e.moved);
+        // the next read where it is: a move from the down's place
+        const hh::TouchEvent m = t.update(in, c);
+        CHECK(m.moved && m.v > e.v);
+        // straight down: no change
+        hh::Touch s2;
+        in.fingertip = transform(screen, {0.03f, -0.02f, 0.03f});
+        s2.update(in, c);
+        in.fingertip = transform(screen, {0.03f, -0.02f, press - 0.001f});
+        const hh::TouchEvent f = s2.update(in, c);
+        float u2, v2;
+        hh::screen_uv(d, 0.03f, -0.02f, u2, v2);
+        CHECK(f.down && std::fabs(f.u - u2) < 1e-4f && std::fabs(f.v - v2) < 1e-4f);
+        // the diagnostics' raw place: off the screen's edge, below 0 / above 1
+        in.fingertip = transform(screen, {0.0f, d.screenHeight, 0.03f});
+        hh::Touch s3;
+        const hh::TouchEvent g = s3.update(in, c);
+        CHECK(!g.over && g.rawV < 0.0f);
+    }
+    // Link's hand space (2026-11-22, "Tablet to Link's hands"): the device worked out at the controllers and drawn
+    // scaled by k about the eyes keeps every relation between it and his fingertip (worked out the same way): the
+    // touch's place on the screen the same, the finger's height over it k times as far, and his drawn fingertip on the
+    // drawn screen exactly where the touch is
+    {
+        hh::View v;
+        v.visible = v.held = true;
+        v.pose = Pose{axis_angle({1, 0, 0}, -0.5f) * axis_angle({0, 1, 0}, 0.3f), {0.05f, 1.15f, -0.40f}};
+        v.scale = 1.0f;
+        v.linkK = 0.59f;
+        v.distance = 0.02f;
+        const Vec3 eyes{0.0f, 1.62f, 0.0f};
+        const hh::View dv = hh::as_drawn(v, eyes);
+        // (its own size drawn: "the tablet's too small", 2026-11-22; worked out it is 1/k as large)
+        CHECK(dv.scale == v.scale);
+        CHECK(length(dv.pose.position - (eyes + (v.pose.position - eyes) * 0.59f)) < 1e-6f);
+        CHECK(std::fabs(dv.distance - 0.02f * 0.59f) < 1e-6f);
+        // a fingertip worked out against the device (1/k as large there): drawn, the same place on the drawn screen
+        const Vec3 tip = transform(v.pose, Vec3{0.03f, -0.02f, 0.015f} * (1.0f / 0.59f));
+        const Vec3 drawnTip = eyes + (tip - eyes) * 0.59f;
+        const Vec3 drawnLocal = hh::screen_local(dv.pose, drawnTip);
+        CHECK(length(drawnLocal - Vec3{0.03f, -0.02f, 0.015f}) < 1e-5f);
+        // and the touch's place: a device config 1/k as large gives the same u, v worked out as the real one drawn
+        hh::HandheldConfig big = c;
+        big.scale = c.scale / 0.59f;
+        float u1, v1, u2, v2;
+        const Vec3 wl = hh::screen_local(v.pose, tip);
+        hh::screen_uv(hh::device_size(big), wl.x, wl.y, u1, v1);
+        hh::screen_uv(hh::device_size(c), drawnLocal.x, drawnLocal.y, u2, v2);
+        CHECK(std::fabs(u1 - u2) < 1e-5f && std::fabs(v1 - v2) < 1e-5f);
+        // k 1 (True size, third person, the God Hands): drawn as worked out
+        hh::View one = v;
+        one.linkK = 1.0f;
+        const hh::View d1 = hh::as_drawn(one, eyes);
+        CHECK(length(d1.pose.position - v.pose.position) < 1e-7f && d1.scale == v.scale);
+        // a bad k: as worked out
+        one.linkK = std::nanf("");
+        CHECK(length(hh::as_drawn(one, eyes).pose.position - v.pose.position) < 1e-7f);
+    }
+    // (2026-11-25, "the rays cast to easily ... when you pull out the tablet it throws the boat") a God Hand reaches the
+    // world only held out in front: never anywhere in the GamePad's grab zones (the body, both sides, and the seated lap),
+    // whichever way the finger points; a deliberate point (out in front, along the line of sight) still does
+    {
+        namespace gh = vr::god_hands;
+        namespace hh = vr::handheld;
+        hh::HandheldConfig c;
+        c.lap = true;  // (seated: the lap's zone too, the largest)
+        const Vec3 head{0, 1.6f, 0}, fwd{0, 0, -1};
+        const Vec3 fingers[] = {{0, 0, -1}, normalize(Vec3{0, -0.5f, -1}), normalize(Vec3{0, -0.6f, -0.8f}), normalize(Vec3{0.3f, -0.2f, -1})};
+        int inZone = 0, out = 0;
+        for (float x = -0.8f; x <= 0.8f; x += 0.02f)
+            for (float y = -1.1f; y <= 0.1f; y += 0.02f)
+                for (float z = -0.8f; z <= 0.4f; z += 0.02f) {
+                    const Vec3 body{x, y, z};
+                    if (!hh::in_grab_zone(c, body, -1) && !hh::in_grab_zone(c, body, 1)) continue;
+                    ++inZone;
+                    const Vec3 grip = head + body;  // (the body frame from a head facing -z: +z back)
+                    if (gh::held_out(grip, head, fwd)) ++out;
+                    for (const Vec3& f : fingers) CHECK(!gh::aiming(f, grip, head, fwd));
+                }
+        CHECK(inZone > 1000);
+        CHECK(out == 0);
+        // pointing at the boat ahead and below, the arm out: a ray
+        const Vec3 armOut = head + Vec3{0.15f, -0.30f, -0.50f};
+        CHECK(gh::held_out(armOut, head, fwd));
+        CHECK(gh::aiming(normalize(armOut - head), armOut, head, fwd));
+        CHECK(gh::aiming(normalize(armOut - head + Vec3{0, -0.15f, 0}), armOut, head, fwd));  // (a little off the sight line)
+        // the arm out but the finger well off the line of sight (the hand turned flat, sideways or up): none
+        CHECK(!gh::aiming(normalize(Vec3{1, 0, -0.2f}), armOut, head, fwd));
+        CHECK(!gh::aiming(normalize(Vec3{0, 0.5f, -1}), armOut, head, fwd));  // (up, over what it's held out at)
+        // a hand resting by the side, finger forward (the old rule cast a ray from it): none
+        CHECK(gh::pointing({0, 0, -1}, fwd) && !gh::aiming({0, 0, -1}, head + Vec3{0.25f, -0.55f, -0.15f}, head, fwd));
+        // the head turned: the same, relative to where it faces
+        const Vec3 right{1, 0, 0};
+        CHECK(gh::held_out(head + Vec3{0.50f, -0.30f, 0.10f}, head, right) && !gh::held_out(head + Vec3{0.10f, -0.30f, 0.50f}, head, right));
+    }
+    // Link's fingertip and hand at a controller, the left and the right mirror images (the touch the same either side)
+    {
+        const Pose grip{axis_angle({1, 0, 0}, -0.3f), {0.2f, 1.2f, -0.3f}};
+        const Pose mirrored{Quat{-grip.orientation.x, grip.orientation.y, grip.orientation.z, -grip.orientation.w},
+                            {-grip.position.x, grip.position.y, grip.position.z}};
+        const float unit = 0.0169f;
+        const Vec3 r = vr::god_hands::link_index_tip(grip, 1, unit), l = vr::god_hands::link_index_tip(mirrored, -1, unit);
+        // (his two open hands are separate meshes in the game, mirror images to within 0.3 units)
+        CHECK(std::fabs(r.x + l.x) < 0.5f * unit && std::fabs(r.y - l.y) < 0.5f * unit && std::fabs(r.z - l.z) < 0.5f * unit);
+        // ahead of the controller (the fingers forward), about his finger's length (12 units)
+        const Vec3 fwd = rotate(grip.orientation, {0, 0, -1});
+        CHECK(dot(r - grip.position, fwd) > 10.0f * unit && length(r - grip.position) < 16.0f * unit);
+        CHECK(length(vr::god_hands::link_hand_pose(grip, 1).position - grip.position) < 1e-7f);  // (his wrist there)
+    }
+    // the touch's fingertip on Link's hand as the game draws it (2026-11-23, the double ghost hand): his empty hands are
+    // his body's own open hands (cl_LhandA__ear_5_, cl_RhandA__ear_6_ on joints 8 and 12), fingers straight along +X,
+    // their index fingertip's middle at z 0.1. The God Hands' shape (the hands model's G pose, Polygon5) bends its fingers
+    // 8 units to -Z: its tip (kIndexTip, z -6.6) put the touch and the hole 6.7 units off his drawn finger
+    {
+        for (int side : {-1, 1}) {
+            const Vec3 t = vr::god_hands::drawn_index_tip(side);
+            // (the touch's sphere, the default finger radius 0.6 units, inside his index finger's end at 11.7: a poke
+            // touches as his drawn finger meets the screen)
+            CHECK(t.x + 0.6f > 11.5f && t.x + 0.6f < 11.9f);
+            CHECK(std::fabs(t.z) < 1.0f);                // (in the finger, not under it)
+            CHECK(side < 0 ? t.y > 2.0f && t.y < 3.6f : t.y < -2.0f && t.y > -3.6f);  // (the thumb's side: +Y left)
+            CHECK(length(t - Vec3{vr::god_hands::kIndexTip.x, side * -vr::god_hands::kIndexTip.y, vr::god_hands::kIndexTip.z}) > 5.0f);
+            // through his hand joint's matrix as drawn (column-major, model units to the tracking space)
+            const Quat q = axis_angle(normalize(Vec3{0.3f, 1, 0.2f}), 0.8f);
+            const float s = 0.01f;  // (a model unit, metres)
+            const Vec3 ax = rotate(q, {s, 0, 0}), ay = rotate(q, {0, s, 0}), az = rotate(q, {0, 0, s}), at{0.1f, 1.1f, -0.4f};
+            const float m[16] = {ax.x, ax.y, ax.z, 0, ay.x, ay.y, ay.z, 0, az.x, az.y, az.z, 0, at.x, at.y, at.z, 1};
+            CHECK(length(vr::god_hands::drawn_fingertip(m, side) - (at + rotate(q, t * s))) < 1e-6f);
+            // his finger's way as drawn (pointing: the extended tip along the finger seen, not the controller's forward)
+            CHECK(length(vr::god_hands::drawn_finger_dir(m) - rotate(q, {1, 0, 0})) < 1e-5f);
+        }
+        // the shape and fingertip follow his arm (the joint the game draws that hand on), not the controller's side: with
+        // his arms' sets swapped (vr_game.cpp g_jointSet) the right controller drives his left arm's joint and its mesh
+        hh::set_drawn_hand(1, std::array<float, 16>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}.data(), -1);
+        float m[16];
+        int model = 0;
+        CHECK(hh::drawn_hand(1, m, 1.0f, &model) && model == -1);
+        hh::set_drawn_hand(1, m, 1);
+        CHECK(hh::drawn_hand(1, m, 1.0f, &model) && model == 1);
+    }
+    // the holding hand on the device: open, its palm on the outside of the near grip facing the screen's middle, its
+    // fingers up the grip, its thumb on the front; the hand turns with the device, for either hand
+    {
+        const hh::DeviceSize d;
+        const Pose head{axis_angle({0, 1, 0}, -0.3f), {0, 1.6f, 0}};
+        for (int side : {-1, 1}) {
+            const Pose grip{axis_angle({0, 0, 1}, 1.1f), {side * 0.2f, 1.2f, -0.35f}};  // (the real wrist: any turn)
+            const Pose dev = hh::held_pose(c, grip, side, head);
+            const Quat hand = hh::holding_orientation(dev);
+            const Vec3 fingers = rotate(hand, {0, 0, -1}), thumb = rotate(hand, {0, 1, 0});
+            const Vec3 palm = rotate(hand, {side < 0 ? 1.0f : -1.0f, 0, 0});
+            CHECK(dot(fingers, rotate(dev.orientation, {0, 1, 0})) > 0.999f);  // up the grip
+            CHECK(dot(thumb, rotate(dev.orientation, {0, 0, 1})) > 0.999f);    // on the front
+            const Vec3 toMiddle = normalize(dev.position - grip.position);
+            CHECK(dot(palm, toMiddle) > 0.95f);                                // facing the screen's middle
+            // the palm just outside the slab's near end, half its depth behind the face (the mockup: the hands hold
+            // its ends)
+            const Vec3 local = hh::screen_local(dev, grip.position);
+            const float outer = d.width * 0.5f;
+            CHECK(std::fabs(local.x) > outer && std::fabs(local.x) < outer + 0.02f && (local.x < 0) == (side < 0));
+            CHECK(near(local.z, -d.depth * 0.5f, 0.002f) && near(local.y, 0.0f, 1e-3f));
+        }
+    }
+    // ---- 14. left-handed: the mirror follows the hand holding it, the hips are the body's
+    {
+        hh::Holster l;
+        hh_draw(l, c, 0, 1);  // the left hand drawing from the right hip
+        CHECK(l.held() && l.hand() == 0 && l.owns(0));
+        const Pose grip{Quat{}, {-0.1f, 1.2f, -0.35f}};
+        const Pose p = hh::held_pose(c, grip, -1, {Quat{}, {0, 1.6f, 0}});
+        CHECK(p.position.x > grip.position.x);  // in the left hand: the screen to its right, towards the middle
+    }
+}
+
+// ---- God Hands (vr_god_hands.h, docs/VR_GOD_HANDS_PLAN.md)
+static void test_god_hands() {
+    namespace gh = vr::god_hands;
+    // the palm's ray: out of each inward palm (the left along its grip's +X, the right along -X), turning with the hand;
+    // a target on it is hit, beside it (past its outline and margin) or behind the palm not
+    {
+        CHECK(near(gh::palm_dir(Quat{}, -1), {1, 0, 0}) && near(gh::palm_dir(Quat{}, 1), {-1, 0, 0}));
+        const Quat turned = axis_angle({0, 1, 0}, kPi / 2);  // (the hand turned a quarter about up)
+        CHECK(near(gh::palm_dir(turned, -1), rotate(turned, {1, 0, 0}), 1e-5f));
+        // the palm's ray matches the model's palm (model_to_grip: the model's +Z, its palm, inward)
+        for (int side : {-1, 1}) CHECK(near(gh::palm_dir(Quat{}, side), rotate(gh::model_to_grip(side), {0, 0, 1}), 1e-5f));
+        float along = 0, angle = 0;
+        const Vec3 from{0, 0, 0}, dir{1, 0, 0};
+        CHECK(gh::ray_over(from, dir, {400, 0, 0}, 70, 0.06f, along, angle) && near(along, 400) && near(angle, 0));
+        CHECK(gh::ray_over(from, dir, {400, 90, 0}, 70, 0.06f, along, angle));   // (inside its outline and margin)
+        CHECK(!gh::ray_over(from, dir, {400, 200, 0}, 70, 0.06f, along, angle)); // (well beside it)
+        CHECK(!gh::ray_over(from, dir, {-400, 0, 0}, 70, 0.06f, along, angle));  // (behind the palm)
+        // Link on the boat: a ray at Link takes Link (checked first); at the boat's far end, the boat only
+        const Vec3 boat{0, 60, -400}, link{0, 55, -380};
+        const Vec3 atLink = normalize(link - from), atStern = normalize(Vec3{0, 60, -600} - from) ;
+        CHECK(gh::ray_over(from, atLink, link, 70, 0.06f, along, angle));
+        CHECK(gh::ray_over(from, atStern, boat, 220, 0.06f, along, angle));
+        const Vec3 atBow = normalize(Vec3{200, 60, -400} - from);
+        CHECK(!gh::ray_over(from, atBow, link, 70, 0.06f, along, angle) && gh::ray_over(from, atBow, boat, 220, 0.06f, along, angle));
+    }
+    // the grab distance (each hand's own), the throw motion as the bombs', the settings checked
+    {
+        CHECK(gh::throw_motion({2.5f, 0.3f, 0}, 2.2f, 1.0f) && !gh::throw_motion({0, 3.0f, 0}, 2.2f, 1.0f) &&
+              !gh::throw_motion({1.0f, 0, 0}, 2.2f, 1.0f));
+        gh::GodHandsConfig bad2;
+        bad2.reachMax[0] = NAN;
+        bad2.reachMax[1] = 500.0f;
+        bad2.holdDrop = -5.0f;
+        bad2.throwScale = 9.0f;
+        const gh::GodHandsConfig s2 = gh::sanitize(bad2);
+        CHECK(near(s2.reachMax[0], 60.0f) && near(s2.reachMax[1], 60.0f) && near(s2.holdDrop, 0.0f) && near(s2.throwScale, 2.0f));
+        vr::Config cf;
+        CHECK(vr::from_kv(cf, "vr.godHands.reachRight", "12") && near(vr::god_hands_config(cf).reachMax[1], 12.0f));
+        // a target along the palm's ray within the grab distance (vr_game.cpp: along <= reach), not past it
+        float along = 0, angle = 0;
+        CHECK(gh::ray_over({0, 0, 0}, {1, 0, 0}, {2000, 0, 0}, 70, 0.06f, along, angle) && along <= 25.0f * 100.0f);
+        CHECK(gh::ray_over({0, 0, 0}, {1, 0, 0}, {3000, 0, 0}, 70, 0.06f, along, angle) && !(along <= 25.0f * 100.0f));
+    }
+    // the finger's ray: along the controller's forward; cast only while pointing (the hand turned forward, not down at
+    // rest); a target counts when the ray covers it as seen from the eye, anywhere on it (a ray passing behind or in front
+    // of him in depth, but over him in view, selects him), within the grab distance
+    {
+        CHECK(near(gh::finger_dir(Quat{}), {0, 0, -1}));
+        // (2026-11-26, a player: "You have to angle your hand slightly down to highlight them") tilted down from the
+        // fist's line by rayPitch (30 by default): 60 is the PS VR2 controller's own pointer (its aim pose)
+        CHECK(near(gh::finger_dir(Quat{}, 30.0f), normalize(Vec3{0, -0.5f, -0.8660254f})));
+        CHECK(near(gh::finger_dir(Quat{}, 60.0f), normalize(Vec3{0, -0.8660254f, -0.5f})));
+        CHECK(near(gh::GodHandsConfig{}.rayPitch, 30.0f));
+        {
+            // the controller held level, pointing at Link 30 degrees below: the tilted ray points at him, the fist's
+            // line passes 30 degrees over
+            const Vec3 at = normalize(Vec3{0, -0.5f, -0.8660254f});
+            CHECK(dot(gh::finger_dir(Quat{}, gh::GodHandsConfig{}.rayPitch), at) > 0.9999f);
+            CHECK(dot(gh::finger_dir(Quat{}), at) < 0.87f);
+        }
+        // pointing reaches 65 degrees down now (the boat below the Free Roam Camera); straight down still isn't
+        CHECK(gh::pointing(normalize(Vec3{0, -std::sin(1.05f), -std::cos(1.05f)}), {0, 0, -1}));  // 60 degrees down
+        CHECK(!gh::pointing(normalize(Vec3{0, -std::sin(1.25f), -std::cos(1.25f)}), {0, 0, -1}));  // 72 degrees
+        // selection 10 degrees past the outline by default (the owner's settings, 2026-11-28; 5 and 3 before)
+        CHECK(std::fabs(gh::TargetingConfig{}.tolerance - 10.0f * 3.14159265f / 180.0f) < 1e-3f);
+        {
+            vr::Config def;
+            const gh::GodHandsConfig g = vr::god_hands_config(def);
+            CHECK(std::fabs(g.targeting.tolerance - gh::TargetingConfig{}.tolerance) < 1e-3f && near(g.rayPitch, 30.0f) &&
+                  near(g.slapSpeed, 0.5f) && near(g.slapAcross, 1.0f) && near(g.thrustSpeed, 0.8f) &&
+                  near(g.thrustForward, 0.72f) && near(g.throwScale, 1.96f) && near(g.reachMax[0], 60.0f) &&
+                  near(g.reachMax[1], 60.0f));
+            // format 37: settings still at an earlier default take the new ones; a value chosen stays; a format 37 file's stay
+            for (const char* slap : {"1.2", "0.75"})
+                for (const char* tol : {"3", "5"}) {
+                    const vr::Config m = vr::from_saved({{"vr.format", "36"}, {"vr.godHands.slapSpeed", slap},
+                        {"vr.godHands.targetTolerance", tol}, {"vr.godHands.reachLeft", "25"}, {"vr.godHands.reachRight", "25"},
+                        {"vr.godHands.throwScale", "1"}, {"vr.godHands.thrustSpeed", "1.1"}, {"vr.godHands.thrustForward", "0.8"}});
+                    CHECK(m.godHandsSlapSpeed == 0.5f && m.godHandsTargetTolerance == 10.0f && m.godHandsReachLeft == 60.0f &&
+                          m.godHandsReachRight == 60.0f && m.godHandsThrowScale == 1.96f && m.godHandsThrustSpeed == 0.8f &&
+                          m.godHandsThrustForward == 0.72f);
+                }
+            CHECK(vr::from_saved({{"vr.format", "36"}, {"vr.godHands.thrustSpeed", "1.6"}}).godHandsThrustSpeed == 0.8f);
+            CHECK(vr::from_saved({{"vr.format", "36"}, {"vr.godHands.slapSpeed", "0.9"}}).godHandsSlapSpeed == 0.9f);
+            CHECK(vr::from_saved({{"vr.format", "37"}, {"vr.godHands.slapSpeed", "0.75"}}).godHandsSlapSpeed == 0.75f);
+            vr::Config bad;
+            bad.godHandsRayPitch = 200, bad.godHandsSlapSpeed = std::nanf("");
+            const gh::GodHandsConfig b = vr::god_hands_config(bad);
+            CHECK(near(b.rayPitch, 60.0f) && near(b.slapSpeed, 0.5f));
+        }
+        const Vec3 headFwd{0, 0, -1};
+        CHECK(gh::pointing({0, 0, -1}, headFwd) && gh::pointing(normalize(Vec3{0.5f, -0.3f, -1}), headFwd));
+        CHECK(!gh::pointing({0, -1, 0}, headFwd));                  // (straight down at rest)
+        CHECK(!gh::pointing({0, 0, 1}, headFwd));                   // (backwards)
+        CHECK(!gh::pointing(normalize(Vec3{1, 0, 0.3f}), headFwd)); // (out to the side and back)
+        const Vec3 eye{0, 1.6f * 100, 0}, from{20, 130, -40};
+        const Vec3 link{0, 55, -600};
+        float along = 0;
+        // aimed at him from the hand: covered
+        CHECK(gh::ray_seen_over(eye, from, normalize(link - from), 2500, link, 58, along));
+        // aimed a little past him in depth but over him in view (behind him along the line of sight): still covered
+        const Vec3 behind = link + normalize(link - eye) * 300.0f;
+        CHECK(gh::ray_seen_over(eye, from, normalize(behind - from), 2500, link, 58, along));
+        // aimed well beside him: not; aimed at him past the grab distance: not
+        CHECK(!gh::ray_seen_over(eye, from, normalize(link + Vec3{400, 0, 0} - from), 2500, link, 58, along));
+        CHECK(!gh::ray_seen_over(eye, from, normalize(link - from), 200, link, 58, along));
+    }
+    // (the owner's targeting spec, 2026-11-25) the God Hands' targeting: rays only on a valid target, forgiving, easy to
+    // switch between nearby targets, each hand on its own, one target a hand. The geometry as the game has it: Link's
+    // collider as read in the headset's log (radius 30, height 104: his body half its height), the boat 220 units round
+    {
+        namespace gh = vr::god_hands;
+        using S = gh::TargetState;
+        const Vec3 eye{0, 160, 0}, from{20, 130, -40};
+        const float dt = 1.0f / 90.0f;
+        struct Thing { uint32_t id; Vec3 at; float radius; bool valid = true; };
+        // the candidates for a ray from the hand aimed at `aim`, as god_hands_boat builds them
+        auto cands = [&](Vec3 aim, const std::vector<Thing>& things, std::vector<gh::TargetCandidate>& out) {
+            out.clear();
+            const Vec3 dir = normalize(aim - from);
+            for (const Thing& t : things) {
+                gh::TargetCandidate c;
+                c.id = t.id;
+                float along = 0;
+                gh::ray_seen_over(eye, from, dir, 6000, t.at, t.radius, along, &c.seen, 50.0f);  // (god_hands_boat: 0.5 m out)
+                c.distance = length(t.at - eye);
+                c.valid = t.valid;
+                out.push_back(c);
+            }
+        };
+        auto frame = [&](gh::Targeter& t, Vec3 aim, const std::vector<Thing>& things, float secs = 1.0f / 90.0f) {
+            std::vector<gh::TargetCandidate> c;
+            for (float e = 0; e < secs - 1e-6f; e += dt) {
+                cands(aim, things, c);
+                t.step(c.data(), int(c.size()), t.choose(c.data(), int(c.size()), 0), dt, false);
+            }
+        };
+        for (const float far : {400.0f, 800.0f, 1500.0f}) {  // (near, middle and far in the Free Roam Camera's zoom)
+            const Vec3 ship{0, 160 - 0.35f * far, -0.94f * far};
+            const Vec3 boat = ship + Vec3{0, 60, 0}, link = ship + Vec3{0, 52, 30};
+            const Vec3 side = normalize(cross(link - eye, Vec3{0, 1, 0}));
+            const std::vector<Thing> onDeck = {{gh::kTargetLink, link, 52}, {gh::kTargetBoat, boat, 220}};
+            const Vec3 water = boat + side * (3.0f * far);  // (open water, well off both: the boat fills 30 degrees up close)
+            // 1. moving about with nothing to target: no ray, ever
+            {
+                gh::Targeter t;
+                for (int i = 0; i < 90; ++i) {
+                    frame(t, water + Vec3{float(i % 7) * 30.0f, float(i % 5) * 20.0f, 0}, onDeck);
+                    CHECK(t.state == S::Idle && !t.ray_shown() && t.fade == 0);
+                }
+            }
+            // 2-3. onto Link: locked at once (acquireTime 0), the ray growing in; 4, 16. off him onto the water: lost, the
+            // ray thinning out, then gone
+            {
+                gh::Targeter t;
+                frame(t, link, onDeck);
+                CHECK(t.state == S::Locked && t.id == gh::kTargetLink && t.ray_shown() && t.fade > 0 && t.fade < 1);
+                frame(t, link, onDeck, 0.1f);
+                CHECK(t.fade == 1);
+                frame(t, water, onDeck);
+                CHECK(t.state == S::Lost && t.ray_shown() && t.fade < 1);
+                frame(t, water, onDeck, 0.15f);
+                CHECK(t.state == S::Idle && t.id == 0 && !t.ray_shown());
+                frame(t, water, onDeck, 1.0f);
+                CHECK(t.state == S::Idle && !t.ray_shown());
+            }
+            // 5-7. Link on the deck: on him Link; on the boat beside him the boat at once; back on him Link at once; rapid
+            // back and forth follows each
+            {
+                gh::Targeter t;
+                const Vec3 hull = boat + side * 130.0f + Vec3{0, -20, 0};
+                frame(t, link, onDeck);
+                CHECK(t.id == gh::kTargetLink);
+                frame(t, hull, onDeck);
+                CHECK(t.state == S::Locked && t.id == gh::kTargetBoat);
+                frame(t, link, onDeck);
+                CHECK(t.state == S::Locked && t.id == gh::kTargetLink);
+                for (int i = 0; i < 20; ++i) {
+                    frame(t, i % 2 ? link : hull, onDeck);
+                    CHECK(t.id == (i % 2 ? gh::kTargetLink : gh::kTargetBoat));
+                }
+            }
+            // two things side by side (pots, 35 units round, 90 apart: the grabbables' size): on each one it at once;
+            // between them the one held is kept (no flicker); leaning towards the other a little, it switches after a
+            // short confirmation, not before
+            {
+                const Vec3 a = ship + side * -45.0f + Vec3{0, 20, 0}, b = ship + side * 45.0f + Vec3{0, 20, 0};  // (on the deck)
+                const std::vector<Thing> pots = {{0x10001000, a, 35}, {0x10002000, b, 35}};
+                gh::Targeter t;
+                frame(t, a, pots);
+                CHECK(t.id == 0x10001000);
+                frame(t, b, pots);
+                CHECK(t.state == S::Locked && t.id == 0x10002000);
+                frame(t, a, pots);
+                CHECK(t.id == 0x10001000);
+                const Vec3 mid = (a + b) * 0.5f;
+                frame(t, mid, pots, 0.5f);
+                CHECK(t.id == 0x10001000);  // (held in the gap between them)
+                // a slow sweep from a to b and back (2 units a frame): one switch each way, no flicker, and it comes past
+                // the middle (on the one being moved to), not before; held still between them it stays put
+                auto sweep = [&](Vec3 p0, Vec3 p1, uint32_t idFrom, uint32_t idTo) {
+                    int switches = 0;
+                    float at = -1;
+                    uint32_t last = t.id;
+                    const int steps = int(length(p1 - p0) / 2.0f);
+                    for (int i = 0; i <= steps; ++i) {
+                        const float k = float(i) / float(steps);
+                        frame(t, p0 + (p1 - p0) * k, pots);
+                        if (t.id != last) ++switches, at = k, last = t.id;
+                    }
+                    CHECK(switches == 1 && t.id == idTo && at > 0.5f && at < 0.9f);
+                    (void)idFrom;
+                };
+                frame(t, a, pots, 0.2f);
+                sweep(a, b, 0x10001000, 0x10002000);
+                sweep(b, a, 0x10002000, 0x10001000);
+            }
+            // forgiving: just past Link's body (no other candidate), from idle he is taken within the tolerance; once
+            // held he is kept a little further
+            {
+                const std::vector<Thing> alone = {{gh::kTargetLink, link, 52}};
+                std::vector<gh::TargetCandidate> c;
+                gh::Targeter idle;
+                float near = 0;  // (how far out from him the ray first misses his outline as seen, in his radius)
+                for (float k = 1.0f; k < 6.0f; k += 0.02f) {
+                    cands(link + side * (52.0f * k), alone, c);
+                    if (c[0].seen.angle > c[0].seen.outline) { near = k; break; }
+                }
+                CHECK(near > 0);
+                frame(idle, link + side * (52.0f * (near + 0.05f)), alone);
+                CHECK(idle.id == gh::kTargetLink);  // (outside his outline, inside the tolerance)
+                // (the headset, 2026-11-25: "too hard to select link ... took too many pointing attempts") the same near
+                // miss with the boat under him (the ray on its hull): Link, from idle and from the boat locked
+                gh::Targeter fresh;
+                frame(fresh, link + side * (52.0f * (near + 0.05f)), onDeck);
+                CHECK(fresh.state == S::Locked && fresh.id == gh::kTargetLink);
+                gh::Targeter onBoat;
+                frame(onBoat, boat + side * 130.0f + Vec3{0, -20, 0}, onDeck);
+                CHECK(onBoat.id == gh::kTargetBoat);
+                frame(onBoat, link + side * (52.0f * (near + 0.05f)), onDeck);
+                CHECK(onBoat.state == S::Locked && onBoat.id == gh::kTargetLink);
+                // (2026-11-26, "its hard to alternate between selecting link and the boat") the band past his outline
+                // grows with him: a ray 1.4 of his outline from his centre, on the boat, is Link from idle and from the
+                // boat locked, at every zoom; back on the hull beside him the boat at once; and back and forth each time
+                {
+                    float k14 = 0;  // (the aim whose least angle to him is 1.4 of his outline)
+                    for (float k = 1.0f; k < 8.0f; k += 0.01f) {
+                        cands(link + side * (52.0f * k), onDeck, c);
+                        if (c[0].seen.angle >= 1.4f * c[0].seen.outline) { k14 = k; break; }
+                    }
+                    CHECK(k14 > 0);
+                    const Vec3 nearLink = link + side * (52.0f * k14), hull = boat + side * 130.0f + Vec3{0, -20, 0};
+                    gh::Targeter a;
+                    frame(a, nearLink, onDeck);
+                    CHECK(a.state == S::Locked && a.id == gh::kTargetLink);
+                    gh::Targeter b;
+                    frame(b, hull, onDeck);
+                    CHECK(b.id == gh::kTargetBoat);
+                    for (int i = 0; i < 10; ++i) {
+                        frame(b, i % 2 ? hull : nearLink, onDeck);
+                        CHECK(b.state == S::Locked && b.id == (i % 2 ? gh::kTargetBoat : gh::kTargetLink));
+                    }
+                }
+            }
+            // 9. the world in the way: a target not valid is never taken; the locked one turning invalid is let go (the
+            // boat behind it taken, or lost)
+            {
+                std::vector<Thing> hidden = onDeck;
+                hidden[0].valid = false;
+                gh::Targeter t;
+                frame(t, link, hidden);
+                CHECK(t.id == gh::kTargetBoat);  // (Link behind the world: the boat round him)
+                gh::Targeter u;
+                frame(u, link, onDeck);
+                CHECK(u.id == gh::kTargetLink);
+                frame(u, link, hidden);
+                CHECK(u.id == gh::kTargetBoat && u.state == S::Locked);
+                hidden[1].valid = false;
+                frame(u, link, hidden);
+                CHECK(u.state == S::Lost);
+            }
+            // a thing gone (destroyed or unloaded): no stale target, lost and then idle
+            {
+                std::vector<Thing> pot = {{0x10003000, ship + Vec3{0, 20, 0}, 35}};
+                gh::Targeter t;
+                frame(t, pot[0].at, pot);
+                CHECK(t.id == 0x10003000);
+                frame(t, pot[0].at, {}, 0.2f);
+                CHECK(t.state == S::Idle && t.id == 0 && !t.ray_shown());
+            }
+            // 11-12, 7. both hands: each its own; both on Link, the one already on him keeps him and the other takes its
+            // next best (the boat round him); a hand holding him (interacting: no ray) keeps the other off him
+            {
+                gh::Targeter t[2];
+                std::vector<gh::TargetCandidate> c0, c1;
+                auto both = [&](Vec3 aim0, Vec3 aim1, bool hold0 = false) {
+                    cands(aim0, onDeck, c0);
+                    cands(aim1, onDeck, c1);
+                    const gh::TargetCandidate* cp[2] = {c0.data(), c1.data()};
+                    const int n[2] = {int(c0.size()), int(c1.size())};
+                    const uint32_t ex[2] = {0, hold0 ? gh::kTargetLink : 0u};
+                    int best[2];
+                    gh::choose_both(t, cp, n, ex, best);
+                    t[0].step(c0.data(), n[0], best[0], dt, hold0, gh::kTargetLink);
+                    t[1].step(c1.data(), n[1], best[1], dt, false);
+                };
+                both(link, water);
+                CHECK(t[0].id == gh::kTargetLink && t[1].state == S::Idle);
+                both(link, link);
+                CHECK(t[0].id == gh::kTargetLink && t[1].id == gh::kTargetBoat);
+                const Vec3 hull = boat + side * 130.0f + Vec3{0, -20, 0};
+                both(hull, link);  // (the left onto the boat: the right, freed, takes Link)
+                both(hull, link);
+                CHECK(t[0].id == gh::kTargetBoat && t[1].id == gh::kTargetLink);
+                gh::Targeter t2[2];
+                t[0] = t2[0], t[1] = t2[1];
+                both(link, link, true);  // (the left holds Link)
+                CHECK(t[0].state == S::Interacting && !t[0].ray_shown() && t[1].id == gh::kTargetBoat);
+            }
+            // an acquisition time set: the ray waits for it (acquiring, no ray), then locks
+            {
+                gh::Targeter t;
+                t.cfg.acquireTime = 0.1f;
+                frame(t, link, onDeck);
+                CHECK(t.state == S::Acquiring && !t.ray_shown());
+                frame(t, link, onDeck, 0.12f);
+                CHECK(t.state == S::Locked && t.ray_shown());
+            }
+        }
+        // the settings sanitized
+        gh::TargetingConfig k;
+        k.tolerance = -1, k.keep = 9, k.switchTime = std::nanf("");
+        k = gh::sanitize(k);
+        CHECK(k.tolerance == 0 && k.keep == 1.6f && k.switchTime == gh::TargetingConfig{}.switchTime);
+    }
+    // his actual hitbox: a ray through his body collider (a vertical cylinder from its base) within the grab distance;
+    // past its top, beside it, behind the palm or beyond the distance not; the collider believed only within sane sizes
+    {
+        float along = 0;
+        const Vec3 base{0, 0, -1000};
+        CHECK(gh::ray_cylinder({0, 60, 0}, {0, 0, -1}, base, 35, 125, 0, 2500, along) && near(along, 965.0f, 0.5f));
+        CHECK(!gh::ray_cylinder({0, 60, 0}, {0, 0, -1}, base, 35, 125, 0, 500, along));          // beyond the distance
+        CHECK(!gh::ray_cylinder({0, 200, 0}, {0, 0, -1}, base, 35, 125, 0, 2500, along));        // over his head
+        CHECK(gh::ray_cylinder({0, 140, 0}, {0, 0, -1}, base, 35, 125, 20, 2500, along));        // (just over: the margin)
+        CHECK(!gh::ray_cylinder({60, 60, 0}, {0, 0, -1}, base, 35, 125, 0, 2500, along));        // beside him
+        CHECK(!gh::ray_cylinder({0, 60, 0}, {0, 0, 1}, base, 35, 125, 0, 2500, along));          // behind the palm
+        CHECK(gh::ray_cylinder({0, 300, -1000}, {0, -1, 0}, base, 35, 125, 0, 2500, along) && near(along, 175.0f, 0.5f));  // from above
+        const Vec3 d = normalize(Vec3{0, -0.2f, -1});  // a ray downward onto him from higher up
+        CHECK(gh::ray_cylinder({0, 250, 0}, d, base, 35, 125, 10, 2500, along));
+        CHECK(gh::sane_cylinder(base, 35, 125) && !gh::sane_cylinder(base, 0, 125) && !gh::sane_cylinder(base, 35, 5000) &&
+              !gh::sane_cylinder({NAN, 0, 0}, 35, 125));
+        // his tilt with the hand: at most kMaxTilt each way, none for a bad angle
+        CHECK(near(gh::clamp_tilt(2.0f), gh::kMaxTilt) && near(gh::clamp_tilt(-2.0f), -gh::kMaxTilt) && near(gh::clamp_tilt(0.2f), 0.2f) &&
+              gh::clamp_tilt(NAN) == 0.0f);
+        // the hold's distance out from the hand: checked
+        gh::GodHandsConfig h;
+        h.holdOut = 900.0f;
+        CHECK(near(gh::sanitize(h).holdOut, 400.0f) && near(gh::GodHandsConfig{}.holdOut, 150.0f));
+    }
+    // the pull's arc: up at once from where he was (no instant lift: a small first step), back down to the hand at the end
+    {
+        gh::DrawIn d;
+        const Vec3 from{0, 0, -500}, palm{0, 0, -50};
+        d.start(from, 0.5f, 150.0f);
+        const Vec3 first = d.step(palm, 1.0f / 90);
+        CHECK(first.y > 0.0f && length(first - from) < 20.0f);  // rising, no jump
+        float highest = 0;
+        Vec3 p = first;
+        for (int i = 0; i < 60; ++i) p = d.step(palm, 1.0f / 90), highest = std::max(highest, p.y);
+        CHECK(near(highest, 150.0f, 2.0f) && d.arrived() && near(p, palm, 1e-3f));  // its top 150 up, ending at the hand
+    }
+    // a character captured, held and released: God Mode kept until his landing is confirmed (never at the release, in
+    // the air, or at a single touch); water a landing of its own; a bounce back into the air; the boat moving under him
+    {
+        using GS = gh::GodState;
+        const float st = 1.0f / 30;
+        gh::LandingFacts air, deck, deckMoving, ground, water, bounce;
+        air.vy = -8;
+        deck.onBoat = true;
+        deckMoving.onBoat = true, deckMoving.moved = 3.0f;  // (the boat's own move taken off: he still settles)
+        ground.onGround = true;
+        water.inWater = true, water.vy = -3, water.moved = 20;  // (the waves move him: water doesn't wait for stillness)
+        bounce.onGround = true, bounce.vy = 6;
+        auto run = [&](gh::CaptureLifecycle& l, const gh::LandingFacts& f, int steps) {
+            for (int i = 0; i < steps; ++i) l.step(f, st);
+        };
+        for (const gh::LandingFacts* land : {&deck, &deckMoving, &ground, &water}) {
+            gh::CaptureLifecycle l;
+            CHECK(l.may_exit());
+            l.target(true);
+            CHECK(l.state == GS::Targeting && l.may_exit());
+            CHECK(l.capture() && l.state == GS::Captured && !l.may_exit());
+            CHECK(!l.capture());  // (one capture at a time: both hands can't take him)
+            l.pulling();
+            CHECK(l.state == GS::Pulling && !l.may_exit());
+            l.arrived();
+            CHECK(l.state == GS::Holding && !l.may_exit());
+            CHECK(l.release() && l.state == GS::Releasing && !l.may_exit());
+            CHECK(!l.release());  // (no double release)
+            run(l, air, 40);      // in the air over a second: God Mode kept
+            CHECK(l.state == GS::Falling && !l.may_exit() && l.airborne());
+            l.step(*land, st);    // the first touch: landing, not landed
+            CHECK(l.state == GS::Landing && !l.may_exit());
+            run(l, *land, land->inWater ? 3 : 7);
+            CHECK(l.state == GS::Landed && l.may_exit());  // settled over several steps
+            l.step(*land, st);
+            CHECK(l.state == GS::Exiting);
+            l.step(*land, st);
+            CHECK(l.state == GS::Idle && l.may_exit() && !l.busy());
+        }
+        {   // a bounce: touching, then in the air again, then settling
+            gh::CaptureLifecycle l;
+            l.capture(), l.arrived(), l.release();
+            run(l, air, 5);
+            l.step(ground, st);
+            run(l, bounce, 3);  // (touching but not still: not settling)
+            CHECK(l.state == GS::Landing && l.contact == 0);
+            l.step(air, st);
+            CHECK(l.state == GS::Falling && !l.may_exit());
+            run(l, ground, 8);  // (the first touch, then 7 more steady steps)
+            CHECK(l.state == GS::Landed);
+        }
+        {   // released while still being pulled: the same landing
+            gh::CaptureLifecycle l;
+            l.capture(), l.pulling();
+            CHECK(l.release() && l.state == GS::Releasing);
+        }
+        {   // falling too long, or out of the world: recovery asked once (put back over the boat), still falling
+            gh::CaptureLifecycle l;
+            l.capture(), l.arrived(), l.release();
+            run(l, air, int(gh::CaptureLifecycle::kFallTimeout * 30) + 5);
+            CHECK(l.recover && l.state == GS::Falling && !l.may_exit());
+            gh::CaptureLifecycle w;
+            w.capture(), w.arrived(), w.release();
+            gh::LandingFacts lost = air;
+            lost.belowWorld = true;
+            run(w, lost, 2);
+            CHECK(w.recover && w.state == GS::Falling);
+        }
+        {   // touching without ever settling (a slide on a slope): landed after kLandTimeout while still in contact
+            gh::CaptureLifecycle l;
+            l.capture(), l.arrived(), l.release();
+            run(l, air, 2);
+            gh::LandingFacts slide = ground;
+            slide.moved = 12;
+            run(l, slide, int(gh::CaptureLifecycle::kLandTimeout * 30) + 3);
+            CHECK(l.state == GS::Landed || l.state == GS::Exiting || l.state == GS::Idle);
+        }
+        // the pull's time: the shortest for a near one, longer for a far one, at most kPullMax
+        CHECK(near(gh::pull_duration(50), gh::DrawIn::kDrawIn) && gh::pull_duration(1500) > 0.7f &&
+              near(gh::pull_duration(10000), gh::kPullMax) && near(gh::pull_duration(NAN), gh::DrawIn::kDrawIn));
+        gh::DrawIn far;
+        far.start({0, 0, -2000}, gh::pull_duration(2000));
+        int frames = 0;
+        while (!far.arrived() && frames < 1000) far.step({0, 0, 0}, 1.0f / 90), ++frames;
+        CHECK(frames >= 85 && frames <= 92);  // (about a second at 90 fps: seen travelling)
+    }
+    // the God Hand's index fingertip (the tablet's touch while they're shown): ahead of the controller, out past a normal
+    // hand's reach, on the thumb's side of each hand (the left hand's thumb up: its index above the middle of the hand),
+    // and moving with the controller
+    {
+        gh::GodHandsConfig c;
+        for (int side : {-1, 1}) {
+            const Pose grip{Quat{}, {0, 1.2f, -0.3f}};
+            const Vec3 tip = gh::index_tip(grip, side, c);
+            const Vec3 d = tip - grip.position;
+            CHECK(d.z < -0.08f && length(d) > 0.1f && length(d) < 0.3f);  // ahead (-Z), 10-30 cm out
+            CHECK(d.y > 0.0f);                                              // (the thumb's side: up)
+            const Pose moved{axis_angle({0, 1, 0}, 0.7f), {0.4f, 1.0f, -0.2f}};
+            CHECK(near(gh::index_tip(moved, side, c) - moved.position, rotate(moved.orientation, d), 1e-4f));
+        }
+        // the glow ray's parts of the laser picture sit apart from the red laser's, inside it
+        CHECK(vr::kGlowBeamRect.x >= vr::kLaserInvalidRect.x + vr::kLaserInvalidRect.w &&
+              vr::kGlowInvalidRect.x + vr::kGlowInvalidRect.w <= int(vr::kLaserWidth) && vr::kGlowWidthMetres > vr::kLaserWidthMetres);
+    }
+    // Link drawn into the palm while held: from where he was taken to the palm in 0.3 s, eased (no jump at either end),
+    // then kept at the palm as it moves
+    {
+        gh::DrawIn d;
+        const Vec3 from{0, 0, -300}, palm{10, 20, -50};
+        d.start(from);
+        CHECK(!d.arrived());
+        const Vec3 first = d.step(palm, 1.0f / 90);
+        CHECK(length(first - from) < 2.0f && length(first - from) > 0.0f);  // (eased: a small first move)
+        Vec3 p = first;
+        float before = length(first - from);
+        for (int i = 0; i < 26; ++i) {
+            p = d.step(palm, 1.0f / 90);
+            CHECK(length(p - from) >= before - 1e-3f);  // (always on its way)
+            before = length(p - from);
+        }
+        CHECK(d.arrived() && near(p, palm, 1e-3f));
+        const Vec3 moved{40, 0, -60};
+        CHECK(near(d.step(moved, 1.0f / 90), moved, 1e-4f));  // (arrived: follows the palm exactly)
+        gh::DrawIn z;
+        z.start(from);
+        CHECK(near(z.step(palm, -1.0f), from, 1e-5f) && !z.arrived());  // (a bad dt: no move)
+    }
+    // on and off with both grips together (off to start: no hands on entering the Free Roam Camera)
+    {
+        const float dt = 1.0f / 90;
+        gh::Toggle t;
+        CHECK(!t.on);
+        auto step = [&](bool l, bool r, bool allowed = true) {
+            const bool g[2] = {l, r};
+            return t.update(g, dt, allowed);
+        };
+        // one grip alone (a God Hand's grab, the boat's D-pad): never, however long
+        for (int i = 0; i < 90; ++i) CHECK(!step(true, false));
+        // the other grip pressed a second later: not together, no
+        for (int i = 0; i < 30; ++i) CHECK(!step(true, true));
+        CHECK(!t.on);
+        step(false, false);
+        // both at once: on; held on: nothing more; let go and both again: off
+        CHECK(step(true, true) && t.on);
+        for (int i = 0; i < 60; ++i) CHECK(!step(true, true));
+        step(false, false);
+        CHECK(step(true, true) && !t.on);
+        step(false, false);
+        // the right a moment (0.2 s) after the left: together, on
+        int toggles = 0;
+        for (int i = 0; i < 18; ++i) toggles += step(true, false);
+        toggles += step(true, true);
+        CHECK(toggles == 1 && t.on);
+        step(false, false);
+        // 0.3 s apart: not together
+        for (int i = 0; i < 27; ++i) step(false, true);
+        CHECK(!step(true, true) && t.on);
+        step(false, false);
+        // not allowed (a menu): no toggle, and both still held as it's allowed again: none until let go
+        CHECK(!step(true, true, false) && t.on);
+        CHECK(!step(true, true) && t.on);
+        step(false, false);
+        CHECK(step(true, true) && !t.on);
+        step(false, false);
+        // entering the Free Roam Camera: off; with both grips held as it is entered, none until they are let go
+        step(true, true);
+        CHECK(t.on);
+        t.reset();
+        CHECK(!t.on && !step(true, true));
+        step(false, false);
+        CHECK(step(true, true) && t.on);
+    }
+    // settings
+    gh::GodHandsConfig bad;
+    bad.opacity = 5;
+    bad.scale = NAN;
+    const gh::GodHandsConfig s = gh::sanitize(bad);
+    CHECK(near(s.opacity, 0.9f) && near(s.scale, 1.3f) && s.enabled);
+    // simplification of a finely divided cube (a stand-in for Link's hand): fewer triangles, all facing out, no
+    // degenerate ones, the shape kept
+    std::vector<std::array<double, 3>> pts;
+    std::vector<std::array<uint32_t, 3>> tris;
+    const int n = 8;
+    auto face = [&](int axis, double sign) {
+        const uint32_t base = uint32_t(pts.size());
+        for (int i = 0; i <= n; ++i)
+            for (int j = 0; j <= n; ++j) {
+                std::array<double, 3> q{};
+                const double u = -5 + 10.0 * i / n, v = -5 + 10.0 * j / n;
+                q[axis] = 5 * sign, q[(axis + 1) % 3] = u, q[(axis + 2) % 3] = v;
+                pts.push_back(q);
+            }
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                const uint32_t a = base + i * (n + 1) + j, b = a + (n + 1), c = b + 1, d = a + 1;
+                if (sign > 0) tris.push_back({a, b, c}), tris.push_back({a, c, d});
+                else tris.push_back({a, c, b}), tris.push_back({a, d, c});
+            }
+    };
+    for (int axis = 0; axis < 3; ++axis) face(axis, 1), face(axis, -1);
+    const gh::Mesh m = gh::simplify(pts, tris, 2.6f);
+    CHECK(!m.tris.empty() && m.tris.size() < tris.size() && m.p.size() < pts.size() && m.n.size() == m.p.size());
+    int inward = 0, degenerate = 0;
+    for (const auto& t : m.tris) {
+        const Vec3 w = cross(m.p[t[1]] - m.p[t[0]], m.p[t[2]] - m.p[t[0]]);
+        if (length(w) < 1e-6f) ++degenerate;
+        else if (dot(w, (m.p[t[0]] + m.p[t[1]] + m.p[t[2]]) * (1.0f / 3)) <= 0) ++inward;
+    }
+    CHECK(inward == 0 && degenerate == 0);
+    float far = 0;
+    for (const Vec3& v : m.p) far = std::max(far, length(v));
+    CHECK(far > 4.0f && far < 9.0f);  // still about the cube's size (smoothed, not collapsed)
+    for (size_t i = 0; i < m.p.size(); ++i) CHECK(dot(m.n[i], m.p[i]) > 0);  // smooth normals point out
+    // mirrored: still facing out
+    const gh::Mesh r = gh::mirror_y(m);
+    inward = 0;
+    for (const auto& t : r.tris)
+        if (dot(cross(r.p[t[1]] - r.p[t[0]], r.p[t[2]] - r.p[t[0]]), r.p[t[0]] + r.p[t[1]] + r.p[t[2]]) <= 0) ++inward;
+    CHECK(inward == 0 && r.p.size() == m.p.size());
+    // the hands on the controllers: fingers forward (-Z), thumb up (+Y), palm towards the handle (+X left, -X right:
+    // inward, the headset 2026-11-22); the model's left hand has its fingers on +X, its palm facing +Z, its thumb on +Y
+    // (the right, mirrored: on -Y)
+    for (int side : {-1, 1}) {
+        const Quat q = gh::model_to_grip(side);
+        CHECK(near(rotate(q, {1, 0, 0}), {0, 0, -1}, 1e-5f));                          // fingers
+        CHECK(near(rotate(q, {0, 0, 1}), {side < 0 ? 1.0f : -1.0f, 0, 0}, 1e-5f));     // palm: inward
+        CHECK(near(rotate(q, {0, side < 0 ? 1.0f : -1.0f, 0}), {0, 1, 0}, 1e-5f));     // thumb
+        CHECK(near(length(Vec3{q.x, q.y, q.z}) * length(Vec3{q.x, q.y, q.z}) + q.w * q.w, 1.0f, 1e-5f));
+        // the palm's centre at the controller's grip, whatever its turn
+        const Pose grip{normalize(axis_angle(normalize(Vec3{0.2f, 1, 0.3f}), 1.1f)), {0.3f, 1.2f, -0.4f}};
+        gh::GodHandsConfig c;
+        const Pose hp = gh::hand_pose(grip, side, c);
+        const Vec3 palm{gh::kPalmCentre.x, side < 0 ? gh::kPalmCentre.y : -gh::kPalmCentre.y, gh::kPalmCentre.z};
+        CHECK(near(transform(Pose{hp.orientation, hp.position}, palm * gh::model_scale(c)), grip.position, 1e-5f));
+        // camera independence by construction: the pose is the controller's alone (nothing else is an input)
+    }
+    // reaching the world as seen: the boat 600 units ahead, 150 across; the hand 50 units (half a metre) from the eye
+    {
+        const Vec3 eye{0, 0, 0}, boat{0, 0, -600};
+        CHECK(gh::over(eye, {0, 0, -50}, boat, 150, 0));                 // straight at it
+        CHECK(gh::over(eye, {10, 0, -50}, boat, 150, 0));                // on its side, still over it as seen
+        CHECK(!gh::over(eye, {30, 0, -50}, boat, 150, 0));               // well beside it
+        CHECK(gh::over(eye, {30, 0, -50}, boat, 150, 0.4f));             // with a generous margin
+        // a swing across it, fast enough: a push; too slow, or beside it: none
+        CHECK(gh::swept_through(eye, {-20, 0, -50}, {20, 0, -50}, boat, 150, 1.5f, 0.8f));
+        CHECK(!gh::swept_through(eye, {-20, 0, -50}, {20, 0, -50}, boat, 150, 0.3f, 0.8f));
+        CHECK(!gh::swept_through(eye, {-20, 20, -50}, {20, 20, -50}, boat, 150, 1.5f, 0.8f));
+        // (the headset, 2026-11-25: reaching out to point at the boat swept the open hand across it as seen and pushed it
+        // at 2500 units/s in the frame its ray locked on: neither it nor Link on it could be taken) a hand pointing, or
+        // with its ray on a target, never slaps; nor the GamePad's hand or one in its zones; a free open hand does
+        // (2026-11-26, a player: "slapping the boat around is too hard now": that refused nearly every slap, an open
+        // hand swung at the boat facing forward) told by the motion instead: a swing sideways, down or up slaps, pointing
+        // or not; a reach forward doesn't; never the GamePad's hand or one in its zones
+        {
+            const gh::GodHandsConfig g;
+            const Vec3 fwd{0, 0, -1};
+            CHECK(gh::slap_swing({2.0f, 0, -0.3f}, fwd, g.slapSpeed, g.slapAcross).swing);   // sideways
+            CHECK(gh::slap_swing({0, -1.8f, -0.5f}, fwd, g.slapSpeed, g.slapAcross).swing);  // a swat down
+            CHECK(!gh::slap_swing({0.3f, 0.2f, -1.5f}, fwd, g.slapSpeed, g.slapAcross).swing);  // a reach forward to point
+            // (a reach out from the chest, rising to eye level as it goes: forward more than up)
+            CHECK(!gh::slap_swing({0.1f, 0.9f, -1.4f}, fwd, g.slapSpeed, g.slapAcross).swing);
+            CHECK(!gh::slap_swing({0.4f, 0, 0}, fwd, g.slapSpeed, g.slapAcross).swing);  // sideways, too slow
+            // (2026-11-26: the log's refused slaps, now slaps; its reach, mostly forward, still none)
+            CHECK(gh::slap_swing({0.78f, 0, -0.31f}, fwd, g.slapSpeed, g.slapAcross).swing);
+            CHECK(gh::slap_swing({0.93f, 0, -0.14f}, fwd, g.slapSpeed, g.slapAcross).swing);
+            CHECK(!gh::slap_swing({0.41f, 0, -0.95f}, fwd, g.slapSpeed, g.slapAcross).swing);
+            // (the head turned: forward is where it faces)
+            CHECK(!gh::slap_swing({1.5f, 0, 0}, {1, 0, 0}, g.slapSpeed, g.slapAcross).swing);
+            CHECK(gh::slap_swing({0, 0, 2.0f}, {1, 0, 0}, g.slapSpeed, g.slapAcross).swing);
+            const gh::SlapSwing sw = gh::slap_swing({2.0f, 0, -1.0f}, fwd, 1.2f, 1.0f);
+            CHECK(near(sw.across, 2.0f) && near(sw.out, 1.0f));
+        }
+        // (2026-11-26, the owner: "in and out motion (reference sword thrusting) with god hands should push the boat
+        // forward") a thrust: fast and mostly forward from the head; a calm reach out to point isn't; never back
+        {
+            const gh::GodHandsConfig g;
+            const Vec3 fwd{0, 0, -1};
+            CHECK(gh::thrust_push({0.1f, 0.2f, -2.0f}, fwd, g.thrustSpeed, g.thrustForward).thrust);
+            CHECK(!gh::thrust_push({0.1f, 0.2f, -0.7f}, fwd, g.thrustSpeed, g.thrustForward).thrust);  // a reach's speed
+            // (the log's refused thrusts at 1.15 and 1.16 forward, thrusts since 2026-11-26; 0.82 and a forward hand at 0.95
+            // of 1.03 too since 2026-11-28, the owner's settings)
+            CHECK(gh::thrust_push({0.41f, 0, -0.95f}, fwd, g.thrustSpeed, g.thrustForward).thrust);
+            CHECK(gh::thrust_push({0.1f, 0.2f, -1.15f}, fwd, g.thrustSpeed, g.thrustForward).thrust);
+            CHECK(gh::thrust_push({0.3f, 0.2f, -0.82f}, fwd, g.thrustSpeed, g.thrustForward).thrust);
+            CHECK(!gh::thrust_push({0.0f, 0.0f, 2.0f}, fwd, g.thrustSpeed, g.thrustForward).thrust);   // pulled back
+            CHECK(!gh::thrust_push({1.8f, 0.0f, -1.8f}, fwd, g.thrustSpeed, g.thrustForward).thrust);  // half sideways
+            CHECK(!gh::thrust_push({0.0f, -2.0f, -1.7f}, fwd, g.thrustSpeed, g.thrustForward).thrust); // a chop down
+            CHECK(gh::thrust_push({2.0f, 0, 0}, {1, 0, 0}, g.thrustSpeed, g.thrustForward).thrust);    // the head turned
+            const gh::ThrustPush tp = gh::thrust_push({0, 0, -2.0f}, fwd, 1.6f, 0.8f);
+            CHECK(near(tp.forward, 2.0f) && near(tp.total, 2.0f));
+            // a thrust and a slap are told apart: the same forward push isn't a slap, a sideways swing isn't a thrust
+            CHECK(!gh::slap_swing({0.1f, 0.2f, -2.0f}, fwd, g.slapSpeed, g.slapAcross).swing);
+            CHECK(!gh::thrust_push({2.0f, 0, -0.3f}, fwd, g.thrustSpeed, g.thrustForward).thrust);
+            gh::GodHandsConfig bad;
+            bad.thrustSpeed = 99, bad.thrustForward = std::nanf("");
+            const gh::GodHandsConfig sb = gh::sanitize(bad);
+            CHECK(near(sb.thrustSpeed, 4.0f) && near(sb.thrustForward, 0.72f));
+            vr::Config cfg;
+            CHECK(vr::from_kv(cfg, "vr.godHands.thrustSpeed", "2.2") && near(vr::god_hands_config(cfg).thrustSpeed, 2.2f));
+        }
+        CHECK(gh::slap_allowed(true, false, false));
+        CHECK(!gh::slap_allowed(false, false, false));  // not a swing (a reach, or too slow)
+        CHECK(!gh::slap_allowed(true, true, false));    // holding the GamePad
+        CHECK(!gh::slap_allowed(true, false, true));    // in the GamePad's grab zones
+        // (the headset, 2026-11-25: "holding grip when link or the boat is selected doesn't pull them into your hand") a
+        // grip pressed and held takes the target its ray locks onto later; one held from before (the hands' toggle) or
+        // used already doesn't, until it is let go and pressed again
+        {
+            gh::HeldGrip g;
+            g.step(true, false);          // held from the toggle: no press seen
+            CHECK(!g.takes());
+            g.step(false, false);         // let go
+            g.step(true, true);           // pressed
+            CHECK(g.takes());
+            g.step(true, false);          // still held, the ray not on anything yet
+            CHECK(g.takes());
+            g.use();                      // it took Link
+            g.step(true, false);
+            CHECK(!g.takes());            // the same grip takes nothing more
+            g.step(false, false);
+            CHECK(!g.takes());
+        }
+        // the push's speed scales with the distance (12 times further than the hand: 12 times the speed), capped
+        const Vec3 v = gh::seen_velocity({100, 0, 0}, 50, 600, 5000);
+        CHECK(near(v, {1200, 0, 0}, 1e-2f));
+        CHECK(near(length(gh::seen_velocity({1000, 0, 0}, 50, 600, 5000)), 5000.0f, 1e-1f));
+    }
+    // a grab: taken, it stays under the hand as seen; moving the hand across moves it across at its distance; pushing
+    // the hand away moves it further; turning the hand turns it; lifted at most kLift; never into the water
+    {
+        gh::WorldGrab g;
+        const Vec3 eye{0, 0, 0}, hand{0, -10, -50}, boat{0, -120, -600};
+        g.take(1, eye, hand, boat, 0.3f, 1.0f);
+        Vec3 c;
+        float yaw;
+        g.place(eye, hand, 1.0f, c, yaw);
+        CHECK(near(c, boat, 1e-2f) && near(yaw, 0.3f));                      // unmoved hand: unmoved boat
+        g.place(eye, hand + Vec3{5, 0, 0}, 1.0f, c, yaw);
+        CHECK(c.x > 40 && near(c.y, boat.y, 1.0f));                          // across with the hand, as seen
+        // still under it as seen, across (its height is kept at the water's, which moves it a little off the line)
+        CHECK(std::fabs(std::atan2(c.x - g.offset.x, -(c.z - g.offset.z)) - std::atan2(5.0f, 50.0f)) < 1e-3f);
+        g.place(eye, hand * 1.1f, 1.0f, c, yaw);
+        CHECK(length(c - eye) > length(boat - eye) * 1.2f);                  // pushed away: further
+        g.place(eye, hand * 0.9f, 1.0f, c, yaw);
+        CHECK(length(c - eye) < length(boat - eye) * 0.85f);                 // pulled in: nearer
+        g.place(eye, hand, 1.5f, c, yaw);
+        CHECK(near(yaw, 0.8f, 1e-4f));                                       // turned with the hand
+        g.place(eye, hand + Vec3{0, 15, 0}, 1.0f, c, yaw);
+        CHECK(c.y > boat.y + 50 && c.y < boat.y + gh::WorldGrab::kLift);   // lifted with the hand
+        g.place(eye, hand + Vec3{0, 60, 0}, 1.0f, c, yaw);
+        CHECK(near(c.y, boat.y + gh::WorldGrab::kLift, 1e-2f));              // at most kLift
+        g.place(eye, hand + Vec3{0, -20, 0}, 1.0f, c, yaw);
+        CHECK(near(c.y, boat.y, 1e-2f));                                     // not below the water
+        // without a floor (Link): anywhere, under the hand as seen
+        gh::WorldGrab l;
+        l.take(0, eye, hand, boat, 0, 0);
+        l.floor = false;
+        l.place(eye, hand + Vec3{0, 60, 0}, 0, c, yaw);
+        CHECK(c.y > boat.y + gh::WorldGrab::kLift);
+        l.place(eye, hand + Vec3{0, -20, 0}, 0, c, yaw);
+        CHECK(c.y < boat.y - 50);
+    }
+    // objects (stage 5): only the whitelist (bombs, pots, rocks, barrels); a thrown one's flight rises, falls and stops
+    // at the height it was picked up from (never left in the air)
+    {
+        CHECK(gh::grabbable(0x1C8) && std::string(gh::grabbable(0x1C8)->name) == "barrel");
+        CHECK(gh::grabbable(0x126) && gh::grabbable(0x1C5) && gh::grabbable(0x1C6) && gh::grabbable(0x1C7));
+        CHECK(!gh::grabbable(0x1CF) && !gh::grabbable(0));  // (a Bokoblin, nothing: not taken)
+        gh::Flight f;
+        f.start({0, 100, 0}, {300, 400, 0}, 100);
+        float top = 0;
+        int steps = 0;
+        while (f.active && steps < 1000) top = std::max(top, f.step(1.0f / 90).y), ++steps;
+        CHECK(!f.active && steps < 1000 && near(f.pos.y, 100.0f) && top > 190 && f.pos.x > 250);
+        gh::Flight drop;  // let go still: straight down to its floor
+        drop.start({5, 300, 5}, {}, 100);
+        while (drop.active) drop.step(1.0f / 90);
+        CHECK(near(drop.pos.y, 100.0f) && near(drop.pos.x, 5.0f));
+    }
+    // the drift after a push or a throw: it moves, fades and stops; the lift settles
+    {
+        gh::Drift d;
+        d.kick({600, 50, 0});
+        d.lift = 200;
+        CHECK(d.active() && near(d.velocity.y, 0.0f));
+        float moved = 0;
+        for (int i = 0; i < 900; ++i) moved += d.step(1.0f / 90).x;
+        CHECK(moved > 300 && moved < 600 && !d.active() && d.lift == 0);     // about velocity x fade time, then stops
+    }
+}
+
 int main() {
     test_swing_voice_peak();
     test_runtime_slow();
@@ -4524,6 +6997,8 @@ int main() {
     test_skull_hammer();
     test_test_env();
     test_bow_and_hands();
+    test_handheld();
+    test_god_hands();
     if (failures) {
         std::fprintf(stderr, "vr_test: %d failure(s)\n", failures);
         return 1;

@@ -55,6 +55,7 @@
 #include "deferred_commands.h"
 #include "record_worker.h"
 #include "vr/vr.h"
+#include "vr_genframe.h"
 #include "submission_cpu_ack.h"
 #include "submission_pool.h"
 #include "worker_present_policy.h"
@@ -974,8 +975,43 @@ bool destroyed_buffers_since(uint64_t since, std::vector<VkBuffer>& out) {
     if (gen > since) out.push_back(buffer);
   return true;
 }
+namespace {
+// (2026-11-26, take_descriptor_drops) a Quest 3S player's logs: the kept sets dropped about once a frame (0.7 to 1.0
+// drops; 300 to 650 sets written anew a frame), the cause not in the log
+constexpr int kDropSites = 24;
+std::atomic<uint64_t> g_dropSites[kDropSites]{};
+std::mutex g_dropImagesMutex;
+std::vector<std::pair<std::string, uint64_t>> g_dropImages;  // "file:line" of the code that retired the images, count
+void count_dropped_images(const std::vector<Renderer::RetiredImage>& images) {
+  std::lock_guard<std::mutex> lock(g_dropImagesMutex);
+  for (const auto& i : images) {
+    std::string at = i.file ? i.file : "unknown";
+    if (const size_t slash = at.find_last_of("/\\"); slash != std::string::npos) at.erase(0, slash + 1);
+    at += ":" + std::to_string(i.line);
+    auto it = std::find_if(g_dropImages.begin(), g_dropImages.end(), [&](const auto& e) { return e.first == at; });
+    if (it == g_dropImages.end()) g_dropImages.emplace_back(at, 1);
+    else ++it->second;
+  }
+}
+}  // namespace
+std::string take_descriptor_drops() {
+  std::string out;
+  for (int i = 0; i < kDropSites; ++i)
+    if (const uint64_t n = g_dropSites[i].exchange(0, std::memory_order_relaxed))
+      out += " site " + std::to_string(i) + ": " + std::to_string(n) + ";";
+  std::lock_guard<std::mutex> lock(g_dropImagesMutex);
+  if (!g_dropImages.empty()) {
+    std::sort(g_dropImages.begin(), g_dropImages.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    out += " images retired by";
+    for (size_t i = 0; i < g_dropImages.size() && i < 8; ++i)
+      out += " " + g_dropImages[i].first + " x" + std::to_string(g_dropImages[i].second);
+    g_dropImages.clear();
+  }
+  return out;
+}
 void note_descriptor_targets_destroyed(int site) {
   g_descriptorTargets.fetch_add(1, std::memory_order_acq_rel);
+  g_dropSites[site >= 0 && site < kDropSites ? site : kDropSites - 1].fetch_add(1, std::memory_order_relaxed);
   // (diagnostics) which code drops every thread's kept descriptor sets, and how often
   static const bool trace = std::getenv("WWHD_VK_DESCRIPTOR_DROPS") != nullptr;
   if (trace) {
@@ -984,9 +1020,10 @@ void note_descriptor_targets_destroyed(int site) {
   }
 }
 void defer_surface_image(VkImage image, VkDeviceMemory memory,
-                         std::vector<VkImageView> views) {
+                         std::vector<VkImageView> views, std::source_location at) {
+  vr_genframe::forget_image(image, views);  // (its views of the image go with it: vr_genframe.cpp source_view)
   forget_framebuffers(views.data(), views.size(), true);
-  R.garbageImages.push_back({image, memory, std::move(views)});
+  R.garbageImages.push_back({image, memory, std::move(views), at.file_name(), uint32_t(at.line())});
 }
 // descriptor sets are rebuilt for every draw and retired on submit, except those kept across submissions on the render
 // thread (draw.cpp stage_descriptor_set), which are dropped
@@ -1534,8 +1571,10 @@ static void cleanup_submission(Renderer::Submission& slot) {
   for (auto& block : slot.scene2UploadBlocks) block.used = 0;
   // (images: every kept set dropped; buffers alone: only the sets naming one, docs/VR_SCENE_THREADS.md, "the helper
   // threads' cost a draw". WWHD_VK_DESCRIPTOR_BUFFER_DROPS=0: every set for buffers too, as before)
-  if (!slot.garbageImages.empty() || (!slot.garbageBuffers.empty() && !descriptor_buffer_drops_on()))
+  if (!slot.garbageImages.empty() || (!slot.garbageBuffers.empty() && !descriptor_buffer_drops_on())) {
+    if (!slot.garbageImages.empty()) count_dropped_images(slot.garbageImages);
     note_descriptor_targets_destroyed(!slot.garbageImages.empty() ? 2 : 3);
+  }
   else if (!slot.garbageBuffers.empty())
     note_buffers_destroyed(slot.garbageBuffers);
   for (auto b : slot.garbageBuffers) {
@@ -1973,6 +2012,20 @@ static bool display_hdr_enabled() {
 }
 #endif
 static void mirror_quiesce();
+// (VR on a PC, 2026-11-25: the desktop window black in VR, its 10 s line "897 VR frames, 0 presented, 0 left out") a VR
+// frame acquires the window's image without waiting (present_acquire_timeout: the headset is never held by the monitor)
+// and skips the window when none is free. A swapchain of exactly the surface's minimum image count leaves the app
+// none it is sure to get (Vulkan: imageCount - minImageCount), so the presentation engine kept every image and almost
+// every acquire found none. While the headset plays the TV window's swapchain has one image more than the minimum.
+// Not on Android (a standalone headset does not present the window: vrvk::skip_window_tv)
+static bool window_spare_image(const Screen& s) {
+#ifdef __ANDROID__
+  (void)s;
+  return false;
+#else
+  return &s == &R.tv && (stereo::requestedXR.load(std::memory_order_relaxed) || stereo::startingXR.load(std::memory_order_relaxed));
+#endif
+}
 static void make_swapchain(Screen &s) {
   if (&s == &R.tv) mirror_quiesce();  // (the desktop mirror's thread: its present returned)
   if (&s == &R.tv) present_held(true);  // even frame delivery: a held frame goes out first
@@ -2110,6 +2163,9 @@ static void make_swapchain(Screen &s) {
   VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
   ci.surface = s.surface;
   ci.minImageCount = std::max(caps.minImageCount, 2u);
+  // (VR on a PC: window_spare_image) one image above the surface's minimum while the headset plays
+  s.vrSpareImage = window_spare_image(s);
+  if (s.vrSpareImage) ci.minImageCount = std::max(ci.minImageCount, caps.minImageCount + 1);
   if (caps.maxImageCount)
     ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
   ci.imageFormat = format.format;
@@ -2996,6 +3052,7 @@ static bool mirror_thread_switch() {
 }
 static void mirror_thread_start() {
   std::thread([] {
+    host::set_thread_name("Vulkan mirror");  // (2026-11-27: not the render thread's name it inherits)
     uint32_t seen = 0;
     for (;;) {
       g_mirror.seq.wait(seen, std::memory_order_acquire);
@@ -3170,6 +3227,23 @@ static bool present(Screen &s) {
   // (the desktop mirror's thread) its present still in flight: a VR frame leaves the mirror out (no wait); anything else
   // waits for it (rare: the VR session ending), as it acquires from the same swapchain. Its last result applied
   const bool mirrorFrame = &s == &R.tv && g_mirror.queue && vrvk::eyes_pending();
+  // (2026-11-21, a player: the desktop window black in VR) the mirror's presents, skips and last result every 10 s
+  // while VR frames run (they were only counted with WWHD_VK_STATS): a present that never returns, or fails, shows here
+  if (mirrorFrame) {
+    static auto since = std::chrono::steady_clock::now();
+    static uint64_t frames = 0;
+    ++frames;
+    if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds(10)) {
+      const uint64_t presents = g_mirror.presents.exchange(0, std::memory_order_relaxed);
+      const uint64_t ns = g_mirror.presentNs.exchange(0, std::memory_order_relaxed);
+      const uint64_t skipped = g_mirror.skipped.exchange(0, std::memory_order_relaxed);
+      LOG("[vulkan] desktop mirror (10 s): %llu VR frames, %llu presented (%.2f ms each), %llu left out (a present still "
+          "running), last result %d", (unsigned long long)frames, (unsigned long long)presents,
+          presents ? double(ns) / 1e6 / double(presents) : 0.0, (unsigned long long)skipped, int(g_mirror.result));
+      frames = 0;
+      since = now;
+    }
+  }
   if (&s == &R.tv && g_mirror.queue) {
     if (g_mirror.busy.load(std::memory_order_acquire)) {
       if (mirrorFrame) {
@@ -3214,7 +3288,8 @@ static bool present(Screen &s) {
   // Presentation changed (settings overlay): a new swapchain, as for a resize (also for a window that
   // is not shown right now, so the next frame it shows uses the new mode)
   if (!workerAcquired && screen_has_window(s) && s.swapchain &&
-      (s.presentWanted != effective_present_mode() || (&s==&R.tv && (s.hdrOutput!=hdr::enabled.load() || hdr::activeFormatPreference.load()!=hdr::format.load())))) {
+      (s.presentWanted != effective_present_mode() || s.vrSpareImage != window_spare_image(s) ||
+       (&s==&R.tv && (s.hdrOutput!=hdr::enabled.load() || hdr::activeFormatPreference.load()!=hdr::format.load())))) {
 #ifdef __ANDROID__
     // (made below, where a surface lost meanwhile is waited for: a Quest's VR session ending changes the mode as
     // the app's surface goes, and "surface capabilities" failing here ended the game)
@@ -3348,6 +3423,22 @@ static bool present(Screen &s) {
   // VR: the desktop's TV window is not waited for (it held every headset frame 1 to 3 ms); without an image now,
   // the eyes are copied after the present (swap) and the window skips this frame
   const bool vrEyes = &s == &R.tv && vrvk::eyes_pending();
+  // (2026-11-25, the desktop window's VR View black on Linux, NVIDIA, Wayland) with __NV_DISABLE_EXPLICIT_SYNC set
+  // (wayland_startup.cpp sets it there) NVIDIA's Wayland swapchain never gets its images back from a timeout of exactly
+  // 0: once each image was presented once, every acquire timed out (the log: 3 mirror presents, then 0 for good).
+  // Measured in a standalone test on that machine (SDL3 Wayland window, mailbox and FIFO, 2 or 3 images, present on
+  // either queue, the same in each): timeout 0 -> 3 acquired then none; 1 us -> every frame, at most 0.05 ms. So the
+  // VR window waits at most 1 us there; elsewhere 0 as before
+  static const bool nvImplicitSync = [] {
+#ifdef __ANDROID__
+    return false;
+#else
+    const char* e = std::getenv("__NV_DISABLE_EXPLICIT_SYNC");
+    return e && *e && std::strcmp(e, "0") != 0;
+#endif
+  }();
+  const uint64_t acquireTimeout =
+      vrEyes && !secondary && nvImplicitSync ? 1000 : present_acquire_timeout(secondary || vrEyes);
 #ifdef __ANDROID__
   if(workerAcquired) {
     ar=secondaryAcquired->status;index=secondaryAcquired->image;
@@ -3403,7 +3494,7 @@ static bool present(Screen &s) {
 #endif
     if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::AcquireBegin, 0, R.frame, &s == &R.tv ? 1 : 2, acquireIndex);
     // (VR: the window's image while the headset's eyes are waiting is never waited for: vrEyes)
-    const auto result = vkAcquireNextImageKHR(R.device, s.swapchain, present_acquire_timeout(secondary || vrEyes),
+    const auto result = vkAcquireNextImageKHR(R.device, s.swapchain, acquireTimeout,
                                 acquireSemaphore, VK_NULL_HANDLE, &index);
     if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::AcquireEnd, 0, R.frame, &s == &R.tv ? 1 : 2, uint64_t(int64_t(result)));
     return result;
@@ -4021,6 +4112,7 @@ void finish_pending_picture_proof(const PendingPictureProof& proof, bool present
   }
 }
 }
+PendingCause& pending_cause() { thread_local PendingCause c; return c; }
 void begin_pipeline_pending_frame() {
   if (draw_threads::on_draw_thread()) return;  // (the render thread's alone: a draw thread waits, never presents)
   if (pendingPresentationFrame != R.frame) {
@@ -4049,8 +4141,10 @@ void present_completed_frame_while_pipeline_pending() {
   // (diagnostics: the stereo state the repeat starts from; the first 20 repeats, then every 1000th)
   static uint64_t repeats = 0;
   if (++repeats <= 20 || repeats % 1000 == 0)
-    LOG("[vulkan] frame %llu repeated while a shader or pipeline is made (%llu): %s", (unsigned long long)R.frame,
-        (unsigned long long)repeats, stereo_debug_state().c_str());
+    LOG("[vulkan] frame %llu repeated while a shader or pipeline is made (%llu): waiting for %s %016llx; %s",
+        (unsigned long long)R.frame, (unsigned long long)repeats,
+        pending_cause().what ? pending_cause().what : "(not named)", (unsigned long long)pending_cause().key,
+        stereo_debug_state().c_str());
   // The current command stream stays paused at its exact draw. Submission of
   // its prefix is legal, but only the separately published completed scans are
   // sampled here; buildingScan and all guest attachments remain untouched.

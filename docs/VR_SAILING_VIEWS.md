@@ -21,7 +21,7 @@ Status: built and covered by `vr_test`. **Not yet tried in the headset** (headse
 | --- | --- |
 | left trigger | zooms in: the camera moves towards the boat's middle along the line it started on, faster the harder it is pulled |
 | right trigger | zooms out, the same way |
-| right stick | left and right slide the camera sideways; up moves it forward along the boat (past Link, towards the bow), down back towards the stern; it never turns. Taking out the bow, the boomerang or the hookshot switches to first person (their motion controls) |
+| right stick | left and right slide the camera sideways; up moves it forward along the boat (past Link, towards the bow), down back towards the stern; it never turns. With the Cyclos Hands on it turns the view about your head instead, as in first person (`vr.turn`: smooth or snap); when they go off the view faces the bow again and the stick slides it. Taking out the bow, the boomerang or the hookshot switches to first person (their motion controls) |
 | left stick | steers the boat as always (the game's tiller reads the stick itself, not the camera: `d_a_ship_exec.cpp` `mStickMAng`) |
 | right stick click | the next view (first person) |
 
@@ -39,11 +39,10 @@ Status: built and covered by `vr_test`. **Not yet tried in the headset** (headse
 - **The triggers and the stick there only.** While the Free Roam Camera is shown, neither trigger's button reaches the
   game (no lock-on, no item wheel) and the right stick's crouch and camera turn are not given. In first and third
   person on the boat, and everywhere else, the triggers and the right stick are as before.
-- **No HUD, no label, no Link.** The game's HUD and its action prompt are not shown there (`vr_ui.h`
-  `State::boatView`, as in the Red Lion's view); menus and dialogue are as always. Link's whole body is not drawn
-  there in normal play (his model, what he holds, his shadow: `mods/vr_hooks.cpp` daPy_Draw skipped,
-  `vr_sail_view.h` `free_roam_hides_link`; asked for, 2026-11-06); his logic runs as always, and an event or a talk
-  shows him again. The red "Free Roam" label shown at the top of the view until then is not shown any more
+- **No HUD, no label; Link shown.** The game's HUD and its action prompt are not shown there (`vr_ui.h`
+  `State::boatView`, as in the Red Lion's view); menus and dialogue are as always. Link is drawn there, fully (asked
+  for, 2026-11-22, with the God Hands). From 2026-11-06 his whole body had been left out of it (`vr_sail_view.h`
+  `free_roam_hides_link`, now off by `kFreeRoamHidesLink`). The red "Free Roam" label shown at the top of the view until then is not shown any more
   (`kFreeRoamLabel` false; its drawing, `vr_wrist_hud.h` `kWristLabel`, is kept, unused).
 - **The reset.** Every time it begins (clicked into, or after sailing ended and you click back) it starts again from
   its first place. The log says `[vr] free roam: begins at ...`, and `[vr] free roam: zoomed in/out as far as it goes`
@@ -157,7 +156,7 @@ there, not the action prompt either (`vr_ui.h` `State::boatView`, asked for 2026
    sea ahead;
    steady with the boat while sailing and turning, a level horizon; the right stick turns the view (smooth or snap,
    as in first person) and the head looks round freely.
-4. Free Roam: no HUD, no label, Link not drawn; where it starts (above and behind the boat, the boat
+4. Free Roam: no HUD, no label, Link drawn; where it starts (above and behind the boat, the boat
    in view when you look down), the left trigger
    zooms in and the right out smoothly, the right stick slides it sideways and forward past Link / back without turning; no lock-on, item wheel or crouch
    meanwhile.

@@ -16,6 +16,12 @@ inline bool steam_frame() {
  __system_property_get("ro.build.fingerprint",fingerprint);
  return std::strncmp(fingerprint,"lepton/",7)==0;
 }
+// the device's model as Android names it ("Quest 3S", "Quest 3"; vr_headset.h identify_headset's second word)
+inline const char* product_model() {
+ static char model[PROP_VALUE_MAX]{};
+ __system_property_get("ro.product.model",model);
+ return model;
+}
 // a standalone headset with an Adreno GPU (a Quest or a Steam Frame): the Adreno driver's crashes on a rescale and
 // on an end of rendering with none begun, and the CPU holding the frame rate, are the same on both
 inline bool standalone_headset() { return device() || steam_frame(); }

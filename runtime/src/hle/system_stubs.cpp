@@ -1,3 +1,4 @@
+#include "../vpad_touch.h"
 #include "mods/mods.h"
 #include <chrono>
 // Libraries the game uses for system integration and online features.
@@ -210,8 +211,7 @@ HLE(vpad, VPADRead) {
     // touch panel, raw coordinates as the hardware reports them (mapping from Cemu)
     static uint16_t last_tx = 0, last_ty = 0;
     if (p.touch) {
-        last_tx = (uint16_t)(p.tx * 3883.0f + 92.0f);
-        last_ty = (uint16_t)(4095.0f - p.ty * 3694.0f - 254.0f);
+        vpad_touch::raw_from_uv(p.tx, p.ty, last_tx, last_ty);
     }
     for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) {
         st16(st + tp + 0, last_tx);
@@ -226,9 +226,10 @@ HLE(vpad, VPADRead) {
 }
 // raw touch coordinates -> 1280x720 screen space
 static void tp_to_screen(uint32_t out, uint32_t raw, int w, int h) {
-    int x = std::max<int>(ld16(raw) - 92, 0), y = std::max<int>(4095 - (int)ld16(raw + 2) - 254, 0);
-    st16(out, (uint16_t)(x / 3883.0 * w));
-    st16(out + 2, (uint16_t)(y / 3694.0 * h));
+    uint16_t x, y;
+    vpad_touch::screen_from_raw(ld16(raw), ld16(raw + 2), w, h, x, y);
+    st16(out, x);
+    st16(out + 2, y);
     st16(out + 4, ld16(raw + 4));
     st16(out + 6, ld16(raw + 6));
 }

@@ -189,8 +189,26 @@ def run(configuration, package=None, native_run=None, adapter_factory=Adapter, k
             if native_run is None:
                 import wwhd_native
                 native_run = wwhd_native.run
+            # with the game's profile and ThinLTO (where the package has them). Objects that don't link: once more
+            # without ThinLTO, then without the profile too, as a package with neither
             objects = adapter.compile(toolchain, manifest, generated, compiler["identity"], native_run, jobs=jobs)
-            library = adapter.link(toolchain, manifest, objects, compiler["identity"], native_run)
+            use_profile = True
+            while True:
+                lto = adapter.lto_used
+                try:
+                    library = adapter.link(toolchain, manifest, objects, compiler["identity"], native_run,
+                                           lto_jobs=min(3, jobs) if lto else 0)
+                    break
+                except Paused:
+                    raise
+                except Exception:
+                    if not lto:
+                        if not (use_profile and adapter.profile_used):
+                            raise
+                        use_profile = False
+                    publish({"stage": "link", "state": "optimization_fallback", "lto": lto, "profile": use_profile})
+                    objects = adapter.compile(toolchain, manifest, generated, compiler["identity"], native_run,
+                                              jobs=jobs, use_profile=use_profile, use_lto=False)
             adapter.boundary()
             result = {"schema": 1, "library": str(library), "game": str(game),
                       "port_revision": job["port_revision"], "compiler_identity": compiler["identity"],

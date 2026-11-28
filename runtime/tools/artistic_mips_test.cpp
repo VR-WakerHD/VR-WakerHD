@@ -10,6 +10,16 @@
 using namespace gfx::artistic_mips;
 
 int main() {
+    // (2026-11-26) alpha-tested draws get no forced anisotropy: VR's 16x pushed Dragon Roost Cavern's fire stream (its
+    // three flame masks against a 0.608 alpha cut-off) under its cut-off, the stream invisible in the headset. An alpha
+    // test that always passes (function 7) or is disabled tests nothing
+    {
+        assert(no_forced_aniso(0x0000000Eu));   // (the fire's: enabled, greater-or-equal)
+        assert(no_forced_aniso(0x0000000Cu));   // (enabled, greater)
+        assert(!no_forced_aniso(0x00000006u));  // (disabled)
+        assert(!no_forced_aniso(0x0000000Fu));  // (enabled, always passes)
+        assert(!no_forced_aniso(0x00000000u));
+    }
     // RGBA8 64x64 chain: level 0 random-ish, the rest box downscales -> downscaled
     const uint32_t W = 64;
     std::vector<std::vector<uint8_t>> levels;

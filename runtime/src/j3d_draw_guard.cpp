@@ -23,6 +23,7 @@
 #include "runtime.h"
 #include "guest_addr.h"
 #include "gx2/gx2_cmd.h"
+#include "draw_census.h"
 #ifdef WWHD_VR
 #include "vr/vr_game.h"
 #include "vr/vr.h"
@@ -225,13 +226,26 @@ static void draw_sky_list(Cpu* c, void (*orig)(Cpu*)) {
     orig(c);
     gx2::emit(gx2::OP_VR_SKY, {0u});
 }
+// (diagnostics, draw_census.h) each walk bracketed with its list's word, ended after it
+struct CensusBracket {
+    explicit CensusBracket(uint32_t buffer) {
+        gx2::emit(gx2::OP_DRAW_CENSUS, {draw_census::list_word(buffer)});
+        draw_census::guest_list(true);
+    }
+    ~CensusBracket() {
+        draw_census::guest_list(false);
+        gx2::emit(gx2::OP_DRAW_CENSUS, {0u});
+    }
+};
 extern "C" void hook_027F10CC(Cpu* c) {
+    const CensusBracket census(c->r[3]);
     cut_loops(c->r[3], "drawHead");
     if (sky_list(c->r[3])) { draw_sky_list(c, f_027F10CC_orig); return; }
     if (const uint32_t l = link_list(c->r[3])) { draw_link_list(c, f_027F10CC_orig, l, false); return; }
     f_027F10CC_orig(c);
 }
 extern "C" void hook_027F1174(Cpu* c) {
+    const CensusBracket census(c->r[3]);
     cut_loops(c->r[3], "drawTail");
     if (sky_list(c->r[3])) { draw_sky_list(c, f_027F1174_orig); return; }
     if (const uint32_t l = link_list(c->r[3])) { draw_link_list(c, f_027F1174_orig, l, true); return; }

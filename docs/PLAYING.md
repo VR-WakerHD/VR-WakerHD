@@ -2,7 +2,7 @@
 
 How to start **VR-WakerHD** (the VR version of *The Legend of Zelda: The Wind Waker HD*) with its VR launcher, and how
 the motion controls work: the controller mapping in first person, third person and on the boat, the physical sword,
-and the shoulder-reach item wheel. Every setting is listed in [VR_SETTINGS.md](VR_SETTINGS.md); the full controls
+and the item wheel you reach into. Every setting is listed in [VR_SETTINGS.md](VR_SETTINGS.md); the full controls
 reference is [VR_CONTROLS.md](VR_CONTROLS.md).
 
 ## Starting VR with the launcher
@@ -87,8 +87,8 @@ Your hands are Link's hands: the arms follow the controllers, and the sword and 
 | Swing the right controller | sword attack: down, left to right or right to left; the blade hits along its path |
 | Right grip over the right shoulder | draw the sword (B also draws it) |
 | Right grip | the item on R |
-| Right trigger | with empty hands: the item wheel (hold, right stick to choose, let go to take it out); with an aimed item: fire |
-| Left grip held over the left shoulder | the item wheel (right stick to choose, push the hand forward to take it out) |
+| Right trigger | with empty hands: the item wheel (hold, move the hand onto an item, let go to take it out); with an aimed item: fire |
+| Left grip held over the left shoulder | the last item you used, out again |
 | Raise the shield (left hand up) | lock onto the nearest enemy; locked on, Link guards by himself |
 | Raised shield + left grip | block (ZR), when nothing is locked on |
 | Right stick down (hold) | crouch / shield (ZR) |
@@ -169,7 +169,7 @@ Full reference: [VR_CONTROLS.md](VR_CONTROLS.md), [VR_CONTROL_MAPPING.md](VR_CON
 - **Wrist displays:** hearts and the item / B buttons on the left wrist, rupees on the right. Each shows while you
   look at it with its face turned to you.
 - **Ladders** *(new)*: climbing down, the view turns to Link's facing; the head looks around freely.
-- **Haptics:** sword hits vibrate (`vr.hapticStrength`), as do the item wheel's steps and choice.
+- **Haptics:** sword hits vibrate (`vr.hapticStrength`), as do the item wheel's items under the hand and the choice.
 
 ## The physical sword
 
@@ -190,13 +190,17 @@ Third person plays as on the GamePad, with no swing detection.
 
 ## The item wheel
 
-1. **Open:** put the **shield hand** (the left one; the right when left-handed) over its shoulder and **hold its
-   grip**.
-2. **Choose:** **right stick** left / right moves around the ring; up / down changes the page (Items, Spoils Bag,
-   Bait Bag, Delivery Bag). Holding the stick repeats, and letting go keeps the choice.
-3. **Take it out:** **pull the hand forward**. The item goes on **X** (`vr.itemWheelButton`: X, Y or R), and that
-   button is pressed for you, so Link takes it out.
-4. **Cancel:** let go of the grip at the shoulder, click the right stick, or lower the hand to your side.
+1. **Open:** with nothing in Link's hands, **hold the sword hand's trigger**. The wheel opens in front of you, within
+   reach, and stays where it opened.
+2. **Choose:** **move that hand onto the item**. It lights up and grows, and the controller ticks. Moving onto
+   another item moves the light. **Right stick** up / down changes the page (Items, Spoils Bag, Bait Bag, Delivery
+   Bag).
+3. **Take it out:** **let go of the trigger** (or the grip). The lit item goes on **X** (`vr.itemWheelButton`: X, Y or
+   R), and that button is pressed for you, so Link takes it out.
+4. **Cancel:** let go with the hand in the middle of the wheel or away from it, or click the right stick.
+
+With `vr.itemWheelHand=0` the right stick chooses instead (left / right around the ring), and letting go of the
+trigger, or pulling the arm forward from the shoulder, takes the item out.
 
 
 Details: [VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md).

@@ -20,20 +20,37 @@ namespace vr {
 
 // the picture: the beam's strip, the valid target's dot, the invalid one's (pixels)
 struct LaserRect { int x, y, w, h; };
-constexpr uint32_t kLaserWidth = 96, kLaserHeight = 32;
+constexpr uint32_t kLaserWidth = 224, kLaserHeight = 32;
 inline constexpr LaserRect kLaserBeamRect{0, 0, 32, 32}, kLaserValidRect{32, 0, 32, 32}, kLaserInvalidRect{64, 0, 32, 32};
+// the God Hands' palm ray (asked for, 2026-11-22: "make the ray a yellow glowing light ray cast not a red laser"; since
+// 2026-11-25 the owner's targeting spec: "Prefer a subtle magical blue energy ray"): a soft blue glow with a pale core,
+// and its dots
+inline constexpr LaserRect kGlowBeamRect{96, 0, 32, 32}, kGlowValidRect{128, 0, 32, 32}, kGlowInvalidRect{160, 0, 32, 32};
+// a glowing ring: the God Hands' highlight round a targeted character (drawn with the dot's quad at his size)
+inline constexpr LaserRect kGlowRingRect{192, 0, 32, 32};
+// the glow ray's width: a broad shaft of light out of the palm (asked for, 2026-11-22: "rays need to look more like that
+// cast out of your hand like how rays of sun light looks like", with a picture of a wide translucent beam from a hand)
+constexpr float kGlowWidthMetres = 0.07f;
 
 struct LaserView {
     bool visible = false;
     Vec3 from, to;  // tracking space, metres: the item's muzzle, where the sight lands
     bool valid = false;  // the game takes the target (its sight's lock)
     Vec3 eye;       // the head (the beam turns to face it)
+    bool glow = false;  // the God Hands' palm ray: the blue glow (kGlow*), not the red laser
+    float ring = 0;     // > 0: the dot is the glowing ring round a targeted character, this wide (metres)
+    // the God Hands' ray growing in on a lock and thinning out on a loss (0..1: its width and its dot's size times this;
+    // the quads share one picture, so no transparency of their own)
+    float fade = 1.0f;
 };
 
 // game thread: what the laser shows now
 void set_laser(const LaserView& v);
 // render thread: the laser as last set (false: none)
 bool laser_view(LaserView& out);
+// a second beam and dot (the God Hands' other palm's ray: both hands at once, asked for 2026-11-22), the same picture
+void set_laser2(const LaserView& v);
+bool laser2_view(LaserView& out);
 // the picture (kLaserWidth x kLaserHeight, premultiplied RGBA8, rows top-down; `bgra` swaps red and blue)
 const std::vector<uint8_t>& laser_pixels(bool bgra);
 

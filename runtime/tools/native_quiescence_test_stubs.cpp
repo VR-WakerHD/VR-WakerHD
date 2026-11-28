@@ -4,6 +4,7 @@
 // resolves first, so the test links these instead. Each one aborts if a test ever reaches it.
 #include "runtime.h"
 #include "savestate.h"
+#include "platform/pc_sampler.h"
 #include "platform/perf_hint.h"
 #include "platform/thread_sampler.h"
 #include <cstdio>
@@ -32,6 +33,9 @@ void add_current_thread() { unreachable("perf_hint::add_current_thread"); }
 namespace thread_sampler {
 void add_current_thread(const char*) { unreachable("thread_sampler::add_current_thread"); }
 }  // namespace thread_sampler
+namespace pc_sampler {  // (threads.cpp: the main thread's CPU-time profile; nothing to profile here, as on Windows)
+void add_current_thread(const char*) {}
+}  // namespace pc_sampler
 
 // threads.cpp (included by the test) starts the main-thread profile; the test doesn't need it
 #include "main_profile.h"

@@ -53,7 +53,7 @@ of its settings changes, so the launcher does not save while a game it started i
 
 | Key | Default | Range / values | Unit | Meaning |
 |---|---|---|---|---|
-| `vr.gamepadScreen` | menus | menus, always, off | | when the panel shows |
+| `vr.gamepadScreen` | handheld | handheld, menus, always, off | | when the panel shows; handheld: the handheld GamePad at your hips, and the panel for the menus opened by a button ([VR_HANDHELD_GAMEPAD.md](VR_HANDHELD_GAMEPAD.md); settings format 30 moved the old default, menus, to it) |
 | `vr.menuPlacement` | gaze | gaze, head, front | | where you look when it opens (then fixed in the room); following the head; ahead of the recentred forward |
 | `vr.menuDistance` | 1.7 | 0.4 .. 4 | m | from the head to the panel |
 | `vr.menuHeight` | -0.08 | -0.8 .. 0.8 | m | above (+) / below (-) eye level |
@@ -62,6 +62,50 @@ of its settings changes, so the launcher does not save while a game it started i
 
 The menu distance is its own setting: it never moves the gameplay camera, and the camera settings never move the
 panel. See [VR_PAUSE_MENU.md](VR_PAUSE_MENU.md).
+
+### God Hands ([VR_GOD_HANDS_PLAN.md](VR_GOD_HANDS_PLAN.md))
+
+| Key | Default | Range / values | Unit | Meaning |
+|---|---|---|---|---|
+| `vr.godHands` | 1 | 0, 1 | | the player's translucent hands in the boat's Free Roam Camera (off on entering it; both grips together turn them, and Link, on and off) |
+| `vr.godHands.opacity` | 0.45 | 0.15 .. 0.9 | | how solid they look |
+| `vr.godHands.scale` | 1.3 | 0.6 .. 2 | x | their size against a real hand's |
+| `vr.godHands.reachLeft` | 60 | 2 .. 60 | m | the left God Hand's grab distance along its palm's ray (Free Roam view scale: about 100 game units a metre) |
+| `vr.godHands.reachRight` | 60 | 2 .. 60 | m | the right God Hand's grab distance |
+| `vr.godHands.holdDrop` | 40 | 0 .. 150 | units | how far under the God Hand's palm a held character hangs |
+| `vr.godHands.holdOut` | 150 | 0 .. 400 | units | how far out from the God Hand, away from your eyes, a held character is (he is the game's size) |
+| `vr.godHands.throwScale` | 1.96 | 0.2 .. 2 | x | a released character's speed against the hand's (capped at 2,500 units/s) |
+| `vr.godHands.rayPitch` | 30 | 0 .. 60 | degrees | the finger's selecting ray tilted down from the line through the fist (0 before 2026-11-26; 60 is the PS VR2 controller's own pointer); F1 > Cyclos Hands pointing angle |
+| `vr.godHands.slapSpeed` | 0.5 | 0.5 .. 3 | m/s | an open hand swung through the boat slaps it at this speed sideways, down or up (1.2 until 2026-11-26); F1 > Slap speed |
+| `vr.godHands.slapAcross` | 1 | 0.3 .. 3 | x | ... and at least this times its speed forward or back (a reach forward to point never slaps); F1 > Slap: sideways over forward |
+| `vr.godHands.thrustSpeed` | 0.8 | 0.8 .. 4 | m/s | an open hand thrust forward over the boat (or its ray on it) pushes it away at this speed forward from the head; F1 > Thrust speed |
+| `vr.godHands.thrustForward` | 0.72 | 0.5 .. 0.98 | | ... with at least this share of its movement forward; F1 > Thrust: forward share |
+
+### Handheld GamePad (`vr.gamepadScreen` handheld; [VR_HANDHELD_GAMEPAD.md](VR_HANDHELD_GAMEPAD.md))
+
+| Key | Default | Range / values | Unit | Meaning |
+|---|---|---|---|---|
+| `vr.gamepad.enabled` | 1 | 0, 1 | | the handheld GamePad on (with `vr.gamepadScreen` handheld) |
+| `vr.gamepad.holster.enabled` | 1 | 0, 1 | | taken from the hips |
+| `vr.gamepad.holster.leftOffset` | -0.20,-0.62,0.02 | each -1.2 .. 1.2 | m | the left hip from the head, in the body's frame (x right, y up, z back) |
+| `vr.gamepad.holster.rightOffset` | 0.20,-0.62,0.02 | each -1.2 .. 1.2 | m | the right hip |
+| `vr.gamepad.holster.height` | 0 | -0.5 .. 0.5 | m | added to both hips' heights |
+| `vr.gamepad.holster.rotation` | 20 | -90 .. 90 | degrees | how far the holstered device leans out from upright |
+| `vr.gamepad.holster.zoneScale` | 1 | 0.5 .. 1.5 | x | the grab zone's size: the whole body but the back of the shoulders, standing or sitting back |
+| `vr.gamepad.holster.reachRadius` | 0.16 | 0.06 .. 0.4 | m | no longer used (the grab zone replaced the hip's radius); kept so older files read |
+| `vr.gamepad.holster.pullDistance` | 0.04 | 0.04 .. 0.4 | m | out of the holster once the hand has pulled this far (0.12 until 2026-11-23) |
+| `vr.gamepad.holster.sensitivity` | 1 | 0.5 .. 2 | | higher: a shorter pull, and a faster-moving hand still takes it |
+| `vr.gamepad.gripOffset` | 0.142,0,0.009 | each -0.3 .. 0.3 | m | the screen's centre from the holding hand (left hand; mirrored for the right): the open hand's palm on the slab's near end |
+| `vr.gamepad.gripRotation` | 0 | -90 .. 90 | degrees | the screen tilted back (+) from facing the eyes squarely; it always faces the head, upright to the view |
+| `vr.gamepad.scale` | 1.25 | 0.6 .. 1.6 | x | the device's size (1 until 2026-11-26: the owner, "make the tablet about 25% larger"); F1 > Handheld size |
+| `vr.gamepad.touch.enabled` | 1 | 0, 1 | | the other hand's fingertip touches the screen |
+| `vr.gamepad.touch.sensitivity` | 1 | 0.5 .. 2 | | higher: the touch starts and lets go further from the screen |
+| `vr.gamepad.touch.fingertip` | 0,-0.025,-0.085 | each -0.2 .. 0.2 | m | the controller-estimated fingertip from the touching controller's grip (x right, y up, z back; mirrored for the left hand) |
+| `vr.gamepad.touch.fingerRadius` | 0.006 | 0 .. 0.03 | m | the fingertip's size: its surface touches |
+| `vr.gamepad.touch.contact` | 0 | -0.01 .. 0.03 | m | the finger's surface this near the screen touches |
+| `vr.gamepad.touch.offset` | 0,0,0 | each -0.05 .. 0.05 | m | where the touch lands moved across the screen (x right, y up) and nearer (z): to line it up with the finger seen |
+| `vr.gamepad.returnDistance` | 0.14 | 0.06 .. 0.4 | m | no longer used (it goes back on the body with the grip, 2026-11-23); kept so older files read |
+| `vr.gamepad.haptics` | 1 | 0, 1 | | vibration when it is reached, taken, touched and put back |
 
 ## Camera (menu scenes, cutscenes)
 
@@ -130,8 +174,11 @@ change.
 | `vr.swordPlayerOnly` | 1 | 0, 1 | | first person with the sword: every swing is your blade's own attack (it cuts where it goes, locked on too, a fast back-and-forth hits again); no swing plays Link's attack animations. B attacks, A parries (the finishing cut started by your swing) and the spin attack stay on their buttons; 0: full swings play the game's attacks as before |
 | `vr.swordStrongHitSpeed` | 10 | 0 .. 12 | m/s | a physical-sword hit at least this fast (where it struck, three quarters down the blade) has a finishing cut's power, twice the normal cut's; 0: off |
 | `vr.swordDebug` | 0 | 0, 1 | | (diagnostics) once a second, the sword's measured motion in the log |
-| `vr.itemWheel` | 1 | 0, 1 | | the item wheel: reach over the shield hand's shoulder, choose with the right stick, bring the hand forward to put the item on a button ([VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md)) |
+| `vr.itemWheel` | 1 | 0, 1 | | the item wheel: the sword hand's trigger or the shield hand's grip over its shoulder opens it; the item goes on a button ([VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md)) |
 | `vr.itemWheelButton` | x | x, y, r | | the item button the wheel puts its choice on |
+| `vr.itemWheelHand` | 1 | 0, 1 | | choose by moving the hand that opened it onto the item, take it by letting go; 0: the right stick chooses, as before |
+| `vr.shoulderItemWheel` | 0 | 0, 1 | | the shield hand's grip over its shoulder: 0 takes out the last used item; 1 opens the item wheel, as before 2026-11-22 |
+| `vr.itemWheelDistance` | 0.35 | 0.25 .. 0.8 | m | choosing by hand: how far ahead of the eyes the wheel opens (its size goes with it) |
 | `vr.bodyFollowDegrees` | 30 | 10 .. 90 | degrees | standing still in first person, Link turns to face where you look once your head has turned this far from his body; he turns until within 5 degrees ([VR_BODY_FOLLOW.md](VR_BODY_FOLLOW.md)) |
 | `vr.gripOffsetX/Y/Z` | 0, 0, -0.04 | -0.3 .. 0.3 | m | the sword's root in the controller's grip |
 | `vr.gripPitchDegrees` | -40 | -90 .. 90 | degrees | the sword's tilt from the grip |

@@ -719,6 +719,49 @@ std::vector<std::pair<std::string, std::vector<std::array<double, 3>>>> shape_po
     return out;
 }
 
+// (VR: the God Hands, docs/VR_GOD_HANDS_PLAN.md) one shape's triangles in model space (the bind pose): its points and
+// its first mesh's indices (the whole index buffer: its sub meshes together), from the player's own game files
+ShapeMesh shape_mesh(const std::vector<uint8_t>& linkBfres, const std::string& model, const std::string& shape, bool boneLocal) {
+    Bfres f;
+    f.d = linkBfres;
+    ShapeMesh out;
+    for (auto& [n, fm] : f.group(f.section(0))) {
+        if (n != model) continue;
+        const auto bones = hd_skeleton(f, fm);
+        const size_t vbl = f.rel(fm + 16);
+        for (auto& [sn, so] : f.group(f.rel(fm + 20))) {
+            if (sn != shape) continue;
+            const int skin = f.u8(so + 0x16);
+            const Bone& bone = bones.at(f.u16(so + 0x10));
+            const size_t vb = vbl + f.u16(so + 0x12) * 0x20, al = f.rel(vb + 0x10), bl = f.rel(vb + 0x18);
+            const uint32_t cnt = f.u32(vb + 8);
+            int off = -1;
+            for (int k = 0; k < f.u8(vb + 4); k++)
+                if (f.str(f.rel(al + k * 12)) == "_p0") off = f.u16(al + k * 12 + 6);
+            if (off < 0) throw Error(fmt("%s: no positions", sn.c_str()));
+            const int st = f.u16(bl + 0xC);
+            const size_t data = f.rel(bl + 0x14);
+            for (uint32_t i = 0; i < cnt; i++) {
+                const size_t q = data + (size_t)i * st + off;
+                Vec3 pp{f.f32(q), f.f32(q + 4), f.f32(q + 8)};
+                const Vec3 w = skin || boneLocal ? pp : mat_apply(bone.world, pp);
+                out.points.push_back({w[0], w[1], w[2]});
+            }
+            const size_t mesh = f.rel(so + 0x24);
+            const uint32_t ifmt = f.u32(mesh + 4), count = f.u32(mesh + 8), base = f.u32(mesh + 0x18);
+            const size_t ibuf = f.rel(mesh + 0x14), idata = f.rel(ibuf + 0x14);
+            for (uint32_t i = 0; i + 2 < count; i += 3) {
+                std::array<uint32_t, 3> t{};
+                for (int k = 0; k < 3; k++)
+                    t[k] = base + (ifmt == 9 ? f.u32(idata + (size_t)(i + k) * 4) : f.u16(idata + (size_t)(i + k) * 2));
+                if (t[0] < cnt && t[1] < cnt && t[2] < cnt) out.triangles.push_back(t);
+            }
+            return out;
+        }
+    }
+    throw Error(fmt("no shape %s in model %s", shape.c_str(), model.c_str()));
+}
+
 std::vector<uint8_t> assemble(const std::vector<uint8_t>& pack, const std::vector<uint8_t>& linkSzs, std::string& error) {
     try {
         return sarc_replace(pack, {{"Link.szs", linkSzs}});

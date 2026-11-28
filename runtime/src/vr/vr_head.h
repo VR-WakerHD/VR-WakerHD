@@ -187,6 +187,11 @@ public:
         boatView_ = 0;
     }
     bool game_camera() const { return gameCamera_; }
+    // the turn the game's camera view puts on the headset's space (the God Hands in third person: their hands' places in
+    // the world from the headset's, game_camera_view's same turn)
+    Quat game_camera_rotation(Vec3 eye, Vec3 center, Vec3 up) const {
+        return normalize(look_rotation(center - eye, up) * yaw_quat(-gameCameraYaw_));
+    }
     Pose game_camera_view(Vec3 eye, Vec3 center, Vec3 up, Quat head) const {
         const Quat camera = look_rotation(center - eye, up);
         return {normalize(camera * normalize(yaw_quat(-gameCameraYaw_) * head)), eye};
@@ -227,7 +232,7 @@ public:
     void begin_boat_view(const Pose& head, int view) {
         boatView_ = view;
         boatOrigin_ = head.position;
-        boatYaw_ = yaw_of(head.orientation);
+        boatYaw_ = boatYaw0_ = yaw_of(head.orientation);
         gameCamera_ = false;
         leanBegun_ = false;
     }
@@ -235,6 +240,23 @@ public:
     // the right stick's turn in a boat view (the neck view: as in first person, smooth or snap), about the anchor; the
     // first-person mapping is not touched. A new boat view begins unturned
     void boat_turn(float radians) { boatYaw_ = wrap_radians(boatYaw_ - radians); }
+    // the right stick's turns taken back: the view faces as it began (the Free Roam Camera when the Cyclos Hands go off:
+    // facing the bow again). False when it was not turned
+    bool boat_turn_reset() {
+        const bool turned = boatYaw_ != boatYaw0_;
+        boatYaw_ = boatYaw0_;
+        return turned;
+    }
+    // the boat view's tracking space in the world (the same mapping boat_view_pose uses): a tracking-space point to the
+    // world, to_game_point(boat_view_mapping(...), p). The God Hands find what they touch through it
+    WorldMapping boat_view_mapping(Vec3 anchor, float heading, float scale) const {
+        WorldMapping m;
+        m.anchor = anchor;
+        m.heading = wrap_radians(heading - boatYaw_);
+        m.unitsPerMetre = scale;
+        m.origin = boatOrigin_;
+        return m;
+    }
     Pose boat_view_pose(const Pose& head, Vec3 anchor, float heading, float maxHeadOffset, float scale) const {
         WorldMapping m;
         m.anchor = anchor;
@@ -298,7 +320,7 @@ private:
     bool leanBegun_ = false;
     int boatView_ = 0;  // the boat's view drawn (0: none), from where the head was when it began
     Vec3 boatOrigin_;
-    float boatYaw_ = 0;
+    float boatYaw_ = 0, boatYaw0_ = 0;  // (the view's yaw now, and as it began)
     Quat prevView_, curView_;
     int64_t viewTime_ = 0;
     bool havePrev_ = false, haveCur_ = false;

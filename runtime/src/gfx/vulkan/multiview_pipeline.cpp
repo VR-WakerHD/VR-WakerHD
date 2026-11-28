@@ -4,6 +4,7 @@
 // A guest pipeline's multiview twin: multiview_pipeline.h.
 #include "crash_track.h"
 #include "multiview_pipeline.h"
+#include "platform/host.h"
 #include "stereo_switches.h"
 
 #include "backend.h"
@@ -147,6 +148,7 @@ bool make(Job& job, std::string& error) {
 }
 
 void run() {
+    host::set_thread_name("Vulkan twins");  // (2026-11-27: not the render thread's name it inherits)
     for (;;) {
         Job job;
         {

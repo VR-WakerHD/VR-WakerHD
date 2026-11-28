@@ -31,6 +31,8 @@ Config config();
 // vr.desktopView / vr.desktopViewFill (vr_config.h) for the renderer's desktop window, each frame without the settings'
 // lock: 0 left eye, 1 right eye, 2 both side by side, 3 off, 4 / 5 both left / right dominant; `fill`: the picture fills the window (cropped)
 int desktop_view(bool& fill);
+// vr.sunShadows (vr_config.h), without the settings' lock: false while the shadow map is not drawn
+bool sun_shadows();
 namespace game {
 // the telescope's magnification for a main-camera projection with the game's field of view (degrees): 1 outside it
 float telescope_magnification(float gameFovyDegrees);
@@ -116,7 +118,11 @@ void set_app_background(bool on);
 void set_xr_unfocused(bool on);
 // the session idle (it ended or has not begun): the next one holds the game only once it has been focused
 void set_xr_session_idle();
+// (2026-11-28) the session stopped after it ran (the headset off): away until it begins again or is lost
+void set_xr_session_stopped(bool on);
 bool headset_away();
+// Android: the app is in the background (no window): nothing should be drawn. Always false elsewhere
+bool app_background();
 
 #ifdef WWHD_VR
 xr::Session& session();

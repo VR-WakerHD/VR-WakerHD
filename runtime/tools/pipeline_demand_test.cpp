@@ -1,3 +1,4 @@
+#include "gfx/vulkan/pending_cause.h"
 #include "gfx/vulkan/pipeline_demand.h"
 #include "pipeline_state_fixture.h"
 #include "gfx/vulkan/stutter_trace.h"
@@ -12,6 +13,11 @@
 #include <type_traits>
 #include <new>
 #include <cstdlib>
+
+// (backend.cpp's, which this test doesn't link: pipeline_demand.cpp notes there what the render thread waits for)
+namespace gfxvk {
+PendingCause& pending_cause() { thread_local PendingCause c; return c; }
+}  // namespace gfxvk
 
 using namespace gfxvk;
 namespace {

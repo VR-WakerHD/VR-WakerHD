@@ -476,29 +476,76 @@ bool eye_picture(const Surface* s) {
 }
 bool is(const Surface* s) { return s && ((s == &g_surface[0] && g_surface[0].image) || (s == &g_surface[1] && g_surface[1].image)); }
 constexpr uint32_t kHandsGx2Format = 0x41A;  // (GX2 RGBA8 sRGB, as the UI layer's: 8 bits of coverage)
+// (2026-11-27) the hands layer's colour and Link's own depth: one image both eyes share, a layer an eye
+// (create_eye_pair), so his draws are drawn once for both eyes like the world's. With an image an eye each of his draws
+// was drawn twice, eye 1's held and flushed before the next two-eye draw: a Quest 3S log in first person had 36 of his
+// draws a frame, 5 flushes, the render thread's multiview setup 4 to 13 us a draw (0.7 to 2.2 in third person), about
+// 2.5 to 9 ms a frame. On by default on a standalone headset (a Quest, Lepton); a PC keeps an image an eye.
+// WWHD_VR_HANDS_TWO_EYE=0 / 1 overrides it
+bool two_eye_images() {
+  static const bool on = [] {
+    const char* e = std::getenv("WWHD_VR_HANDS_TWO_EYE");
+    bool v = false;
+    if (e) v = *e != '0';
+#ifdef __ANDROID__
+    else v = quest_theater::standalone_headset();
+#endif
+    LOG("[vr hands] his images: %s", v ? "one image both eyes share, a layer an eye (his draws drawn once for both eyes; "
+                                         "WWHD_VR_HANDS_TWO_EYE=0: an image an eye)"
+                                       : "an image an eye (WWHD_VR_HANDS_TWO_EYE=1: one both eyes share)");
+    return v;
+  }();
+  return on;
+}
+// a private surface of `like`'s size in `format` (no image yet): the hands image's and his depth's settings
+void private_like(Surface& s, const Surface& like) {
+  s = like;
+  s.own_image_only();
+  s.mipChain.reset(); s.forget_replacement();
+  s.image = VK_NULL_HANDLE; s.memory = VK_NULL_HANDLE; s.view = VK_NULL_HANDLE;
+  s.layerViews.clear(); s.sampledViews.clear(); s.guestLayout.reset();
+  s.addr = s.mipAddr = 0;
+  s.slices = s.mips = 1;
+  s.dim = uint32_t(Latte::E_DIM::DIM_2D);
+  s.gpuWritten = true;  // (a private image: never uploaded from guest memory)
+  s.dirty = false;
+}
+// both eyes' surfaces of a pair made again (`like`'s size): eye 1's half destroyed first (its owner's image stays),
+// so eye 0's image never moves its twin into an image of its own. True: one image both eyes share
+bool remake_pair(Surface (&pair)[2], const Surface& like, void (*settings)(Surface&)) {
+  end_encoder();
+  destroy_surface_image(&pair[1]);
+  destroy_surface_image(&pair[0]);
+  for (Surface& s : pair) {
+    private_like(s, like);
+    if (settings) settings(s);
+  }
+  return create_eye_pair(&pair[0], &pair[1], {like.extent.width, like.extent.height, 1});
+}
 Surface* surface(int eye, const Surface* like) {
   static const FormatInfo handsFormat = format_info(kHandsGx2Format, false);
   Surface& s = g_surface[eye & 1];
   const uint32_t w = like->extent.width, h = like->extent.height;
   if (!w || !h) return nullptr;
   if (!s.image || s.extent.width != w || s.extent.height != h || s.width != like->width || s.height != like->height) {
-    end_encoder();
-    destroy_surface_image(&s);
-    s = *like;
-    s.own_image_only();
-    s.mipChain.reset(); s.forget_replacement();
-    s.image = VK_NULL_HANDLE; s.memory = VK_NULL_HANDLE; s.view = VK_NULL_HANDLE;
-    s.layerViews.clear(); s.sampledViews.clear(); s.guestLayout.reset();
-    s.addr = s.mipAddr = 0;
-    s.slices = s.mips = 1;
-    s.dim = uint32_t(Latte::E_DIM::DIM_2D);
-    s.format = kHandsGx2Format;
-    s.fmt = handsFormat;
-    s.gpuWritten = true;  // (a private image: never uploaded from guest memory)
-    s.dirty = false;
-    create_surface_image(&s, false, {w, h, 1});
-    g_drawnFrame[eye & 1] = ~uint64_t{0};
-    LOG("[vr hands] eye %d image %ux%u", eye & 1, w, h);
+    if (two_eye_images()) {
+      const bool shared = remake_pair(g_surface, *like, [](Surface& p) {
+        p.format = kHandsGx2Format;
+        p.fmt = format_info(kHandsGx2Format, false);
+      });
+      g_drawnFrame[0] = g_drawnFrame[1] = ~uint64_t{0};
+      LOG("[vr hands] both eyes' images %ux%u: %s", w, h,
+          shared ? "one image, a layer an eye" : "an image an eye (multiview targets off)");
+    } else {
+      end_encoder();
+      destroy_surface_image(&s);
+      private_like(s, *like);
+      s.format = kHandsGx2Format;
+      s.fmt = handsFormat;
+      create_surface_image(&s, false, {w, h, 1});
+      g_drawnFrame[eye & 1] = ~uint64_t{0};
+      LOG("[vr hands] eye %d image %ux%u", eye & 1, w, h);
+    }
   }
   if (g_drawnFrame[eye & 1] != R.frame) {
     g_drawnFrame[eye & 1] = R.frame;
@@ -507,7 +554,8 @@ Surface* surface(int eye, const Surface* like) {
     // (2026-11-14: starting it at alpha 1 did not bring the Master Sword's glow back in a headset run (its draws over
     // the empty background come out a faint dark halo, added onto the world: no glow); the user chose the glow off)
     const VkClearColorValue clear{};
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // (the eye's own layer: with one image both eyes share, eye 1's is layer 1)
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, s.baseLayer, 1};
     record::vkCmdClearColorImage(command_buffer(), s.image, s.layout, &clear, 1, &range);
   }
   return &s;
@@ -570,7 +618,7 @@ void save_depth(int eye, Surface* depth, uint32_t slice) {
   // depth with his earlier draws (as the game draws them), so the depth kept at its end holds all of them
   const bool accumulate = g_combinedFrame[eye] == R.frame && g_depthTarget[eye] == depth &&
                           g_depthTargetLayer[eye] == layer && g_depthCombined[eye].image;
-  if (accumulate) copy_depth(g_depthCombined[eye], 0, *depth, layer);
+  if (accumulate) copy_depth(g_depthCombined[eye], g_depthCombined[eye].baseLayer, *depth, layer);
   if (tracing())
     LOG("[vr hands trace] frame %llu eye %d: his bracket begins (depth %p layer %u)%s", (unsigned long long)R.frame, eye,
         (const void*)depth, layer, accumulate ? ", from his earlier draws' depth" : "");
@@ -604,15 +652,32 @@ void make_like(Surface& s, const Surface& like) {
 // the shading passes' swaps on PC, now 2 plus the swaps); it is also the depth with him the passes and the frame's end
 // read (g_depthCombined). His later brackets of the frame go on in it (the world drawn between them is hidden from him
 // at the frame's end, vr_genframe dilate)
+// (2026-11-27) Link's own depth image of `eye`, the size and format of `like`: with two_eye_images one image both eyes
+// share, a layer an eye (his draws then drawn once for both eyes), else an image of its own (make_like). Made again
+// for both eyes at once only when the size or format changes (both eyes' contents of that frame copied in again)
+void ensure_combined(int eye, const Surface& like) {
+  Surface& c = g_depthCombined[eye & 1];
+  if (!two_eye_images()) {
+    make_like(c, like);
+    return;
+  }
+  auto fits = [&](const Surface& s) {
+    return s.image && s.extent.width == like.extent.width && s.extent.height == like.extent.height &&
+           s.fmt.pixel == like.fmt.pixel;
+  };
+  if (fits(g_depthCombined[0]) && fits(g_depthCombined[1])) return;
+  remake_pair(g_depthCombined, like, nullptr);
+  g_combinedFrame[0] = g_combinedFrame[1] = ~uint64_t{0};  // (neither eye's copy of this frame is in them now)
+}
 Surface* own_depth(int eye, Surface* depth, uint32_t slice) {
   eye &= 1;
   if (!depth || !depth->image) return nullptr;
   const uint32_t layer = depth->baseLayer + slice;
   Surface& c = g_depthCombined[eye];
   if (g_combinedFrame[eye] != R.frame || g_depthTarget[eye] != depth || g_depthTargetLayer[eye] != layer || !c.image) {
-    make_like(c, *depth);
+    ensure_combined(eye, *depth);
     if (!c.image) return nullptr;
-    copy_depth(*depth, layer, c, 0);
+    copy_depth(*depth, layer, c, c.baseLayer);  // (the eye's own layer: layer 1 for eye 1 in a shared image)
     // (back as an attachment at once: the main pass's depth is never left in a transfer layout, which the second
     // drawing thread drawing into it beside the scene's thread does not expect)
     transition_image(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -675,10 +740,11 @@ void restore_eye(int eye) {
 #if defined(__ANDROID__) || defined(__aarch64__)
     if (false) {  // (a standalone headset: no second shadow pass, so no depth with his hands kept)
 #else
-    make_like(g_depthCombined[eye], *target);
+    ensure_combined(eye, *target);
     if (g_depthCombined[eye].image) {
 #endif
-      copy_depth(*target, g_depthSavedLayer[eye], g_depthCombined[eye], 0);  // (with his hands: for the passes below)
+      copy_depth(*target, g_depthSavedLayer[eye], g_depthCombined[eye],
+                 g_depthCombined[eye].baseLayer);  // (with his hands: for the passes below)
       g_depthTarget[eye] = target;
       g_depthTargetLayer[eye] = g_depthSavedLayer[eye];
       g_combinedFrame[eye] = R.frame;
@@ -722,7 +788,7 @@ void swap_in() {
     make_like(g_depthWorld[eye], *t);
     if (!g_depthWorld[eye].image) continue;
     copy_depth(*t, g_depthTargetLayer[eye], g_depthWorld[eye], 0);       // (the world as it is now)
-    copy_depth(g_depthCombined[eye], 0, *t, g_depthTargetLayer[eye]);    // (with him)
+    copy_depth(g_depthCombined[eye], g_depthCombined[eye].baseLayer, *t, g_depthTargetLayer[eye]);    // (with him)
     g_swappedEye[eye] = any = true;
   }
   if (!any) return;
@@ -755,7 +821,7 @@ void swap_in_eye(int eye) {
   make_like(g_depthWorld[eye], *t);
   if (!g_depthWorld[eye].image) return;
   copy_depth(*t, g_depthTargetLayer[eye], g_depthWorld[eye], 0);
-  copy_depth(g_depthCombined[eye], 0, *t, g_depthTargetLayer[eye]);
+  copy_depth(g_depthCombined[eye], g_depthCombined[eye].baseLayer, *t, g_depthTargetLayer[eye]);
   g_swappedEye[eye] = true;
   g_swapIn = true;
   g_swapFrame = R.frame;
@@ -947,7 +1013,7 @@ void before_draw(gfx::ProgramKind kind, int eye) {
   Surface& target = *g_depthTarget[eye];
   if (reads_depth(kind)) {
     if (!g_combinedIn[eye] && g_depthCombined[eye].image) {
-      copy_depth(g_depthCombined[eye], 0, target, g_depthTargetLayer[eye]);
+      copy_depth(g_depthCombined[eye], g_depthCombined[eye].baseLayer, target, g_depthTargetLayer[eye]);
       g_combinedIn[eye] = true;
     }
   } else if (g_combinedIn[eye] && g_depthSave[eye].image) {
@@ -3746,9 +3812,11 @@ VkSampler resolve_sampler(const uint32_t* r, vk::Shader* sh, uint32_t unit, cons
   // (resolve_texture): its levels in front of the guest's (0 on every guest surface), and the forced anisotropy the
   // guest's own levels decide (a single-level original gets none with its replacement either)
   const Surface* levels = guest ? guest : s;
+  // (an alpha-tested draw: no forced anisotropy, gfx/artistic_mips.h no_forced_aniso; Dragon Roost Cavern's fire stream)
+  const bool alphaTested = ::gfx::artistic_mips::no_forced_aniso(r[REGADDR::SX_ALPHA_TEST_CONTROL]);
   return sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
                  s->fmt.kind != FormatInfo::FLOAT,
-                 !levels->gpuWritten && levels->mips > 1 && !levels->artisticMips, s->linearFiltering,
+                 !levels->gpuWritten && levels->mips > 1 && !levels->artisticMips && !alphaTested, s->linearFiltering,
                  s->artisticMips && R.samplerMipLodBias ? g_artisticBias.bias : 0.0f, s->lodOffset);
 }
 // ---------------------------------------------------------------- batched same-state runs
@@ -4514,6 +4582,11 @@ VkDescriptorSet stage_descriptor_set(bool vertex, VkDescriptorSetLayout layout,
       LOG("[vulkan] kept descriptor sets per frame%s: %.0f reused, %.1f written, %.2f drops; %u kept",
           drawThread ? (scene_thread::on_scene_b() ? " (scene thread B)" : " (scene thread A)") : "", k.hits / f,
           k.made / f, k.drops / f, k.sets);
+      // (2026-11-26) what dropped them (the render thread's line only: the counts are every thread's)
+      if (!drawThread) {
+        const std::string why = take_descriptor_drops();
+        if (!why.empty()) LOG("[vulkan] kept descriptor sets dropped by (600 frames):%s", why.c_str());
+      }
       k.hits = k.made = k.drops = 0;
       k.frame0 = R.frame;
     }
@@ -4794,6 +4867,13 @@ static void trace_pass(const std::array<Surface *, 8> &colors, uint32_t ncolor, 
 static bool sun_atlas_target(const uint32_t* r) {
   return r[mmDB_HTILE_DATA_BASE]==((1024u<<16)|1024u) && r[gx2::kDepthSlicesReg]==3 &&
       LatteMRT::GetActiveDepthBufferMask(*reinterpret_cast<const LatteContextRegister*>(r));
+}
+// the sun atlas's draws left out: WWHD_VK_SKIP_SUN_ATLAS=1 (diagnostics), or Disable shadow map in a VR session
+// (vr.sunShadows off). Its clears stay (the game's own, one before each cascade), so the map holds no caster: every
+// lookup into it is lit. Both ways to draw (one draw, draw_stereo_one; a held run, draw_stereo) take it
+static bool skip_sun_atlas() {
+  static const bool env=[]{const char* e=std::getenv("WWHD_VK_SKIP_SUN_ATLAS");return e&&!std::strcmp(e,"1");}();
+  return env || render::sun_shadows_off();
 }
 // (stage 3.2) an atlas draw whose registers alone show it writes no colour (LatteMRT::GetActiveColorBufferMask without
 // the pixel shader: colour writes disabled, or no colour target both unmasked and bound): view-independent, so the
@@ -5334,6 +5414,7 @@ bool multiview_draw(const uint32_t* r, vk::Shader* vs, vk::Shader* ps, Pipeline&
   return true;
 }
 namespace scene_thread { extern std::atomic<uint64_t> g_threadDrawNs, g_threadDraws; }  // (below: diagnostics)
+void log_render_kinds(double frames);  // (below, draw_stereo_one's: the render thread's own draws by kind)
 // (docs/VR_SCENE_THREADS.md, "S6: the tail on the render thread") the tail: the part ends where the second drawing
 // thread's span does, and the render thread draws the rest of the frame itself (no new part until the next).
 // Off by default. WWHD_VK_SCENE_TAIL=1 always: in the 4,000-draw views it gained 78.8 to 87.1 fps, but it cost the
@@ -5589,8 +5670,12 @@ void scene_split_frame_end() {
     g_renderPartNs = g_renderPartDraws = 0;
   }
   if (switches::kSceneThread) {
-    LOG("[vulkan scene thread] used in %.0f%% of frames (after a frame of %u scene draws or more)",
-        100.0 * double(g.threadFrames) / f, switches::scene_thread_min_draws());
+    if (switches::scene_thread_min_draws() == switches::kSceneThreadNever)
+      LOG("[vulkan scene thread] not used (a Quest's default: the render thread draws the scene; "
+          "WWHD_VK_SCENE_THREAD_MIN_DRAWS=700 uses it)");
+    else
+      LOG("[vulkan scene thread] used in %.0f%% of frames (after a frame of %u scene draws or more)",
+          100.0 * double(g.threadFrames) / f, switches::scene_thread_min_draws());
     g.threadFrames = 0;
     if (switches::kSceneTwo) {
       scene_thread::log_b(f, g.runFrames ? double(g.runDraws) / double(g.runFrames) : 0.0);
@@ -5621,6 +5706,22 @@ void scene_split_frame_end() {
       }
       LOG("[vulkan scene thread] drawing threads' draw phases, us a draw (%llu sampled):%s; sum %.2f", (unsigned long long)n,
           ph.c_str(), sum);
+      // (rprof::light) the render thread's own draws, the same way
+      uint64_t rns[rprof::kDrawPhases];
+      const uint64_t rn = rprof::render_light_phases(rns);
+      if (rn) {
+        std::string rph;
+        double rsum = 0;
+        for (int p = 0; p < rprof::kDrawPhases; ++p) {
+          char part[48];
+          std::snprintf(part, sizeof part, " %s %.2f", names[p], double(rns[p]) / 1e3 / double(rn));
+          rph += part;
+          rsum += double(rns[p]) / 1e3 / double(rn);
+        }
+        LOG("[vulkan scene thread] the render thread's draw phases, us a draw (%llu sampled):%s; sum %.2f",
+            (unsigned long long)rn, rph.c_str(), rsum);
+      }
+      log_render_kinds(f);
     }
     LOG("[vulkan scene thread] draw threads' register jobs per frame: %.2f whole-file loads, %.0f writes of %.0f words; "
         "loads by block checked %llu, registers that differed %llu", DrawThread::g_loads.exchange(0) / f,
@@ -5685,7 +5786,26 @@ const bool kSameL3 = switches::env_on("WWHD_VK_SCENE_THREAD_SAME_L3");
 constinit thread_local bool onSceneThreadTls = false;
 constinit thread_local bool onSceneBTls = false;  // (stage S6) the second drawing thread
 enum : uint32_t { kPass = DrawThread::kUser, kDraw, kEndEye1, kState, kClearColor, kClearDepth, kCopy, kScan,
-                  kEndA1, kEndB, kDoneB, kDrawRun, kHandsOn, kHandsOff };
+                  kEndA1, kEndB, kDoneB, kDrawRun, kHandsOn, kHandsOff, kAwaitHands };
+// (2026-11-25, a Quest 3S log: the second drawing thread drew 0 to 60 draws a frame of 900 to 1,300 in the main run,
+// 0 to 0.46 spans a frame, while the scene's thread drew 533 at 22 us and the render thread waited 12.5 ms at the join:
+// in first person Link's lists come early in the main pass, and any of his brackets in the part kept the second thread
+// from starting for the rest of it.) His brackets copy the eye's depth at their start and put it back at their end
+// (kStateHands on the scene's thread): the second thread, drawing into the same target, must only start after the
+// scene's thread has done that. So his brackets' marks handed over (render thread) and done there (scene's thread) are
+// counted, and a span begun after one waits for the scene's thread to reach it (kAwaitHands), then draws beside it
+// (not inside a bracket: hands_layer::dispatch_inside, the render thread's place)
+uint64_t g_handsEndsHanded = 0;                 // (render thread)
+std::atomic<uint64_t> g_handsEndsDone{0};       // (the scene's thread)
+std::atomic<uint64_t> g_handsAwaits{0}, g_handsAwaitNs{0}, g_handsAwaitTimeouts{0};  // (diagnostics)
+// (2026-11-25, a PC log: B every frame now, but A 1,154 draws to B's 484, the render thread waiting 7.7 ms for A, and
+// B's start drifting later) the span's own wait for his brackets (its share in A's wait for B at A1's end, which is
+// not B drawing too much: set_main_run leaves it out), and where in the main run his last bracket ended (render thread:
+// this frame's, and last frame's, where B may start at the earliest so his bracket never cuts its span short)
+std::atomic<uint64_t> g_spanHandsAwaitNs{0};
+std::atomic<int64_t> g_lastHandsAwaitNs{0};
+uint32_t g_handsEndThis = 0, g_handsEndLast = 0;
+uint64_t g_handsEndPctSum = 0, g_handsEndFrames = 0;  // (diagnostics) his brackets' end, % of the main run
 // (stage S6) the scene's thread's span before the second thread's (A1) and the second thread's (B): A1 recorded, B
 // done, the waits for them, and B's counters (diagnostics)
 struct Split {
@@ -5769,6 +5889,7 @@ private:
     if (!switches::env_on("WWHD_VK_SCENE_THREAD_NO_BOOST")) host::boost_thread_priority();
     core_groups::place_current_thread(core_groups::Role::Scene, name_);  // (WWHD_VK_PLACE_THREADS=0: not placed)
     thread_sampler::add_current_thread(name_);  // (WWHD_SAMPLE_THREADS profiles)
+    host::set_thread_name(b_ ? "Vulkan scene B" : "Vulkan scene");  // ([perf] all threads: by name)
     set_thread_upload_blocks(uploads_);
     set_thread_descriptor_pool(pool_);
   }
@@ -5819,7 +5940,7 @@ private:
       struct Sampled {
         bool on;
         ~Sampled() { if (on) rprof::end_thread_draw(); }
-      } sampled{rprof::enabled() && (++phaseCounter_ & 15) == 0};
+      } sampled{rprof::enabled() ? (++phaseCounter_ & 15) == 0 : rprof::light() && (++phaseCounter_ & 255) == 0};
       if (sampled.on) rprof::begin_thread_draw();
       draw_one(j);
       break;
@@ -5833,6 +5954,27 @@ private:
     }
     case kEndEye1: as_eye1([] { end_encoder(); }); break;  // eye 1's pass ends at the end of its commands
     case kHandsOn: overlap::handsThreadTls = true; break;   // (docs/VR_HANDS_LAYER_PLAN.md: Link's span)
+    case kAwaitHands: {  // (the second drawing thread) Link's brackets so far done on the scene's thread first
+      if (g_handsEndsDone.load(std::memory_order_acquire) >= j.u) break;
+      const auto t0 = std::chrono::steady_clock::now();
+      while (g_handsEndsDone.load(std::memory_order_acquire) < j.u) {
+        // (a bracket's end never reached within 200 ms: the second thread off for the session, logged, and it goes on)
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(200)) {
+          g_handsAwaitTimeouts.fetch_add(1, std::memory_order_relaxed);
+          if (!g_split.off.exchange(true))
+            LOG("[vulkan scene thread] second drawing thread: Link's bracket's end not reached on the scene's thread "
+                "within 200 ms: off for this session");
+          break;
+        }
+        std::this_thread::yield();
+      }
+      g_handsAwaits.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t awaited = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - t0).count());
+      g_handsAwaitNs.fetch_add(awaited, std::memory_order_relaxed);
+      g_spanHandsAwaitNs.fetch_add(awaited, std::memory_order_relaxed);
+      break;
+    }
     case kHandsOff: overlap::handsThreadTls = false; break;
     case kEndA1: {
       // (stage S6, the scene's thread) A1 ends here: its passes end and its eye 1 halves follow, so the second drawing
@@ -5845,6 +5987,8 @@ private:
         g_sceneBothDoneNs.store(tail_now_ns(), std::memory_order_release);  // (the tail's rule: A2 starts here)
         g_split.lastBWaitNs.store(int64_t(g_split.spanBWaitNs.exchange(0, std::memory_order_relaxed)),
                                   std::memory_order_relaxed);
+        g_lastHandsAwaitNs.store(int64_t(g_spanHandsAwaitNs.exchange(0, std::memory_order_relaxed)),
+                                 std::memory_order_relaxed);
         g_split.lastAWaitNs.store(int64_t(aWaited), std::memory_order_release);
       }
       b_commit_reads();  // (its reads' layouts, after A1's commands and before its own)
@@ -5895,6 +6039,7 @@ private:
         const bool ended = hands_layer::g_execDepth > 0 && depth == 0;
         hands_layer::g_execDepth = depth;
         if (ended) in_order([] { hands_layer::restore_eye(stereoEye()); });
+        g_handsEndsDone.fetch_add(1, std::memory_order_release);  // (kAwaitHands: every mark of his, done)
         break;
       }
       }
@@ -6121,7 +6266,7 @@ stereo::LayoutState g_handed;
 bool g_handedClip = false;
 // (stage S6, render thread) the second drawing thread's span: the main geometry run's later half, last frame's
 bool g_bActive = false, g_bUsed = false;
-bool g_handsInPart = false;  // (docs/VR_HANDS_LAYER_PLAN.md) Link's brackets handed in this part: no second thread
+bool g_handsInPart = false;  // (docs/VR_HANDS_LAYER_PLAN.md) Link's brackets handed in this part (since 2026-11-25 the second thread starts after them: kAwaitHands)
 uint32_t g_runFirst = 0, g_runEnd = 0;
 // (docs/VR_SCENE_THREADS.md, "S6: the split balanced") where in the run the second drawing thread's span starts, as a
 // share of it: half to start, then balanced by A's wait for it at A1's end (later after a wait over 0.1 ms, earlier
@@ -6149,6 +6294,11 @@ void switch_to_b() {
   b.pass = {};
   b.eye1Stream = stereo_part_b_eye1_stream();
   b.begin(stereo_part_b_stream());  // (its machine loaded from the render thread's registers, forwarded to from now)
+  if (g_handsEndsHanded > g_handsEndsDone.load(std::memory_order_acquire)) {  // (Link's brackets done there first)
+    DrawThread::Job await{kAwaitHands};
+    await.u = g_handsEndsHanded;
+    b.add(await);
+  }
   DrawThread::Job pass{kPass};
   pass.a[0] = g_handed.drawDepth;
   pass.a[1] = g_handed.photograph;
@@ -6511,12 +6661,23 @@ void set_main_run(uint32_t first, uint32_t end) {
   // B waiting for A1 (a surface A1 still changes, nearer A1's end the later B starts) moves it earlier; A waiting for B
   // later; neither: a little earlier, B taking more (the headset run of 2026-11-03: by A's wait alone it went to 80 %
   // and B then waited for A1 0.8 to 1.7 ms a frame)
-  const int64_t aWaited = g_split.lastAWaitNs.exchange(-1, std::memory_order_acquire);
+  const int64_t aWaitedAll = g_split.lastAWaitNs.exchange(-1, std::memory_order_acquire);
   const int64_t bWaited = g_split.lastBWaitNs.load(std::memory_order_relaxed);
+  // (2026-11-25) A's wait for B less B's own wait for Link's brackets (its late start, not its share: by A's wait alone
+  // the balance moved B later and its share shrank while A, the frame's longest, drew 1,154 draws to its 484)
+  const int64_t aWaited = aWaitedAll < 0 ? aWaitedAll
+                          : std::max<int64_t>(0, aWaitedAll - g_lastHandsAwaitNs.exchange(0, std::memory_order_relaxed));
   if (aWaited >= 0 && !kBStartFixed) {
     const float step = bWaited > aWaited + 100000 ? -0.02f : aWaited > 100000 ? 0.02f : -0.01f;
     g_bStart = std::clamp(g_bStart + step, 0.3f, 0.8f);
   }
+  // his last bracket's end this frame, for the next frame's earliest start (and the log: where it lies in the run)
+  g_handsEndLast = g_handsEndThis > first && g_handsEndThis < end ? g_handsEndThis : 0;
+  if (g_handsEndLast && end > first) {
+    g_handsEndPctSum += uint64_t(100.0 * double(g_handsEndLast - first) / double(end - first));
+    ++g_handsEndFrames;
+  }
+  g_handsEndThis = 0;
 }
 void log_b(double frames, double runDraws) {
   const auto take = [](std::atomic<uint64_t>& v) { return double(v.exchange(0, std::memory_order_relaxed)); };
@@ -6535,6 +6696,16 @@ void log_b(double frames, double runDraws) {
   LOG("[vulkan scene thread] second drawing thread's waits for A1 per frame, before: a layout %.2f, an upload %.2f, an "
       "image destroyed %.2f, other %.2f; %.1f textures made ready at the parts' starts", layouts / frames,
       uploads / frames, images / frames, others / frames, prepared / frames);
+  {
+    const double awaits = take(g_handsAwaits), awaitNs = take(g_handsAwaitNs), timeouts = take(g_handsAwaitTimeouts);
+    if (awaits)
+      LOG("[vulkan scene thread] second drawing thread: %.2f spans a frame began after Link's brackets, waiting %.3f ms "
+          "for the scene's thread to finish them (%.0f timed out); his last bracket ended at %.0f%% of the main run "
+          "(%llu frames)", awaits / frames, awaitNs / 1e6 / frames, timeouts,
+          g_handsEndFrames ? double(g_handsEndPctSum) / double(g_handsEndFrames) : 0.0,
+          (unsigned long long)g_handsEndFrames);
+    g_handsEndPctSum = g_handsEndFrames = 0;
+  }
 }
 void begin(DeferredCommands* stream, DeferredCommands* eye1Stream) {
   auto& w = worker();
@@ -6574,9 +6745,11 @@ bool draw(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
         return false;
       }
     }
-    if (!g_bActive && !g_bUsed && !g_handsInPart && !hands_layer::dispatch_inside() &&
+    // (2026-11-25) and not before where Link's last bracket ended last frame: a bracket after B's start ends its span
+    if (!g_bActive && !g_bUsed && !hands_layer::dispatch_inside() &&
         !g_split.off.load(std::memory_order_relaxed) && g_runEnd >= g_runFirst + 2 * kMinBDraws &&
-        t_drawIndex >= g_runFirst + uint32_t(g_bStart * float(g_runEnd - g_runFirst)) && t_drawIndex + kMinBDraws <= g_runEnd)
+        t_drawIndex >= g_runFirst + uint32_t(g_bStart * float(g_runEnd - g_runFirst)) && t_drawIndex >= g_handsEndLast &&
+        t_drawIndex + kMinBDraws <= g_runEnd)
       switch_to_b();
   }
   // (a chunk of a held run drawn here, draw_stereo's: never handed over without its run)
@@ -6601,7 +6774,14 @@ bool hand_state(int kind, const uint32_t* words, uint32_t n) {
   switch_back();  // (stage S6: the second drawing thread's span is draws only)
   // (docs/VR_HANDS_LAYER_PLAN.md) Link's brackets copy the eyes' depth (a layout change of the main pass's target), so
   // the second drawing thread, drawing into it beside the scene's thread, does not start in a part that has them
-  if (kind == render::kStateHands) g_handsInPart = true;  // (by the game's marks alone: dispatch_inside)
+  if (kind == render::kStateHands) {  // (by the game's marks alone: dispatch_inside)
+    g_handsInPart = true;
+    ++g_handsEndsHanded;  // (kAwaitHands: every mark of his handed, each done on the scene's thread)
+    static uint32_t handedDepth = 0;  // (the depth handed so far: an end is open -> 0, not every mark at 0)
+    const uint32_t depth = n ? words[0] : 0;
+    if (handedDepth && !depth) g_handsEndThis = t_drawIndex;  // (his bracket closed here: set_main_run)
+    handedDepth = depth;
+  }
   if (kind == render::kStateLayoutContent) {  // (as the scene's thread will apply it: the switch's copy, g_handed)
     g_handedClip = n && words[0];
     if (n >= 2) {
@@ -6970,6 +7150,7 @@ BatchVariant* batch_variant(vk::Shader* base, uint32_t blocks) {
   slot->layout.support = blocks >> 16 & 1;
   slot->layout.supportBytes = uint32_t((std::max(base->uniforms.offset_endOfBlock, 16) + 15) & ~15);  // (pack_uniforms_into)
   std::thread([v = slot, source = base->retainedSource, maxRange = R.properties.limits.maxUniformBufferRange] {
+    host::set_thread_name("Vulkan variant");  // (2026-11-27: not the render thread's name it inherits)
     std::string glsl, why;
     bool ok = false;
     try {
@@ -7179,6 +7360,9 @@ void draw_stereo(const uint32_t *r,uint32_t prim,uint32_t count,uint32_t indexTy
   // (diagnostics) WWHD_VK_BATCH_REFUSE=1: every held run drawn draw by draw (gx2 times both ways: WWHD_VK_BATCH_STATS)
   static const bool refuse = switches::env_on("WWHD_VK_BATCH_REFUSE");
   if (sun_atlas_target(r)) {
+    // (Disable shadow map / WWHD_VK_SKIP_SUN_ATLAS) the run taken with nothing drawn, as draw_stereo_one leaves out
+    // the atlas's single draws
+    if (skip_sun_atlas()) { draw_batch::consumed() = true; return; }
     // a sun atlas run: to the atlas's thread, which draws it from its own registers (batch_draw_run), when the draws
     // write no colour (eye 1 draws none of them: draw_stereo_one's atlas branch); else gx2 draws it draw by draw
     if (refuse || !atlas_thread::running() || !atlas_draw_writes_no_colour(r)) return;
@@ -7263,13 +7447,31 @@ static void motion_key_draw(const uint32_t* r, uint32_t prim, uint32_t count, ui
   const uint32_t pieces = t_sceneRun ? t_sceneRun->count : 1;
   for (uint32_t k = 0; k < pieces; ++k) motion_store().key(t_drawIndex + k, key);
 }
+// (render thread, diagnostics) its own draws by kind (draw_stereo_one): all of them, the timed ones and their time
+static uint64_t* render_kind_draws() { static uint64_t v[3] = {}; return v; }
+static uint64_t* render_kind_timed() { static uint64_t v[3] = {}; return v; }
+static uint64_t* render_kind_ns() { static uint64_t v[3] = {}; return v; }
+void log_render_kinds(double frames) {
+  static const char* names[3] = {"the game's UI", "Link's hands layer", "other"};
+  std::string parts;
+  for (int k = 0; k < 3; ++k) {
+    char part[96];
+    std::snprintf(part, sizeof part, "%s%.0f %s (%.2f us each, %llu timed)", k ? "; " : "",
+                  frames > 0 ? double(render_kind_draws()[k]) / frames : 0.0, names[k],
+                  render_kind_timed()[k] ? double(render_kind_ns()[k]) / 1e3 / double(render_kind_timed()[k]) : 0.0,
+                  (unsigned long long)render_kind_timed()[k]);
+    parts += part;
+    render_kind_draws()[k] = render_kind_timed()[k] = render_kind_ns()[k] = 0;
+  }
+  LOG("[vulkan scene thread] the render thread's own draws per frame: %s", parts.c_str());
+}
 static void draw_stereo_one(const uint32_t *r,uint32_t prim,uint32_t count,uint32_t indexType,
                             uint32_t indexAddr,uint32_t baseVertex,uint32_t instances) {
   // (diagnostics, never for play) WWHD_VK_SKIP_SUN_ATLAS=1: the sun atlas's draws are not drawn at all, so its
   // shadows are wrong. The frame time without them is the most that reusing the atlas between frames could save
   // (docs/VR_PERFORMANCE.md, roadmap 2c)
-  static const bool skipAtlas=[]{const char* e=std::getenv("WWHD_VK_SKIP_SUN_ATLAS");return e&&!std::strcmp(e,"1");}();
-  if(skipAtlas && sun_atlas_target(r)) return;
+  // (2026-11-26) and the VR setting Disable shadow map (vr.sunShadows off): skip_sun_atlas
+  if(sun_atlas_target(r) && skip_sun_atlas()) return;
   if(stereo::frame.mode==stereo::Off) {
     if(t_sceneRun) return;  // (a held run offered to the scene's threads: draw_stereo batches it)
     stereo_select_eye(0);
@@ -7432,6 +7634,28 @@ static void draw_stereo_one(const uint32_t *r,uint32_t prim,uint32_t count,uint3
   // numbers, beside these: the render thread's report)
   static const bool renderPhases=switches::env_on("WWHD_PROF_RENDER_PHASES");
   struct RenderSampled { bool on=false; ~RenderSampled(){ if(on) rprof::end_thread_draw(); } } renderSampled;
+  // (rprof::light, the profiler off) one render-thread draw in 256 timed by phase, in its own pool; and (2026-11-25,
+  // "fix 3": which of its draws cost it 14 to 27 us) each of its draws counted by kind, the timed ones' time by kind:
+  // the game's UI into its own image (ui_layer), Link's hands layer and its shadow pass (hands_layer), the rest
+  struct RenderLight {
+    bool on=false; int kind=0; std::chrono::steady_clock::time_point t0;
+    ~RenderLight(){
+      if(!on) return;
+      rprof::end_render_light_draw();
+      render_kind_ns()[kind]+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count());
+      ++render_kind_timed()[kind];
+    }
+  } renderLight;
+  if(!rprof::enabled() && rprof::light() && !draw_threads::on_draw_thread()) {
+    static uint32_t lightCounter=0;
+    const int kind=ui_layer::candidate()?0:(hands_layer::candidate()||hands_layer::g_inShadowPass)?1:2;
+    ++render_kind_draws()[kind];
+    if((renderLight.on=(++lightCounter&255)==0)) {
+      renderLight.kind=kind;
+      renderLight.t0=std::chrono::steady_clock::now();
+      rprof::begin_render_light_draw();
+    }
+  }
   if(renderPhases && rprof::enabled() && (!switches::kSceneSplit || stereo_part_holding())) [[unlikely]] {  // (the split: its part's)
     static uint32_t counter=0;
     rprof::g_phase_thread()=true;

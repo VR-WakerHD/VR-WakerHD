@@ -139,6 +139,15 @@ inline Verdict check(uint32_t gx2Format, uint32_t width, uint32_t height, uint32
     return v;
 }
 
+// (2026-11-26, Dragon Roost Cavern's fire stream invisible in the headset, shown on the desktop) an alpha-tested draw gets
+// no forced anisotropy: its textures keep the game's own filtering, the one its alpha cut-off was made for. VR forces
+// 16x (anisoVR, on by default) and the fire's column (d_a_obj_flame, Yfire_00: three flame masks multiplied, two of
+// them BC4/BC5, against a 0.608 cut-off) came out under its cut-off at every pixel with it: drawn, nothing shown (with
+// WWHD_ANISO=0 the flames were back). Every alpha-tested draw, not only the fire, for any other draw made the same way.
+// `alphaTestControl`: SX_ALPHA_TEST_CONTROL (bits 0-2 the function, bit 3 enabled); function 7 always passes
+inline bool no_forced_aniso(uint32_t alphaTestControl) {
+    return (alphaTestControl & 8u) && (alphaTestControl & 7u) != 7u;
+}
 // what the renderers add to the LOD bias of an artistic-mip texture drawn into a target at scale (sx, sy)
 inline float resolution_bias(float sx, float sy) {
     const float s = std::min(sx, sy);

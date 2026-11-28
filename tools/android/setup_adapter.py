@@ -60,6 +60,8 @@ def atomic_json(path, value):
 
 
 class Adapter:
+    LTO_ATTEMPTS = 2
+
     def __init__(self, package, storage, port_revision, emit=lambda event: None,
                  pause_requested=lambda: False):
         self.package = Path(package).resolve()
@@ -403,15 +405,34 @@ class Adapter:
         return generated
 
     def compile(self, toolchain, manifest, generated, toolchain_identity, native_run,
-                jobs=1, header_roots=None):
+                jobs=1, header_roots=None, use_profile=True, use_lto=True):
         """Call unchanged compile_gamecode with durable per-object checkpoints.
 
         native_run(command, env=..., cancel=...) returns (returncode, combined_output_bytes).
         toolchain_identity identifies the validated compiler/sysroot bundle.
         The host supplies all SDK header roots; system headers belong to that
         bundle. A pause cancels active native tools and retains verified objects.
+
+        manifest["gamecode_profile"] (optional: a file in the package's sdk): each file
+        is compiled with that profile (PGO). manifest["gamecode_lto"] (optional): for
+        ThinLTO across the game code, done by link. Should the compiler fail on a file,
+        it is compiled again with less (both, ThinLTO alone, the profile alone, neither)
+        and every later file starts from what worked: neither ever fails an
+        installation. use_profile=False, use_lto=False: without it.
         """
         self.boundary()
+        profile_name = manifest.get("gamecode_profile") if use_profile else None
+        profile = (self.package / "sdk" / profile_name).resolve() if profile_name else None
+        if profile is not None and not profile.is_file():
+            profile = None
+        use_lto = bool(use_lto and manifest.get("gamecode_lto"))
+        profile_flags = ["-fprofile-instr-use=" + str(profile), "-Wno-profile-instr-unprofiled",
+                         "-Wno-profile-instr-out-of-date"]
+        # what a file is compiled with, most first: (profile, ThinLTO)
+        levels = [level for level in ((True, True), (False, True), (True, False), (False, False))
+                  if (profile is not None or not level[0]) and (use_lto or not level[1])]
+        lowest = [0]  # the first level not known to fail
+        self.profile_used = self.lto_used = False
         if jobs < 1 or not toolchain_identity:
             raise ValueError("positive jobs and a validated toolchain identity required")
         generated = Path(generated).resolve()
@@ -425,6 +446,8 @@ class Adapter:
             "toolchain": toolchain_identity,
             "command": toolchain.cc, "environment": toolchain.env,
             "flags": manifest["gamecode_cflags"],
+            **({"profile": self.hash_file(profile)} if profile else {}),
+            **({"lto": "thin"} if use_lto else {}),
         }, sort_keys=True).encode()).hexdigest()
         stage = self.storage / ("compile-" + identity)
         objects = stage / "obj"
@@ -480,6 +503,8 @@ class Adapter:
             try:
                 record = json.loads(marker.read_text())
                 if record["identity"] == identity and record["sha256"] == self.hash_file(destination):
+                    self.profile_used |= bool(record.get("profile"))
+                    self.lto_used |= bool(record.get("lto"))
                     completed("reused", source)
                     return SimpleNamespace(returncode=0, stdout=b"")
             except (OSError, ValueError, TypeError, KeyError):
@@ -495,7 +520,25 @@ class Adapter:
             command = list(command)
             command[output_index] = str(pending)
             try:
-                code, output = self.run_native("compile", native_run, command, env)
+                level = lowest[0]
+                while True:
+                    with_profile, with_lto = levels[level]
+                    code, output = self.run_native("compile", native_run, command +
+                                                   (profile_flags if with_profile else []) +
+                                                   (["-flto=thin"] if with_lto else []), env)
+                    made = not code and pending.is_file() and pending.stat().st_size > 0
+                    if made or level + 1 >= len(levels):
+                        break
+                    # the fallback: this file again with less, and the later ones from there
+                    level += 1
+                    with event_lock:
+                        self.boundary()
+                        self.emit({"stage": "compile", "state": "optimization_fallback", "source": source.name,
+                                   "profile": with_profile, "lto": with_lto, "code": code,
+                                   "detail": output.decode("utf-8", "replace")[-500:]})
+                    shutil.rmtree(temporary)
+                    temporary.mkdir()
+                lowest[0] = max(lowest[0], level)
                 if code:
                     return SimpleNamespace(returncode=code, stdout=output)
                 if not pending.is_file() or pending.stat().st_size == 0:
@@ -503,7 +546,11 @@ class Adapter:
                 with pending.open("rb") as stream:
                     os.fsync(stream.fileno())
                 os.replace(pending, destination)
-                atomic_json(marker, {"identity": identity, "sha256": self.hash_file(destination)})
+                atomic_json(marker, {"identity": identity, "sha256": self.hash_file(destination),
+                                     **({"profile": True} if with_profile else {}),
+                                     **({"lto": True} if with_lto else {})})
+                self.profile_used |= with_profile
+                self.lto_used |= with_lto
                 completed("compiled", source)
                 return SimpleNamespace(returncode=0, stdout=output)
             finally:
@@ -524,8 +571,13 @@ class Adapter:
         return result
 
     def link(self, toolchain, manifest, objects, toolchain_identity, native_run,
-             sdk_roots=None):
+             sdk_roots=None, lto_jobs=0):
         """Checkpoint unchanged setup.link_game without publishing an active game.
+
+        lto_jobs (objects compiled for ThinLTO): the game code is optimized here, in one
+        long command, this many files at a time (the library is the same for any count).
+        An app that is killed during it (not paused) has it tried LTO_ATTEMPTS times in
+        all, then it fails, so the caller can link without ThinLTO instead.
 
         A validated generation is returned for the host to ABI-check/load and
         activate. Failed linking never replaces an earlier generation.
@@ -545,6 +597,7 @@ class Adapter:
             "cxx": toolchain.cxx, "ar": toolchain.ar,
             "environment": toolchain.env, "response_files": toolchain.rsp,
             "link": manifest["link"],
+            **({"lto": "thin"} if lto_jobs else {}),
         }, sort_keys=True).encode()).hexdigest()
         stage = self.storage / ("link-" + identity)
         stage.mkdir(exist_ok=True)
@@ -560,6 +613,17 @@ class Adapter:
         marker.unlink(missing_ok=True)
         for leftover in stage.glob("pending-*"):
             shutil.rmtree(leftover)
+        attempts, tried = stage / "lto-attempts.json", 0
+        if lto_jobs:
+            try:
+                tried = int(json.loads(attempts.read_text())["count"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            if tried >= self.LTO_ATTEMPTS:
+                raise RuntimeError("ThinLTO linking was interrupted %d times" % tried)
+            atomic_json(attempts, {"count": tried + 1})
+            manifest = dict(manifest, link=["-flto=thin", "-Wl,--thinlto-jobs=%d" % lto_jobs] + manifest["link"])
+            self.emit({"stage": "link", "state": "optimizing", "jobs": lto_jobs})
         pending = stage / ("pending-" + uuid.uuid4().hex)
         pending.mkdir()
         candidate = pending / "libgame.so"
@@ -588,6 +652,10 @@ class Adapter:
             candidate.chmod(0o400)
             os.replace(candidate, library)
             atomic_json(marker, {"identity": identity, "sha256": self.hash_file(library)})
+        except Paused:
+            if lto_jobs:
+                atomic_json(attempts, {"count": tried})  # (asked for: not an attempt that failed)
+            raise
         finally:
             self.setup.run_logged = original
             shutil.rmtree(pending)

@@ -37,8 +37,8 @@ What the tutorial teaches, in order ([watch from 0:12](https://youtu.be/a98maOC3
 - **Sword:** reach behind your right shoulder, hold the right grip and pull forward to draw it, then swing it yourself.
 - **Shield:** raise it to block attacks.
 - **Lock-on:** the left trigger targets an enemy. Hold and release B (Circle) for a spin attack.
-- **Item wheel:** hold the right trigger, pick an item with the right stick and let go to bring it out. (In the video,
-  reaching over the left shoulder with the grip brings back the last item; now it opens the item wheel too.)
+- **Item wheel:** hold the right trigger, move your hand onto an item and let go to bring it out. (In the video,
+  reaching over the left shoulder with the grip brings back the last item, as it does now.)
 - **Bow:** hold the left grip to pull the string, release to shoot.
 - **Bombs:** throw them with a forward motion of your hand.
 - **Hookshot and boomerang:** aim by pointing your hand, fire with a trigger.
@@ -66,6 +66,17 @@ Chapters (each link opens the video at that point):
 
 (Recorded with an earlier version. 0.6.0 adds to it: only real swings of the sword count, and the bow can now switch
 between fire, ice and light arrows. See [Controls](docs/PLAYING.md) for the current controls.)
+
+## 4K texture pack
+
+**[Texture Studio](https://github.com/VR-WakerHD/ZeldaWWHD-TextureStudio/releases/tag/v0.1.0)** is a quick and easy
+program that makes 4K HD textures for The Wind Waker HD from your own copy of the game. It is a separate download:
+`TextureStudio-Portable.zip` on its release page.
+
+1. Start `texture_studio.exe`, go to the **Quickstart** tab and follow the directions there.
+2. Once the textures are done, start the game and click the **left stick** to open the VR options.
+3. Go to **Mods** > **Community** and tick all 6 packs.
+4. Close and restart the game: the textures take effect.
 
 ## What is VR-WakerHD?
 
@@ -102,7 +113,9 @@ a flat picture. Earlier copies of this project were called **ZeldaWWHD-VR**; it 
   along its tracked path; hit vibration.
 - **Combat**: lock-on on the trigger, automatic parry, shield that guards on its own while locked on, grip to block.
 - **Items in your hands**: bow, Skull Hammer, the Wind Waker baton, boomerang, grappling hook, telescope, Picto Box.
-- **Item wheel at your shoulder**: reach over your shield shoulder, choose, pull the item out.
+- **Item wheel chosen by hand**: open it, move your hand over an item, let go to take it out.
+- **Tablet GamePad in your hand**: pull it from your body and touch its screen with your finger.
+- **Cyclos Hands**: in the boat's Free Roam Camera, pick up, throw and slap Link and the boat with two giant hands.
 - **Wrist HUD**: hearts, items, rupees and magic on Link's wrists, shown when you look at them.
 - **Menus in VR**: pause, map, bag and the GamePad screen on a panel in front of you; an in-headset settings menu
   (left stick click).
@@ -177,6 +190,7 @@ The controller mapping for first person, third person and the boat, plus the swo
 ## Development status
 
 **Experimental and in active development.** The whole game is playable in VR. Current releases:
+[0.7.0](https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.7.0) (Tablet GamePad, Cyclos Hands, item wheel by hand),
 [0.6.0](https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.6.0) (sword play, arrow swapping, True size),
 [0.5.1](https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.5.1) (stability update) and
 [0.5.0](https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.5.0) (first public release). What changed:
@@ -230,7 +244,7 @@ report form and attach your `wwhd.log`; the form shows where to find it on each 
 
 VR mode by VR-WakerHD (https://github.com/VR-WakerHD/).
 
-- **Game Tester:** [legaiaflame](https://www.youtube.com/@legaiaflame)
+- **Collaborator and Game Tester:** [legaiaflame](https://www.youtube.com/@legaiaflame) (Tablet GamePad design)
 
 ### Original project credits
 

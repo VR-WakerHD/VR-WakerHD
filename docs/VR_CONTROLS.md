@@ -34,7 +34,7 @@ them (the sword is then in the left hand; sticks keep their roles).
 | Shield / crouch | right stick down (held) | ZR |
 | Item on R | sword hand grip | R |
 | Item on X / Y | shield hand primary / secondary (X / Y on Touch) | X / Y |
-| Item wheel | with nothing in Link's hands, hold the sword hand trigger, right stick to choose, let go to take it out; or reach over the shield hand's shoulder, right stick to choose, hand forward to put it on X (`vr.itemWheelButton`); right stick click cancels | the item on the button, as the game's item menu ([VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md)) |
+| Item wheel | with nothing in Link's hands, hold the sword hand trigger, or reach over the shield hand's shoulder and hold its grip; move that hand onto an item, let go to put it on X (`vr.itemWheelButton`) and take it out; let go over no item, or click the right stick, to cancel; right stick up / down: the page | the item on the button, as the game's item menu ([VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md)) |
 | Pause menu | menu button (left controller on Touch, PS VR2 Sense through SteamVR, Vive, WMR) | + (the pause, item, map and bag menus appear on the GamePad panel in front of you) |
 | Map / Minus | sword hand stick click | − |
 | Recentre | hold **both** stick clicks for 0.6 s | — (not sent to the game) |

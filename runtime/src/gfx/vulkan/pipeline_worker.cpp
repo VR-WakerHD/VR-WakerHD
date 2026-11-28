@@ -1,4 +1,6 @@
 #include "pass.h"
+#include <cstdarg>
+#include <cstring>
 #include "pipeline_worker.h"
 #include "../headstart_limits.h"
 #include "pipeline_identity.h"
@@ -32,6 +34,24 @@
 #include <zlib.h>
 
 #include "../shader_prepare.h"
+
+void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+namespace {
+// (2026-11-27) the warm-up's results in the game's log: they went to stderr only, which on a Quest (and in the desktop's
+// wwhd.log) is never written, so no log showed whether the saved pipelines were loaded at the start or saved again (a
+// Quest 3S player's frames repeated while pipelines were made, in a second session as in the first)
+__attribute__((format(printf, 1, 2))) void warmup_log(const char* fmt, ...) {
+  char text[1024];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(text, sizeof text, fmt, args);
+  va_end(args);
+  size_t len = std::strlen(text);
+  while (len && (text[len - 1] == '\n' || text[len - 1] == '\r')) text[--len] = 0;
+  log_msg("%s", text);
+}
+}  // namespace
+
 
 namespace gfxvk {
 namespace {
@@ -302,9 +322,9 @@ void persist_snapshot(Worker& w) {
       w.revision.complete(revision);
     }
     g_durableNs.store(started, std::memory_order_release);
-    std::fprintf(stderr, "[vulkan warmup] saved %zu recipes (%zu bytes)\n", snapshot.size(), bytes.size());
+    warmup_log("[vulkan warmup] saved %zu recipes (%zu bytes)\n", snapshot.size(), bytes.size());
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "[vulkan warmup] save failed: %s\n", error.what());
+    warmup_log("[vulkan warmup] save failed: %s\n", error.what());
   }
   std::lock_guard lock(w.mutex); w.lastSave = std::chrono::steady_clock::now();
 }
@@ -324,7 +344,7 @@ void save_loop(Worker& w) {
     lock.unlock();
     try { persist_snapshot(w); }
     catch (const std::exception& error) {
-      std::fprintf(stderr, "[vulkan warmup] snapshot failed: %s\n", error.what());
+      warmup_log("[vulkan warmup] snapshot failed: %s\n", error.what());
       std::lock_guard retry(w.mutex); w.lastSave = std::chrono::steady_clock::now();
     }
     lock.lock();
@@ -468,7 +488,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
           if (loaded.size() < kPipelineRecipeMaxCount && seen.insert(identity(recipe->key)).second) loaded.push_back(recipe);
       } catch (const std::exception& error) {
         if (headstart) ++failed;
-        std::fprintf(stderr, "[vulkan warmup] %s ignored: %s\n", headstart ? "head start" : "local recipes", error.what());
+        warmup_log("[vulkan warmup] %s ignored: %s\n", headstart ? "head start" : "local recipes", error.what());
       }
     }
     // The worker's driver cache exists also without recipes to warm now: setup's warm (a fresh setup has no local
@@ -508,17 +528,17 @@ void run(Worker& w, std::vector<uint8_t> seed) {
     // ones), but nothing is compiled ahead
     static const bool recordOnly = [] { const char* e = std::getenv("WWHD_DSWEEP_RECORD_ONLY"); return e && *e == '1'; }();
     if (recordOnly) {
-      std::fprintf(stderr, "[vulkan warmup] record only: %zu recipes kept, none compiled\n", loaded.size());
+      warmup_log("[vulkan warmup] record only: %zu recipes kept, none compiled\n", loaded.size());
       w.result = {0, failed};
       return;
     }
-    std::fprintf(stderr, "[vulkan warmup] %zu exact pipeline recipes queued, %zu wait for their object archives "
+    warmup_log("[vulkan warmup] %zu exact pipeline recipes queued, %zu wait for their object archives "
                  "(pool %zu; process memory %.0f MB; read %.0f ms, ready to compile after %.0f ms)\n", startup.size(),
                  grouped, maxUnusedWarmPipelines, process_memory() / 1e6, readMs, msSince());
     // (the game's stage scan tells when play begins: pipeline_groups::playing)
     if (!speculative.empty()) pipeline_groups::want_playing();
     if (!speculative.empty() || speculativeMode == SpeculativeMode::Start || speculativeMode == SpeculativeMode::Off)
-      std::fprintf(stderr, "[vulkan warmup] Metal-derived recipes: %s (%zu in the background queue)\n",
+      warmup_log("[vulkan warmup] Metal-derived recipes: %s (%zu in the background queue)\n",
                    speculative_mode_name(), speculative.size());
     // (VR fork) Prepare shaders at start (gfx/shader_prepare.h): before the game's first frame, the start queue and the
     // grouped recipes (which otherwise wait for their object archives), in first-seen order and as many as the pool of
@@ -591,7 +611,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
       startup.clear();  // (all of it went through the prepare phase)
       completed += prepared;
       failed += prepareFailed;
-      std::fprintf(stderr, "[vulkan warmup] prepared at start: %zu of %zu pipelines ready, %zu failed (%zu in the database, "
+      warmup_log("[vulkan warmup] prepared at start: %zu of %zu pipelines ready, %zu failed (%zu in the database, "
                    "pool %zu), %.1f s on %zu threads\n", prepared.load(), todo.size(), prepareFailed.load(), known,
                    maxUnusedWarmPipelines, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(),
                    threads);
@@ -647,7 +667,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
               recipe = std::move(startup.front()); startup.pop_front();
               head = startupTaken++ < kStartHead;
               if (startup.empty())  // (the last one is still compiling: the size is close, not exact)
-                std::fprintf(stderr, "[vulkan warmup] start queue taken: %zu ready; process memory %.0f MB\n",
+                warmup_log("[vulkan warmup] start queue taken: %zu ready; process memory %.0f MB\n",
                              w.ready.size(), process_memory() / 1e6);
               break;
             }
@@ -668,7 +688,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
                   }
                 std::sort(rest.begin(), rest.end());
                 for (auto& entry : rest) background.push_back(std::move(entry.second));
-                std::fprintf(stderr, "[vulkan warmup] %zu grouped recipes compiled in the background (pool %zu)\n",
+                warmup_log("[vulkan warmup] %zu grouped recipes compiled in the background (pool %zu)\n",
                              background.size(), maxUnusedWarmPipelines);
               }
             }
@@ -681,7 +701,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
                   w.compiling.contains(key)) continue;
               recipe = found->second;
               if (background.empty())
-                std::fprintf(stderr, "[vulkan warmup] background taken: %zu ready; process memory %.0f MB\n",
+                warmup_log("[vulkan warmup] background taken: %zu ready; process memory %.0f MB\n",
                              w.ready.size(), process_memory() / 1e6);
             }
             if (recipe) break;
@@ -692,7 +712,7 @@ void run(Worker& w, std::vector<uint8_t> seed) {
             if (!speculative.empty() && index == 0 && (speculativeMode != SpeculativeMode::PlayOnly || pipeline_groups::playing())) {
               const bool playing = pipeline_groups::playing();
               if (w.ready.size() + 64 >= maxUnusedWarmPipelines) {
-                std::fprintf(stderr, "[vulkan warmup] Metal-derived background queue stopped: the pool is full (%zu "
+                warmup_log("[vulkan warmup] Metal-derived background queue stopped: the pool is full (%zu "
                              "compiled, %zu left for demand)\n", speculativeDone.load(), speculative.size());
                 speculative.clear();
               } else if (!playing || std::chrono::steady_clock::now() >= speculativeNext) {
@@ -704,12 +724,12 @@ void run(Worker& w, std::vector<uint8_t> seed) {
                   recipe = found->second; spec = true; specThrottled = playing;
                   if (playing && !speculativeInPlay) {
                     speculativeInPlay = true;
-                    std::fprintf(stderr, "[vulkan warmup] play began: %zu Metal-derived recipes compiled before it, %zu "
+                    warmup_log("[vulkan warmup] play began: %zu Metal-derived recipes compiled before it, %zu "
                                  "left for the throttled queue\n", speculativeDone.load(), speculative.size() + 1);
                   }
                 }
                 if (speculative.empty())
-                  std::fprintf(stderr, "[vulkan warmup] Metal-derived background queue taken: %zu compiled\n",
+                  warmup_log("[vulkan warmup] Metal-derived background queue taken: %zu compiled\n",
                                speculativeDone.load() + (recipe ? 1 : 0));
               }
             }
@@ -780,14 +800,14 @@ void run(Worker& w, std::vector<uint8_t> seed) {
     w.workWake.notify_all();
     for (auto& thread : pool) thread.join();
     completed += done; failed += failures; cancelled += cancels;
-    if (grouped) std::fprintf(stderr, "[vulkan warmup] %zu compiled ahead for loaded object archives\n", prefetched.load());
-    if (speculativeDone) std::fprintf(stderr, "[vulkan warmup] %zu Metal-derived recipes compiled in the background\n", speculativeDone.load());
-    std::fprintf(stderr, "[vulkan warmup] %zu ready, %zu failed, %zu cancelled; %zu evicted from the pool of %zu; process "
+    if (grouped) warmup_log("[vulkan warmup] %zu compiled ahead for loaded object archives\n", prefetched.load());
+    if (speculativeDone) warmup_log("[vulkan warmup] %zu Metal-derived recipes compiled in the background\n", speculativeDone.load());
+    warmup_log("[vulkan warmup] %zu ready, %zu failed, %zu cancelled; %zu evicted from the pool of %zu; process "
                  "memory %.0f MB\n", completed, failed, cancelled, g_evictions.load(), maxUnusedWarmPipelines,
                  process_memory() / 1e6);
   } catch (const std::exception& error) {
     ++failed;
-    std::fprintf(stderr, "[vulkan warmup] skipped: %s\n", error.what());
+    warmup_log("[vulkan warmup] skipped: %s\n", error.what());
   }
   w.result = {completed, failed};
 }
@@ -949,7 +969,7 @@ void save_pipeline_recipes() {
   if (w.saver.joinable()) w.saver.join();
   try { persist_snapshot(w); }
   catch (const std::exception& error) {
-    std::fprintf(stderr, "[vulkan warmup] final snapshot failed: %s\n", error.what());
+    warmup_log("[vulkan warmup] final snapshot failed: %s\n", error.what());
   }
 }
 bool merge_pipeline_worker_cache(VkPipelineCache target, bool wait) {
@@ -960,11 +980,11 @@ bool merge_pipeline_worker_cache(VkPipelineCache target, bool wait) {
   if (!w.device || !target || !w.cache || !w.cacheChanged.load()) return false;
   const auto result = vkMergePipelineCaches(w.device, target, 1, &w.cache);
   if (result != VK_SUCCESS) {
-    std::fprintf(stderr, "[vulkan warmup] cache merge failed (%d)\n", int(result));
+    warmup_log("[vulkan warmup] cache merge failed (%d)\n", int(result));
     return false;
   }
   w.cacheChanged = false;
-  std::fprintf(stderr, "[vulkan warmup] worker pipeline cache merged for persistence\n");
+  warmup_log("[vulkan warmup] worker pipeline cache merged for persistence\n");
   return true;
 }
 static void leave_prefetch(Worker& w) {

@@ -1897,6 +1897,15 @@ void tab_vr() {
             }
             help("The sun's rays, rings and glow laid over the picture when you look near the sun. The sun itself stays. "
                  "Off by default on a Quest. Applies at once.");
+            bool noShadows = !c.sunShadows;
+            if (ImGui::Checkbox("Disable shadow map", &noShadows)) {
+                c.sunShadows = !noShadows;
+                changed = true;
+            }
+            help("The sun's shadows: Link, characters, trees, grass and objects casting shadows on the ground and on each "
+                 "other. The game draws them from the sun's view every frame, three times over (near, middle and far), "
+                 "which costs a lot of CPU on a Quest. Off, nothing casts a sun shadow and everything is lit. Off by "
+                 "default on a Quest 3 and Quest 3S. Applies at once.");
             int distance = int(c.drawDistance * 100.0f + 0.5f);
             if (ImGui::SliderInt("Draw distance", &distance, 40, 100, "%d%%")) {
                 c.drawDistance = distance / 100.0f;
@@ -2007,7 +2016,17 @@ void tab_vr() {
                 changed = true;
             }
         }
-        help("Reach over the shield hand's shoulder and hold its grip, choose with the right stick, pull the arm forward to take the item out. Letting go of the grip at the shoulder cancels.");
+        changed |= ImGui::Checkbox("Choose items by hand", &c.itemWheelHand);
+        if (c.itemWheelHand) {
+            float d = c.itemWheelDistance;
+            if (ImGui::SliderFloat("Item wheel distance", &d, 0.25f, 0.8f, "%.2f m", ImGuiSliderFlags_AlwaysClamp)) {
+                c.itemWheelDistance = d;
+                changed = true;
+            }
+        }
+        help(c.itemWheelHand
+                 ? "Hold the sword hand's trigger (with nothing in Link's hands), or reach over the shield hand's shoulder and hold its grip: the wheel opens in front of you. Move that hand onto an item and let go of the trigger or grip to equip it. Let go in the middle to cancel. Right stick up / down: the bags."
+                 : "Hold the sword hand's trigger, or reach over the shield hand's shoulder and hold its grip, choose with the right stick, then let go of the trigger, or pull the arm forward, to take the item out. Letting go of the grip at the shoulder cancels.");
         changed |= ImGui::Checkbox("Look around in cutscenes", &c.cutsceneFollow);
         changed |= ImGui::Checkbox("Show Link's head in first person", &c.showBody);
         changed |= ImGui::Checkbox("Link's arms follow the controllers", &c.armIK);
@@ -2027,14 +2046,57 @@ void tab_vr() {
         changed |= ImGui::SliderFloat("Song screen size", &c.batonUiSize, 0.3f, 1.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
         help("While you play a song: the bar of notes and the song's message at this share of their size, as if farther away.");
         help("The wand's hand (the sword hand) plays the notes with 8 cm strokes up, down, left or right (its trigger holds the middle note); the other hand sets the beat by where it is across your body: out, middle or in, three bands each twice the reach wide.");
+        heading("Cyclos Hands");
+        changed |= ImGui::Checkbox("Cyclos Hands in the Free Roam Camera", &c.godHands);
+        help("On the boat's Free Roam Camera: two translucent hands of your own, copied from Link's, follow your controllers as a layer over the world. They aren't Link's and never move with the camera. They're off when you enter the Free Roam Camera: press both grips together to turn them on (Link appears with them), and again to turn them off (Link is hidden).");
+        changed |= ImGui::SliderFloat("Cyclos Hands opacity", &c.godHandsOpacity, 0.15f, 0.9f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cyclos Hands size", &c.godHandsScale, 0.6f, 2.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cyclos Hands grab distance, left", &c.godHandsReachLeft, 2.0f, 60.0f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cyclos Hands grab distance, right", &c.godHandsReachRight, 2.0f, 60.0f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Link held under the palm", &c.godHandsHoldDrop, 0.0f, 150.0f, "%.0f units", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Link held out from the hand", &c.godHandsHoldOut, 0.0f, 400.0f, "%.0f units", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Cyclos Hands throw strength", &c.godHandsThrowScale, 0.2f, 2.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        help("How far along its palm's glowing ray each Cyclos Hand can grab Link, the boat or a thing. The hands stay at your controllers.");
+        changed |= ImGui::SliderFloat("Cyclos Hands pointing angle", &c.godHandsRayPitch, 0.0f, 60.0f, "%.0f deg down", ImGuiSliderFlags_AlwaysClamp);
+        help("Where a Cyclos Hand points to select Link, the boat or a thing: tilted down from the line through your fist. "
+             "Raise it if you have to tip your hand down to select; lower it if you have to tip it up. 60 is where the "
+             "controller itself points on PS VR2.");
+        changed |= ImGui::SliderFloat("Selection forgiveness", &c.godHandsTargetTolerance, 0.0f, 10.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+        help("How far past Link, the boat or a thing the pointing can be and still select it.");
+        changed |= ImGui::SliderFloat("Slap speed", &c.godHandsSlapSpeed, 0.5f, 3.0f, "%.2f m/s", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Slap: sideways over forward", &c.godHandsSlapAcross, 0.3f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        help("An open hand swung through the boat slaps it when it moves this fast sideways, down or up, and more that way "
+             "than forward (a hand reaching forward to point never slaps). Lower either to slap more easily.");
+        changed |= ImGui::SliderFloat("Thrust speed", &c.godHandsThrustSpeed, 0.8f, 4.0f, "%.2f m/s", ImGuiSliderFlags_AlwaysClamp);
+        changed |= ImGui::SliderFloat("Thrust: forward share", &c.godHandsThrustForward, 0.5f, 0.98f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        help("An open hand thrust forward over the boat (like a sword's thrust) pushes it away when it moves forward this "
+             "fast, with at least this share of its movement forward. Raise the speed if reaching out to select the boat "
+             "pushes it; lower it to thrust more easily.");
         heading("Menus and HUD");
-        const char* screens[] = {"While its menus are open", "Always", "Off"};
+        const char* screens[] = {"While its menus are open", "Always", "Off", "Handheld at your hip"};
         int screen = int(c.gamepadScreen);
-        if (ImGui::Combo("GamePad screen in the headset", &screen, screens, 3)) {
+        if (ImGui::Combo("GamePad screen in the headset", &screen, screens, 4)) {
             c.gamepadScreen = vr::GamePadScreen(screen);
             changed = true;
         }
-        help("The item, pause, map and bag menus are on the GamePad screen: it appears as a panel in front of you.");
+        help("The item, pause, map and bag menus are on the GamePad screen: it appears as a panel in front of you.\n"
+             "Handheld at your hip: with empty hands, put a hand anywhere on your body but the back of your shoulders, "
+             "hold the grip and pull to take out a handheld GamePad; touch its screen with your other hand's index "
+             "finger. Put it back by holding it at a hip, or with its hand's trigger. Menus opened with a button still "
+             "show the panel.");
+        if (c.gamepadScreen == vr::GamePadScreen::Handheld) {
+            changed |= ImGui::Checkbox("Take it from your hips", &c.gamepadHolster);
+            changed |= ImGui::Checkbox("Touch its screen", &c.gamepadTouch);
+            changed |= ImGui::Checkbox("Handheld vibration", &c.gamepadHaptics);
+            changed |= ImGui::SliderFloat("Handheld size", &c.gamepadScale, 0.6f, 1.6f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+            help("The tablet's size: 1.25x by default (1x is the original size). Its screen, buttons and where your hand holds it all grow or shrink with it.");
+            changed |= ImGui::SliderFloat("Hip height", &c.gamepadHolsterHeight, -0.5f, 0.5f, "%+.2f m", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::SliderFloat("Grab zone size", &c.gamepadZoneScale, 0.5f, 1.5f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+            help("Put a hand anywhere on your body but the back of your shoulders (your chest, neck, stomach, side, hip or thigh, standing or sitting back), hold the grip and pull to take it out. This grows or shrinks that zone.");
+            changed |= ImGui::SliderFloat("Pull to take it out", &c.gamepadPullDistance, 0.04f, 0.4f, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::SliderFloat("Screen tilt", &c.gamepadGripRotation, -90, 90, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::SliderFloat("Touch sensitivity", &c.gamepadTouchSensitivity, 0.5f, 2, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        }
         changed |= ImGui::SliderFloat("Menu distance", &c.menuDistance, 0.4f, 4, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
         changed |= ImGui::SliderFloat("Menu height", &c.menuHeight, -0.8f, 0.8f, "%+.2f m", ImGuiSliderFlags_AlwaysClamp);
         changed |= ImGui::SliderFloat("Menu size", &c.menuScale, 0.25f, 3, "%.2fx", ImGuiSliderFlags_AlwaysClamp);

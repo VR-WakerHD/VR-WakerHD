@@ -23,8 +23,9 @@
 #        WWHD_LTO; LTO=0 turns it off),
 #        PGO (default none: no profile. PGO=generate: an instrumented build in its own folder (game-vr-pgo-gen), which
 #        writes captures/wwhd-pgo-<pid>.profraw in the app's folder as it runs (slower: for a training session only);
-#        PGO=<file.profdata>: optimized with that profile, merged with the NDK's own llvm-profdata:
-#        $ANDROID_HOME/ndk/<version>/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata merge -o quest.profdata *.profraw),
+#        PGO=<file.profdata>: optimized with that profile, made from the session's raw profiles by
+#        tools/android/pgo_profile.py quest.profdata *.profraw (the NDK's own llvm-profdata; only the game's functions
+#        that ran are kept, so the rest is compiled as without a profile, never as cold: 2026-11-27)),
 #        VR (default 0: the phone build. VR=1 builds VR through OpenXR in, for standalone headsets such as
 #        Meta Quest 3 (docs/VR_ANDROID.md); its own build folder (game-vr), and the APK then needs the app's VR
 #        variant: cd android && ./gradlew -PwwhdVr assembleVrRelease),
@@ -97,7 +98,10 @@ if [ -n "${WWHD_VERSION:-}" ]; then flags+=("-DWWHD_VERSION=$WWHD_VERSION"); fi
 
 echo "== game (libmain.so), NDK $(basename "$ndk"), API $api, CPU $cpu$([ "$lto" = 1 ] && echo ", ThinLTO")$([ -n "$pgo" ] && echo ", PGO $pgo")$([ "$vr" = 1 ] && echo ", VR (OpenXR)")${target:+, target $target}"
 mkdir -p "$out"
-"$cmake" -S "$root" -B "$out" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" \
+# (2026-11-27) no C++20 module scanning: in a new build folder CMake made a target for the host's own libstdc++ module
+# (/usr/include/c++/16/bits/std.cc) inside the SDL build, which the NDK's compiler cannot build ("bits/stdc++.h" not
+# found); nothing here uses modules
+"$cmake" -S "$root" -B "$out" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
     "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" "-DANDROID_ABI=$abi" \
     "-DANDROID_PLATFORM=android-$api" -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release \
     -DWWHD_BUNDLED_DEPS=ON "-DWWHD_QUEST_THEATER=${QUEST_THEATER:-$([ "$vr" = 1 ] && echo OFF || echo ON)}" \

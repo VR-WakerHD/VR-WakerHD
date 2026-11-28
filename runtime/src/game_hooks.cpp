@@ -271,7 +271,19 @@ PASS(023FD4E4)  // daPy_lk_c::startRestartRoom
 PASS(023DC7AC)  // daPy_lk_c::deleteEquipItem
 PASS(025E14A8)  // fpcSCtRq_Request
 PASS(025DFAB8)  // fpcM_FastCreate
-PASS(02821448)  // JPAEmitterManager::createSimpleEmitterID
+// JPAEmitterManager::createSimpleEmitterID(manager, pos, id, group, resource...): in VR each new emitter's effect id
+// is noted, so Disable heat haze leaves out only the haze's emitters (vr/vr_ui.h HazeEmitters)
+#ifdef WWHD_VR
+namespace vr::ui { void particle_emitter_made(uint32_t emitter, uint16_t id); }
+extern "C" void f_02821448_orig(Cpu*);
+extern "C" void hook_02821448(Cpu* c) {
+    const uint16_t id = uint16_t(c->r[5]);
+    f_02821448_orig(c);
+    vr::ui::particle_emitter_made(c->r[3], id);
+}
+#else
+PASS(02821448)
+#endif
 PASS(0200E240)  // cCcS::Set
 PASS(0253EC0C) PASS(0253ED80)  // dEvt_control_c::order, orderOld
 PASS(025F0658)  // mDoGph_gInf_c::fadeOut

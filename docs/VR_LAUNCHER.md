@@ -160,3 +160,10 @@ once: **Start fresh (recommended)** renames the file to `settings.ini.bak-<date>
 a new one with every VR setting at this build's default (the game's other settings left to their defaults);
 **Keep my settings** records this build in the file, so it is not asked again until the next build. Any save in the
 launcher records the build too. Not offered while the game runs (it rewrites the file).
+
+Since 2026-11-21 the launcher's own file, `vr-launcher.ini` (the "Game program" and game folder, in the same folder as
+`settings.ini`), is part of it: a tester deleted `settings.ini` for a new build, but `vr-launcher.ini` still named the
+old folder's `wwhd.exe`, which the launcher starts before the one beside it, so the log came from the old game. The
+file records `launcher.build` on every save; one from another build (or without the key) brings up the same question
+even when `settings.ini` is gone. **Start fresh** sets both files aside (`<name>.bak-<date>-<time>`), so the game
+folder has to be chosen again; **Keep my settings** records this build in both and keeps the paths.

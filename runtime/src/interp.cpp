@@ -1,3 +1,4 @@
+#include "draw_census.h"
 #include "mods/map_hud.h"
 #include "mods/game_progress_host.h"
 #include "mods/player_models.h"
@@ -35,6 +36,7 @@ namespace interp {class NativeResumeBoundaryIssuer {public:static void after_ser
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -2259,8 +2261,30 @@ static void auto_rate_after_step(int holds, int capacity) {
         seen = total;
         if (g_vr_runtime_paced.load(std::memory_order_relaxed)) holds = std::max(0, holds - misses);
     }
+    // (2026-11-25, the owner: "fix 2", the half rate held for a minute or more after a heavy spot: its tries wait 60 s,
+    // doubling to 5 minutes, after a failed one) the game's draws a step (the load), over the last 3 s; at half the full
+    // rate is tried at once when the load has fallen to 70 % of what it was when the rate dropped, at least 10 s after
+    // it, once for each such fall (a failed try sets the mark to the load then)
+    static uint64_t lastCalls = 0;
+    static double load = 0, dropLoad = 0;
+    static int64_t dropStep = 0;
+    {
+        const uint64_t calls = draw_census::game_calls();
+        const double perStep = lastCalls && calls >= lastCalls ? double(calls - lastCalls) : load;
+        lastCalls = calls;
+        load = load > 0 ? load + (perStep - load) / 90.0 : perStep;
+    }
+    if (g_auto.half && !g_auto.trial && dropLoad > 0 && g_auto.steps - dropStep >= 300 && load < 0.7 * dropLoad &&
+        g_auto.tryAt > g_auto.steps) {
+        LOG("[interp] VR frame rate auto: the scene is lighter (%.0f draws a step, %.0f when the rate dropped): the full "
+            "rate tried now", load, dropLoad);
+        g_auto.tryAt = g_auto.steps;
+        dropLoad = 0;
+    }
     pacing::auto_rate_step(g_auto, full ? holds : 0, full ? capacity : 0);
     if (g_auto.half && !wasHalf) {
+        dropLoad = load;
+        dropStep = g_auto.steps;
         fullLogic = g_logic_avg;
         fullHold = g_hold_avg;
     } else if (!g_auto.half && wasHalf && fullHold.count() > 0) {
@@ -2511,6 +2535,15 @@ extern "C" void hook_0203593C(Cpu* c) {
     // the VR menu (docs/VR_MENU.md): the game paused. Each pass is a hold pass at the current step, drawn exactly and
     // recorded (no logic, timers, input or effects advance: the hold pass's skips), so the head and the menu keep
     // moving; the next logic pass then follows a record pass, as after any step
+    // (2026-11-28) a standalone headset taken off: the held passes still drew a whole frame each, with the app in the
+    // background and its window gone, until the GPU was lost. Three passes, so the record worker is stopped at a swap
+    // (backend.cpp record_worker_pause_service), then nothing until the app is back. Here, on the game thread: no lock held
+    {
+        static int backgroundPasses = 0;
+        if (!vr::app_background()) backgroundPasses = 0;
+        else if (vr::wanted() && ++backgroundPasses > 3)
+            while (vr::app_background()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     if (vr::game::menu_pause_pass()) {
         g_passes++;
         g_hold = true;
@@ -3861,6 +3894,34 @@ bool vr_sun_facing_on() {
     }();
     return on;
 }
+// (2026-11-24, the owner: "When you throw the boat the Moon and the Sun get thrown along with it") the sky's logic puts
+// the sun, the moon and the lens flare's points around the game camera's eye (dKyr_sun_move: 8000 units out), and
+// with_drawn_camera around its drawn eye (camera +0xDC while they are drawn); in VR they are seen from the head's eye.
+// Where those are far apart (the Free Roam Camera above the boat, held still by the God Hands while the game's camera
+// flew on with the thrown boat and Link) the sun's direction from the head took the whole gap: it went with the boat.
+// While they are drawn: the points moved by the gap, so they lie from the head's eye as they do from the sky's eye
+// (a direction: the sky has no place), and put back after
+struct SkyShift {
+    uint32_t at[10] = {};
+    uint32_t saved[10][3] = {};
+    int n = 0;
+    void add(uint32_t a, const float delta[3]) {
+        if (n >= 10 || !a) return;
+        at[n] = a;
+        for (int k = 0; k < 3; k++) saved[n][k] = ld32(a + 4 * k), stf32(a + 4 * k, (float)ldf32(a + 4 * k) + delta[k]);
+        ++n;
+    }
+    ~SkyShift() {
+        for (int i = n - 1; i >= 0; i--)
+            for (int k = 0; k < 3; k++) st32(at[i] + 4 * k, saved[i][k]);
+    }
+};
+// the gap from the eye the sky was put around (the camera's, as drawn now) to the head's; false: none to take
+bool sky_gap(uint32_t cam, const float headEye[3], float delta[3]) {
+    for (int k = 0; k < 3; k++) delta[k] = headEye[k] - (float)ldf32(cam + 0xDC + 4 * k);
+    const float g = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+    return std::isfinite(g) && g > 0.5f && g < 1.0e6f;
+}
 struct SunStats { int draws = 0, skipped = 0; double tilt = 0, tiltMax = 0, spin = 0, spinMax = 0; } g_sunStats;
 std::chrono::steady_clock::time_point g_sunStatsSince = std::chrono::steady_clock::now();
 void sun_vr(Cpu* c) {
@@ -3873,6 +3934,11 @@ void sun_vr(Cpu* c) {
         return;
     }
     const uint32_t m = view + 0x1E4;
+    SkyShift shift;  // (put back when this returns)
+    {
+        float gap[3];
+        if (sky_gap(cam, eye, gap)) shift.add(pos, gap);
+    }
     float R[3][4];
     for (int r = 0; r < 3; r++)
         for (int k = 0; k < 4; k++) R[r][k] = (float)ldf32(m + 16 * r + 4 * k);
@@ -3993,6 +4059,15 @@ void lens_vr(Cpu* c, void (*orig)(Cpu*)) {
         return;
     }
     const uint32_t m = view + 0x1E4;
+    SkyShift shift;  // (its 9 points and the sun's, by the gap to the head's eye: sky_gap; put back when this returns)
+    {
+        float gap[3];
+        const uint32_t sun = sun_packet();
+        if (sky_gap(cam, eye, gap)) {
+            for (int j = 0; j < 9; j++) shift.add(pos + 12 * j, gap);
+            if (sun && sun + 0x98 != pos) shift.add(sun + 0x98, gap);
+        }
+    }
     float R[3][4];
     for (int r = 0; r < 3; r++)
         for (int k = 0; k < 4; k++) R[r][k] = (float)ldf32(m + 16 * r + 4 * k);

@@ -3,6 +3,7 @@
 // credit required, see LICENSE-VR.md.
 // Replacement texture pack registry and loader thread (texture_pack.h).
 #include "texture_pack.h"
+#include "platform/host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -245,6 +246,7 @@ bool next_key_locked(Key& key, uint64_t& prefetch, bool& wanted) {
 }
 
 void loader() {
+    host::set_thread_name("Texture load");  // (2026-11-27: its own name, not its starter's)
     std::unique_lock lk(g.mu);
     for (;;) {
         Key key{};

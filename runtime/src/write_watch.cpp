@@ -42,6 +42,7 @@ std::atomic<uint64_t> g_protect_failures{0};  // pages arm() could not protect
 // taken by the first write fault after it; ns of the steady clock
 std::atomic<bool> g_probeArmed{false};
 std::atomic<void (*)()> g_guard{nullptr};
+std::atomic<void (*)()> g_faultGuard{nullptr};  // (not Windows: the signal handler's own, set_fault_guard)
 std::atomic<int64_t> g_probeFirstNs{-1};
 std::atomic<uint32_t> g_probeAddr{0};
 std::atomic<int64_t> g_probeT0{0};
@@ -76,6 +77,8 @@ bool on_write_fault(uintptr_t a) {
     if (!(g_flags[page].load(std::memory_order_acquire) & kEver)) return false;
 #ifdef _WIN32
     if (auto guard = g_guard.load(std::memory_order_acquire)) guard();  // (the frame overlap: before the write goes on)
+#else
+    if (auto guard = g_faultGuard.load(std::memory_order_acquire)) guard();  // (the same, async-signal-safe)
 #endif
     if (!set_rw(page, 1, true)) return false;
     g_flags[page].fetch_and((uint8_t)~kProt, std::memory_order_acq_rel);
@@ -275,6 +278,7 @@ void hint(uint32_t addr, uint32_t size) {
 }
 
 void set_write_guard(void (*guard)()) { g_guard.store(guard, std::memory_order_release); }
+void set_fault_guard(void (*guard)()) { g_faultGuard.store(guard, std::memory_order_release); }
 void probe_mark() {
     g_probeFirstNs.store(-1, std::memory_order_relaxed);
     g_probeT0.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);

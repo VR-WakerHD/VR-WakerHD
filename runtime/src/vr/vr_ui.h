@@ -56,7 +56,7 @@ struct State {
     // player does not control Link (aspect::gameplay_or_conducting: the game's own event, message and demo state, the
     // same the portable saves check). Conducting the Wind Waker counts as play. Independent of the text's zoom setting
     bool event = false;
-    bool noHeatHaze = false;  // vr.heatHaze off: the projection group is not drawn in play either
+    bool noHeatHaze = false;  // vr.heatHaze off: the heat haze's own emitters are not drawn in play (HazeEmitters)
     bool bombInHand = false;  // first person, a bomb in the hand (thrown with it: its "A Throw" prompt not shown)
     bool boatView = false;    // one of the boat's views, the Red Lion's or the Free Roam Camera: none of the game's HUD,
                               // not even the action prompt (asked for, 2026-11-06); the Free Roam Camera's label is the
@@ -96,14 +96,48 @@ inline Action action(Area area, bool anchorItself, const State& s) {
 // 0239C464). The dialogue's box is drawn small in the middle of the view, where the haze is, and its text wavered with
 // it (reported in the headset). Not drawn at all, rather than drawn weaker: nothing of it reaches the view. The
 // particles keep running (only their draw is skipped), so the haze is back as it was the first frame play resumes.
-// Normal play keeps the haze, unless Disable heat haze (vr.heatHaze off, docs/VR_SCREEN_EFFECTS.md): then it is not drawn
-// in play either (in a headset it shimmers fixed to the head, and its draws cost frames in Dragon Roost and lava rooms)
+// Normal play draws the whole group. Disable heat haze (vr.heatHaze off, docs/VR_SCREEN_EFFECTS.md) leaves out only the
+// haze's own emitters (HazeEmitters, below). Until 2026-11-22 it skipped all of group 4, which holds every effect that
+// bends the picture: the game puts every simple effect with id bit 0x4000 in it (dPa_control_c, 025A7BB8 and 025A7D24).
+// (The invisible fire jets of the tester's video were not this: forced anisotropy, docs/VR_SCREEN_EFFECTS.md)
 constexpr uint32_t kProjectionGroup = 4;
 inline bool draws_particle_group(uint32_t group, const State& s) {
     if (!s.vr) return true;
     if (group == 7 || group == 8) return false;
-    return !((s.event || s.noHeatHaze) && group == kProjectionGroup);
+    return !(s.event && group == kProjectionGroup);
 }
+
+// ---- the heat haze's emitters (Disable heat haze), by the game's effect id: o kagerou00 0x4004 (the shimmer over lava
+// and hot ground: set in group 4 at 0239C464, and a simple effect), heatfloor00 0x8120 and heatfloor01 0x814C (the
+// stages' hot floors; editor/demo_names.cpp). Not the fire hole's heat shimmer, ID_AK_SP_O_FIREHOLEKAGEROU 0xC06B: in
+// the list from 2026-11-26, taken out 2026-11-28 (the owner: "thats not the effect we want so take it out")
+inline bool heat_haze_effect(uint16_t id) { return id == 0x4004 || id == 0x8120 || id == 0x814C; }
+inline bool hides_heat_haze(const State& s) { return s.vr && s.noHeatHaze; }
+// the live haze emitters, by address: every emitter the game makes passes JPAEmitterManager::createSimpleEmitterID
+// (02821448, game_hooks.cpp) with its effect id, so an address reused for another effect leaves the list as it's made
+struct HazeEmitters {
+    static constexpr int kMax = 64;
+    uint32_t emitter[kMax] = {};
+    int count = 0;
+    void made(uint32_t e, uint16_t id) {
+        forget(e);
+        if (e && heat_haze_effect(id) && count < kMax) emitter[count++] = e;
+    }
+    void forget(uint32_t e) {
+        for (int i = 0; i < count; ++i)
+            if (emitter[i] == e) {
+                emitter[i] = emitter[--count];
+                return;
+            }
+    }
+    bool has(uint32_t e) const {
+        for (int i = 0; i < count; ++i)
+            if (emitter[i] == e) return true;
+        return false;
+    }
+};
+// (game thread: at each emitter's creation; read in dPa_control_c::draw, mods/vr_hooks.cpp)
+void particle_emitter_made(uint32_t emitter, uint16_t id);
 
 // the live conditions (game thread)
 State state();

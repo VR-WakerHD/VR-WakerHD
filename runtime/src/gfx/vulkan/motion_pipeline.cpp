@@ -3,6 +3,7 @@
 // credit required, see LICENSE-VR.md.
 // A guest pipeline's motion twin: motion_pipeline.h.
 #include "motion_pipeline.h"
+#include "platform/host.h"
 
 #include "backend.h"
 #include "runtime.h"
@@ -156,6 +157,7 @@ bool make_views(Job& job, uint32_t views, std::string& error, VkPipeline& pipeli
 }
 
 void run() {
+    host::set_thread_name("Vulkan motion");  // (2026-11-27: not the render thread's name it inherits)
     for (;;) {
         Job job;
         {

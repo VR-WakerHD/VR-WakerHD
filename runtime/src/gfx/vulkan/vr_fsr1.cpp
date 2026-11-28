@@ -472,7 +472,7 @@ bool draw(VkCommandBuffer cmd, int eye, Surface& picture, VkExtent2D shown, VkIm
 void forget() {
     for (Surface& s : g_intermediate)
         if (s.image) destroy_surface_image(&s);
-    if (!g_views.empty()) note_descriptor_targets_destroyed();
+    if (!g_views.empty()) note_descriptor_targets_destroyed(13);
     for (auto& [image, view] : g_views)
         if (view) vkDestroyImageView(R.device, view, nullptr);
     g_views.clear();

@@ -80,6 +80,7 @@ std::vector<uint32_t> shader_binary_words(const std::shared_ptr<ShaderBinary>& b
 }
 std::vector<uint32_t> shader_binary_words_exact(const std::shared_ptr<ShaderBinary>& binary, uint64_t frame) {
     std::exception_ptr presentationError;
+    pending_cause() = {"a shader's SPIR-V compile", 0};  // (the repeat's log)
     while (!shader_binary_ready(binary)) {
         // (never on the sun atlas's thread: it never presents; the render thread waits for it meanwhile)
         if (frame != ~uint64_t{0} && !presentationError && !draw_threads::on_draw_thread()) try {
@@ -815,6 +816,7 @@ bool translate_owned(Shader& shader, const uint32_t* regs, bool vertex,
         auto done = submit_shader_translation(work);
         std::exception_ptr presentationError;
         const auto requested = stutter::now();
+        pending_cause() = {vertex ? "a vertex shader's translation" : "a pixel shader's translation", uint64_t(address)};
         while (done.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
             if (frame != ~uint64_t{0} && !presentationError && !draw_threads::on_draw_thread()) try {
                 begin_pipeline_pending_frame();
@@ -1276,6 +1278,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         if (shader->binary) ++stats.spirvReuseHits;
         else {
             std::optional<ShaderCompileTicket> ticket;
+            pending_cause() = {"room in the shader compile queue", key};  // (the repeat's log)
             while (!(ticket = request_shader_compile(shader->glsl,
                 vertex ? ShaderStage::Vertex : ShaderStage::Fragment, frame, key,
                 async_shaders_enabled()))) {

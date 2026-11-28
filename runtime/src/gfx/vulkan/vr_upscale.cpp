@@ -441,7 +441,7 @@ void self_test() {
 }
 
 void forget_views() {
-    if (!g_views.empty()) note_descriptor_targets_destroyed();
+    if (!g_views.empty()) note_descriptor_targets_destroyed(12);
     for (auto& [image, view] : g_views)
         if (view) vkDestroyImageView(R.device, view, nullptr);
     g_views.clear();

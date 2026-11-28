@@ -234,6 +234,9 @@ void scale_bloom_uniforms(void* remapped, size_t size);
 // (VR fork) Disable ambient occlusion (vr.ambientOcclusion off, docs/VR_SCREEN_EFFECTS.md): true while the headset's
 // AO pass (PS 44BDFD00) is to write no occlusion. Always false outside a VR session
 bool ambient_occlusion_off();
+// (VR fork) Disable shadow map (vr.sunShadows off): true while the sun atlas's draws are left out in a VR session
+// (gfx/vulkan draw.cpp). Always false outside one
+bool sun_shadows_off();
 inline bool fxaa() { return g_backend->fxaa(); }
 inline void set_fxaa(bool v) { g_backend->set_fxaa(v); }
 inline bool feature_available(Feature f) { return g_backend->feature_available(f); }

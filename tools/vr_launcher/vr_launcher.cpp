@@ -831,6 +831,10 @@ void load() {
     S.bindings = S.savedBindings = vr::settings::read_bindings(S.file, &S.problems);
     S.graphics = S.savedGraphics = read_graphics(S.file);
     S.launcherFile.load(launcher_path(), err);
+    // (cleared first: get leaves a value as it was when the key is missing, so Start fresh, with vr-launcher.ini set
+    // aside, kept the old game program in memory and saved it again)
+    S.gameExe.clear();
+    S.gameDir.clear();
     S.launcherFile.get("launcher.gameExe", S.gameExe);
     S.launcherFile.get("launcher.gameDir", S.gameDir);
     if (!g_argGame.empty()) S.gameDir = g_argGame;  // (setup's: the game it just prepared)
@@ -858,8 +862,17 @@ std::string settings_build() {
     std::string v;
     return S.file.get(kSettingsBuildKey, v) ? v : std::string();
 }
+// (2026-11-21, a tester's log came from an older game than the zip's: deleting settings.ini left vr-launcher.ini, whose
+// launcher.gameExe still named the old folder's wwhd.exe, and find_game starts that one first) the launcher's own file
+// carries the build that saved it too: one from another build (or from before this key) is asked about as well
+constexpr const char* kLauncherBuildKey = "launcher.build";
+std::string launcher_build() {
+    std::string v;
+    return S.launcherFile.get(kLauncherBuildKey, v) ? v : std::string();
+}
+bool old_launcher_file() { return exists(launcher_path()) && launcher_build() != build::version(); }
 bool old_settings() {
-    return exists(settings_path()) && settings_build() != build::version();
+    return (exists(settings_path()) && settings_build() != build::version()) || old_launcher_file();
 }
 
 bool save() {
@@ -882,6 +895,7 @@ bool save() {
     vr::settings::File lf;
     lf.load(launcher_path(), err);
     lf.set("launcher.format", "1");
+    lf.set(kLauncherBuildKey, build::version());
     lf.set("launcher.gameExe", S.gameExe);
     lf.set("launcher.gameDir", S.gameDir);
     if (!lf.save(launcher_path(), err, replace)) { S.error = "The VR settings were saved, the launcher's own were not: " + err; }
@@ -903,8 +917,15 @@ bool keep_old_settings() {
     std::string err;
     if (!f.load(settings_path(), err)) { S.error = "Not saved: " + err; return false; }
     f.set(kSettingsBuildKey, build::version());
-    if (!f.save(settings_path(), err, replace)) { S.error = "Not saved: " + err; return false; }
+    // (no settings.ini, only an old vr-launcher.ini: none written, the game keeps its defaults)
+    if (exists(settings_path()) && !f.save(settings_path(), err, replace)) { S.error = "Not saved: " + err; return false; }
     S.file = f;
+    // (the launcher's own file recorded as this build's too, its game paths kept)
+    vr::settings::File lf;
+    lf.load(launcher_path(), err);
+    lf.set(kLauncherBuildKey, build::version());
+    if (!lf.save(launcher_path(), err, replace)) { S.error = "The launcher's own settings were not saved: " + err; return false; }
+    S.launcherFile = lf;
     return true;
 }
 // the settings file set aside (renamed with the time, not deleted) and a new one written with this build's defaults
@@ -913,13 +934,20 @@ bool fresh_settings(std::string& backup) {
     char stamp[32];
     const std::time_t t = std::time(nullptr);
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
-    backup = settings_path() + ".bak-" + stamp;
-    std::error_code ec;
-    std::filesystem::rename(std::filesystem::u8path(settings_path()), std::filesystem::u8path(backup), ec);
-    if (ec) { S.error = "Could not set the old settings aside: " + ec.message(); return false; }
-    load();         // (no file: every setting at this build's default)
+    // both files set aside: settings.ini and vr-launcher.ini (its "Game program" and game folder: a remembered
+    // program from another folder was started before the wwhd.exe beside this launcher, find_game)
+    backup.clear();
+    for (const std::string& path : {settings_path(), launcher_path()}) {
+        if (!exists(path)) continue;
+        const std::string to = path + ".bak-" + stamp;
+        std::error_code ec;
+        std::filesystem::rename(std::filesystem::u8path(path), std::filesystem::u8path(to), ec);
+        if (ec) { S.error = "Could not set " + path + " aside: " + ec.message(); return false; }
+        backup += (backup.empty() ? "" : " and ") + to;
+    }
+    load();         // (no files: every setting at this build's default, no remembered game program or folder)
     if (!save()) return false;  // (every VR key written at its default; the game's other settings left to their defaults)
-    S.status = "Fresh settings with this build's defaults; the old file is " + backup;
+    S.status = "Fresh settings with this build's defaults; the old files are " + backup;
     return true;
 }
 
@@ -1155,6 +1183,44 @@ void headset_section() {
     ImGui::BeginDisabled(g_probe.running.load());
     if (ImGui::Button("Detect Headset")) probe_headset(find_game(S.gameExe));
     ImGui::EndDisabled();
+    // (vr_headset.h, 2026-11-25) the headset's profile: the one the runtime's name identifies, or the override's
+    {
+        std::string name, runtime;
+        bool found;
+        {
+            std::lock_guard<std::mutex> lock(g_probe.mutex);
+            found = g_probe.done && g_probe.headset;
+            name = g_probe.headsetName, runtime = g_probe.runtime;
+        }
+#ifdef __ANDROID__
+        const vr::HeadsetId id = vr::identify_headset(name, runtime, quest_theater::steam_frame(), quest_theater::product_model());
+#else
+        const vr::HeadsetId id = vr::identify_headset(name, runtime, vr::kSteamFrameBuild);
+#endif
+        if (S.config.headsetOverride)
+            ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Headset profile: %s (the override)", vr::headset_name(S.config.headsetModel));
+        else if (found)
+            ImGui::Text("Headset profile: %s", vr::headset_name(id.model));
+        else
+            ImGui::TextDisabled("Headset profile: decided when the game starts (Detect Headset shows it here)");
+        if (found && !S.config.headsetOverride) ImGui::TextWrapped("From %s.", id.reason.c_str());
+        ImGui::Checkbox("Headset override", &S.config.headsetOverride);
+        ImGui::BeginDisabled(!S.config.headsetOverride);
+        int sel = 0;
+        const char* names[std::size(vr::kOverrideModels)];
+        for (size_t i = 0; i < std::size(vr::kOverrideModels); ++i) {
+            names[i] = vr::headset_name(vr::kOverrideModels[i]);
+            if (vr::kOverrideModels[i] == S.config.headsetModel) sel = int(i);
+        }
+        ImGui::SetNextItemWidth(220);
+        if (ImGui::Combo("Headset", &sel, names, int(std::size(names)))) S.config.headsetModel = vr::kOverrideModels[sel];
+        ImGui::EndDisabled();
+        help("The game tells the headset from what its OpenXR runtime reports (a Quest 3S apart from a Quest 3) and uses "
+             "that headset's profile: its controllers' calibration and, on a Quest, the Quest's tracking fixes. A Quest "
+             "seen through SteamVR does not say which Quest it is: it gets the generic profile. Headset override uses the "
+             "headset chosen here instead. Resolution, refresh rates and field of view always come from the runtime. "
+             "The game's log says which profile it used and why ([vr] headset profile).");
+    }
 #ifdef __ANDROID__
     help("Asks the headset's own OpenXR runtime for the headset, and what it offers the game (Quest Super Resolution, "
          "frame synthesis: Graphics > Upscaling and frame synthesis says what Auto picks). The refresh rate is asked for "
@@ -1264,7 +1330,22 @@ void tab_wrist_displays(vr::Config& c) {
 void tab_camera() {
     auto& c = S.config;
     ImGui::SeparatorText("Menu panel (pause, item, map and bag menus)");
-    choice("Show the GamePad screen", c.gamepadScreen, {"While its menus are open", "Always", "Never"});
+    choice("Show the GamePad screen", c.gamepadScreen, {"While its menus are open", "Always", "Never", "Handheld at your hip"});
+    if (c.gamepadScreen == vr::GamePadScreen::Handheld) {
+        ImGui::Checkbox("Take it from your hips", &c.gamepadHolster);
+        ImGui::Checkbox("Touch its screen with your other hand", &c.gamepadTouch);
+        ImGui::Checkbox("Handheld vibration", &c.gamepadHaptics);
+        slider("Handheld size", "vr.gamepad.scale", c.gamepadScale, "%.2fx");
+        slider("Hip height", "vr.gamepad.holster.height", c.gamepadHolsterHeight, "%+.2f m");
+        slider("Grab zone size", "vr.gamepad.holster.zoneScale", c.gamepadZoneScale, "%.2fx");
+        slider("Pull to take it out", "vr.gamepad.holster.pullDistance", c.gamepadPullDistance, "%.2f m");
+        slider("Screen tilt", "vr.gamepad.gripRotation", c.gamepadGripRotation, "%.0f deg");
+        slider("Touch sensitivity", "vr.gamepad.touch.sensitivity", c.gamepadTouchSensitivity, "%.2fx");
+        help("With empty hands, put a hand anywhere on your body but the back of your shoulders (chest, neck, stomach, "
+             "side, hip or thigh; standing or sitting back), hold the grip and pull to take out the handheld GamePad; touch its screen with your other hand's "
+             "index finger. Hold it at a hip, or press its hand's trigger, to put it back. Menus opened with a button "
+             "still show the panel.");
+    }
     choice("Placement", c.menuPlacement, {"Where you look when it opens", "Follows your head", "Straight ahead"});
     slider("Distance", "vr.menuDistance", c.menuDistance, "%.2f m");
     slider("Height", "vr.menuHeight", c.menuHeight, "%+.2f m");
@@ -1495,9 +1576,13 @@ void tab_controls() {
          "animation (as in Twilight Princess VR). Full swings still play his attack.");
     ImGui::Checkbox("Item wheel", &c.itemWheel);
     choice("Item wheel puts items on", c.itemWheelButton, {"X (shield hand primary)", "Y (shield hand secondary)", "R (sword hand grip)"});
-    help("Reach over your shield hand's shoulder and hold its grip to open the item wheel, choose with the right stick "
-         "(left / right: item, up / down: bag), and pull the arm forward: the item goes on that button and Link takes it "
-         "out. Let go of the grip at the shoulder, or click the right stick, to cancel.");
+    ImGui::Checkbox("Choose items by hand", &c.itemWheelHand);
+    if (c.itemWheelHand) slider("Item wheel distance", "vr.itemWheelDistance", c.itemWheelDistance, "%.2f m");
+    help("Hold the sword hand's trigger (with nothing in Link's hands), or reach over your shield hand's shoulder and "
+         "hold its grip: the item wheel opens in front of you. By hand: move that hand onto an item (it lights up) and "
+         "let go of the trigger or grip: the item goes on that button and Link takes it out. Let go in the middle to "
+         "cancel; right stick up / down changes the bag. Without it: choose with the right stick, then let go of the "
+         "trigger or pull the arm forward. Clicking the right stick cancels.");
     ImGui::Checkbox("Link's arms follow the controllers", &c.armIK);
     ImGui::Checkbox("Detached Arms", &c.detachedArms);
     help("Allows VR arms and hands to move more freely by reducing constraints imposed by the player body model: Link's "
@@ -1512,7 +1597,7 @@ void tab_controls() {
         const vr::Config d;
         c.leftHanded = d.leftHanded; c.stickDeadZone = d.stickDeadZone; c.batonHands = d.batonHands; c.batonHandReach = d.batonHandReach; c.swingStartSpeed = d.swingStartSpeed; c.swingFullDegrees = d.swingFullDegrees; c.swingAcrossDistance = d.swingAcrossDistance; c.swingDownDistance = d.swingDownDistance;
         c.swingEndSpeed = d.swingEndSpeed; c.gripPitchDegrees = d.gripPitchDegrees; c.swordWristStraight = d.swordWristStraight; c.hammerRollDegrees = d.hammerRollDegrees; c.hapticStrength = d.hapticStrength;
-        c.trackedSword = d.trackedSword; c.physicalSword = d.physicalSword; c.itemWheel = d.itemWheel; c.itemWheelButton = d.itemWheelButton; c.armIK = d.armIK; c.detachedArms = d.detachedArms; c.aimLaser = d.aimLaser; c.realArmLength = d.realArmLength;
+        c.trackedSword = d.trackedSword; c.physicalSword = d.physicalSword; c.itemWheel = d.itemWheel; c.itemWheelButton = d.itemWheelButton; c.itemWheelHand = d.itemWheelHand; c.itemWheelDistance = d.itemWheelDistance; c.armIK = d.armIK; c.detachedArms = d.detachedArms; c.aimLaser = d.aimLaser; c.realArmLength = d.realArmLength;
     }
 }
 
@@ -1790,6 +1875,12 @@ void tab_graphics() {
         if (ImGui::Checkbox("Disable lens flare", &noFlare)) c.lensFlare = !noFlare;
         help("The sun's rays, rings and glow laid over the picture when you look near the sun: large see-through shapes "
              "over much of both eyes. The sun itself stays. Off by default on a Quest. Also in the game: F1 > VR.");
+        bool noShadows = !c.sunShadows;
+        if (ImGui::Checkbox("Disable shadow map", &noShadows)) c.sunShadows = !noShadows;
+        help("The sun's shadows: Link, characters, trees, grass and objects casting shadows on the ground and on each "
+             "other. The game draws them from the sun's view every frame, three times over (near, middle and far), which "
+             "costs a lot of CPU on a Quest. Off, nothing casts a sun shadow and everything is lit. Off by default on a "
+             "Quest 3 and Quest 3S. Also in the game: F1 > VR.");
         int distance = int(c.drawDistance * 100.0f + 0.5f);
         if (ImGui::SliderInt("Draw distance", &distance, 40, 100, "%d%%")) c.drawDistance = distance / 100.0f;
         help("How far away things are drawn, as a share of the game's own distance: characters, the islands' scenery, "
@@ -2654,9 +2745,18 @@ void tab_install() {
 
 // --check [--probe] [--dlss] [--check-save]: what the window would show, as text, without a window (tests, support):
 // the settings file and its unusable values, the active runtime, optionally the headset and Detect PC, the game it
-// would start; with --check-save the settings are saved again (a round trip through the writer)
+// would start; with --check-save the settings are saved again (a round trip through the writer). --start-fresh or
+// --keep-settings answers the older-build question first, as its buttons do (tests)
+int g_checkAnswer = 0;  // 1 start fresh, 2 keep my settings
 int check(bool probe, bool dlss, bool saveToo) {
     load();
+    if (g_checkAnswer) {
+        std::string backup;
+        const bool ok = g_checkAnswer == 1 ? fresh_settings(backup) : keep_old_settings();
+        std::printf("%s: %s%s\n", g_checkAnswer == 1 ? "start fresh" : "keep my settings", ok ? "done" : S.error.c_str(),
+                    ok && !backup.empty() ? (", set aside " + backup).c_str() : "");
+        load();
+    }
     std::printf("settings: %s%s\n", settings_path().c_str(), S.error.empty() ? "" : (" (" + S.error + ")").c_str());
     for (const auto& p : S.problems) std::printf("unusable (default kept): %s\n", p.c_str());
     std::printf("runtime: %s%s%s\n", S.runtime.manifest.empty() ? "none set" : S.runtime.name.c_str(),
@@ -2686,6 +2786,10 @@ int check(bool probe, bool dlss, bool saveToo) {
                                                                      : "stays off");
     }
     const std::string exe = find_game(S.gameExe);
+    // (the older-build question, as the window would ask it: settings.ini's and vr-launcher.ini's builds)
+    std::printf("older-build question: %s (settings.ini: %s, vr-launcher.ini: %s)\n", old_settings() ? "asked" : "not asked",
+                !exists(settings_path()) ? "none" : settings_build().empty() ? "no build" : settings_build().c_str(),
+                !exists(launcher_path()) ? "none" : launcher_build().empty() ? "no build" : launcher_build().c_str());
     if (!S.gameDir.empty()) std::printf("game files: %s\n", S.gameDir.c_str());
     std::printf("game: %s%s\n", exe.empty() ? "not found" : exe.c_str(), exe.empty() ? "" : is_game_itself(exe) ? " (the game)" : " (the release's program)");
     std::printf("vr.enabled=%d vr.menuDistance=%.3f vr.menuPlacement=%d vr.refreshRate=%g vr.frameRate=%s\n", int(S.config.enabled),
@@ -2722,6 +2826,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else if (!std::strcmp(argv[i], "--dlss")) dlss = true;
         else if (!std::strcmp(argv[i], "--check-save")) saveToo = true;
+        else if (!std::strcmp(argv[i], "--start-fresh")) g_checkAnswer = 1;
+        else if (!std::strcmp(argv[i], "--keep-settings")) g_checkAnswer = 2;
         else if (!std::strcmp(argv[i], "--game") && i + 1 < argc) g_argGame = argv[++i];
         else if (!std::strcmp(argv[i], "--save") && i + 1 < argc) g_argSave = argv[++i];
     }
@@ -2851,12 +2957,15 @@ int main(int argc, char** argv) {
         }
         if (askOldSettings) { ImGui::OpenPopup("Settings from an older build"); askOldSettings = false; }
         if (ImGui::BeginPopupModal("Settings from an older build", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::Text("Your settings file was last saved by %s; this is %s.",
+            ImGui::Text("Your settings were last saved by %s; this is %s.",
                         oldBuild.empty() ? "an older build" : oldBuild.c_str(), build::version());
             ImGui::TextUnformatted("Settings saved by an older build keep that build's defaults, so changes to the\n"
-                                   "defaults since then (fixes, new options) do not reach you.\n\n"
-                                   "Start fresh with this build's defaults? Your current file is not deleted: it is\n"
-                                   "kept next to the new one as settings.ini.bak-<date>-<time>.");
+                                   "defaults since then (fixes, new options) do not reach you, and the launcher may\n"
+                                   "still start an older game program it remembers.\n\n"
+                                   "Start fresh with this build's defaults? This clears settings.ini and\n"
+                                   "vr-launcher.ini (the remembered game program and game folder: choose the game\n"
+                                   "folder again after). They are not deleted: each is kept next to the new one as\n"
+                                   "<name>.bak-<date>-<time>.");
             if (ImGui::Button("Start fresh (recommended)")) {
                 std::string backup;
                 fresh_settings(backup);

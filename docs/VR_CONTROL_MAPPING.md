@@ -27,7 +27,7 @@ Each controller input presses a GamePad button; change it in the launcher (Contr
 
 | Action (`vr.bind.`) | Controller input | Default button | In the game |
 |---|---|---|---|
-| `mainTrigger` | sword-hand trigger | (none) | with nothing in Link's hands, opens the item wheel (held: choose, let go: take it out); fires aimed items. A until settings format 10 |
+| `mainTrigger` | sword-hand trigger | (none) | with nothing in Link's hands, opens the item wheel (held: the hand onto an item, let go: take it out); fires aimed items. A until settings format 10 |
 | `mainPrimary` | sword-hand A / Cross | A | talk, open, pick up, climb |
 | `mainSecondary` | sword-hand B / Circle | B | sword (also without a swing) |
 | `mainGrip` | sword-hand grip | R | the item on R |

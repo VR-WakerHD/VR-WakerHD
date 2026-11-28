@@ -67,6 +67,25 @@ inline bool fired_by_left_trigger(uint16_t item) {
 }
 // ...and the hookshot by either trigger (asked for in the headset: the left one too)
 inline bool fired_by_both_triggers(uint16_t item) { return item == kItemHookshot; }
+// Out of the game's aim, after a roll or a hit (reported 2026-11-22: "Hookshot and Grappling Hook and I think
+// Boomerang have that issue like the bow had where if you roll ... you cant use it anymore"; the bow's fix of
+// 2026-11-14): the item stays in Link's hand, but its trigger reached the game only in the aim (the hookshot), or while
+// standing, walking or locked on (the grappling hook: actions 4 to 9). The item in his hand now takes its trigger while
+// he stands, walks, is locked on or rolls (PROC_FRONT_ROLL 0x1E, so a pull mid-roll counts as it ends); the boomerang
+// as before, always while held
+constexpr uint32_t kProcFrontRoll = 0x1E;
+inline bool trigger_raises_item(uint16_t item, uint32_t proc) {
+    if (item == kItemBoomerang) return true;
+    return (item == kItemHookshot || item == kItemGrapplingHook) && ((proc >= 4 && proc <= 9) || proc == kProcFrontRoll);
+}
+// ...and out of the aim its button is tapped on alternate steps while the trigger is held, as the bow's is
+// (g_bowRaise): the press that raises it may come while the roll or a hit's reaction ends, when the game takes none,
+// and a held button gives it no other. Held as before once the game aims (the boomerang thrown, the hookshot fired on
+// its release there)
+inline bool taps_to_raise(uint16_t item, bool aiming) {
+    return !aiming && (item == kItemHookshot || item == kItemGrapplingHook || item == kItemBoomerang);
+}
+inline bool tapped_press(bool tapping, uint64_t step) { return !tapping || (step & 1) == 0; }
 // Third person (the game's camera; on land and on the boat), the bow out: either trigger is the bow's item button
 // while it is held (the string drawn), let go it shoots, as the game's button does (asked for, 2026-11-06: "let left
 // or right trigger fire off arrows when Link uses the bow"). Their own buttons (ZL's lock-on) are not given meanwhile.
@@ -191,13 +210,45 @@ private:
 
 // The sheath's reach: the controller over the sword hand's shoulder, behind the head (tracking space, metres, in the
 // body's frame: x right, y up, z back; side -1 left, +1 right). Inside within `enter` of the point, outside again
-// beyond `exit` (no flicker at the edge).
+// beyond `exit` (no flicker at the edge). Only behind the body's front (kShoulderBackFrom): the front of the neck and
+// the upper chest are the handheld GamePad's grab zone (vr_handheld.h in_grab_zone; the owner's ask, 2026-11-22: the
+// whole body grabs the tablet, "except for the back shoulders, since that's for drawing the sword weapon items")
+// the back of the shoulders in the body frame from the head (+z back, +y up): behind kShoulderBackFrom and above the
+// armpit (kShoulderBottom). The sword's draw and the item wheel's shoulder only count a hand there (in again from these
+// bounds, out again kShoulderBackExit past them); the GamePad's grab zone is everywhere else on the body
+constexpr float kShoulderBackFrom = 0.0f, kShoulderBottom = -0.22f, kShoulderBackExit = 0.04f;
+// (2026-11-24, the owner: over-the-shoulder grabs of the sword and the last item "missed", "we need it easier"; the
+// shoulder grabs win the strip, the owner's choice over the GamePad) over the shoulder itself (`side`: -1 left, +1 right;
+// kShoulderFrontOut or more out to that side, above kShoulderFrontLow) the reach begins kShoulderFrontStrip in front of
+// the head's plane: a hand on top of the shoulder counts. In front of the neck (nearer the middle) and the collarbone
+// (lower) the plane is as before: the GamePad's.
+// at_back_of_shoulders (the GamePad's zone leaves it out) is the same place
+constexpr float kShoulderFrontStrip = 0.10f, kShoulderFrontOut = 0.08f, kShoulderFrontLow = -0.15f;
+inline bool behind_shoulders(Vec3 controllerFromHead, bool wasInside, int side) {
+    const Vec3& h = controllerFromHead;
+    const float e = wasInside ? kShoulderBackExit : 0.0f;
+    if (h.y < kShoulderBottom - e) return false;
+    if (h.z >= kShoulderBackFrom - e) return true;
+    return h.z >= kShoulderBackFrom - kShoulderFrontStrip - e && h.x * float(side < 0 ? -1 : 1) >= kShoulderFrontOut - e &&
+           h.y >= kShoulderFrontLow - e;
+}
+// the reach's point behind a shoulder (side -1 left, +1 right) and its radii: the sword's and the item wheel's
+constexpr float kShoulderReachEnter = 0.28f, kShoulderReachExit = 0.34f;
+inline Vec3 shoulder_reach_point(int side) { return {0.15f * float(side), -0.08f, 0.12f}; }
+// a hand there as a reach would enter it (either shoulder): never the GamePad's grab zone
+inline bool at_back_of_shoulders(Vec3 controllerFromHead) {
+    for (int side : {-1, 1})
+        if (behind_shoulders(controllerFromHead, false, side) &&
+            length(controllerFromHead - shoulder_reach_point(side)) < kShoulderReachEnter)
+            return true;
+    return false;
+}
 struct ShoulderReach {
     bool inside = false;
-    bool update(Vec3 controllerFromHead, int side, float enter = 0.28f, float exit = 0.34f) {
-        const Vec3 point{0.15f * float(side), -0.08f, 0.12f};
+    bool update(Vec3 controllerFromHead, int side, float enter = kShoulderReachEnter, float exit = kShoulderReachExit) {
+        const Vec3 point = shoulder_reach_point(side);
         const float d = length(controllerFromHead - point);
-        inside = inside ? d < exit : d < enter;
+        inside = (inside ? d < exit : d < enter) && behind_shoulders(controllerFromHead, inside, side);
         return inside;
     }
 };

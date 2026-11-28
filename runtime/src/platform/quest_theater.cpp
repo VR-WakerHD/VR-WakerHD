@@ -11,6 +11,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_system.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -452,6 +453,7 @@ void initialize() {
  }
  std::promise<void> started;auto ready=started.get_future();
  std::thread worker([host,started=std::move(started)]() mutable {
+  pthread_setname_np(pthread_self(),"Quest theater");  // (2026-11-27: its own name, not its starter's)
   bool initialized=false;
   try {
    if(host->vm->AttachCurrentThread(&host->env,nullptr)!=JNI_OK)throw std::runtime_error("OpenXR thread could not attach to Android");

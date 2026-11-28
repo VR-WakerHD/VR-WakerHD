@@ -103,13 +103,21 @@ inline const bool kSceneHooks =  // the scene split's hooks run (S1 to S7)
 // (docs/VR_SCENE_THREADS.md, "S5b in the headset") the scene's thread costs the render thread more than it saves in the
 // lighter scenes: it is used only after a frame of at least this many scene draws (WWHD_VK_SCENE_THREAD_MIN_DRAWS,
 // 0 = every frame), and dropped again under nine tenths of it
+inline constexpr uint32_t kSceneThreadNever = UINT32_MAX;  // (no frame has this many draws: the thread never used)
 inline uint32_t scene_thread_min_draws() {
     static const uint32_t n = [] {
         const char* e = std::getenv("WWHD_VK_SCENE_THREAD_MIN_DRAWS");
         // (a standalone headset from 700: a Quest 3 player's logs had the scene's thread in only 11 to 64 % of the frames
         // at 1,400, with the render thread over its time in every one; asked for, 2026-11-05: "use the second thread
         // more often". Measured there when it ran: its draws 6.68 ms a frame, the render thread waiting 6.00 ms of it)
+        // (2026-11-26) a Quest: never (kSceneThreadNever). In every Quest log the render thread waited out nearly all of
+        // the scene's thread's time at the join (6.00 of 6.68 ms, 11.87 of 11.88, 14.07 of 14.08, 15.09 of 15.12 ms a
+        // frame), its draws cost 2 to 3 times the render thread's own (50 to 66 us against 18 to 32 in a Quest 3S
+        // player's logs), and its two threads shared the three busy fast cores with the game, render and record
+        // threads: the render thread draws those frames itself, as it already did in the other half of them.
+        // WWHD_VK_SCENE_THREAD_MIN_DRAWS=700 in env.txt uses it again. Steam Frame - Lepton keeps 700 (not measured)
 #ifdef __ANDROID__
+        if (!e && quest_theater::device() && !quest_theater::steam_frame()) return kSceneThreadNever;
         if (!e && quest_theater::standalone_headset()) return 700u;
 #elif defined(WWHD_STEAM_FRAME_NATIVE) || (defined(__linux__) && defined(__aarch64__))
         if (!e) return 700u;  // (Steam Frame - Native, 2026-11-07: as a Quest, its CPU holding the frame rate)

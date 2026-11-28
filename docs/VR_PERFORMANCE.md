@@ -1629,3 +1629,84 @@ its own format (an alias in another format is a surface of its own, copied acros
 list loses Adreno's bandwidth compression (UBWC; AstroQuest's README: "without it Turnip has to store every colour
 image uncompressed"), so each render target's reads and writes went at full size. The flag is gone; a future view in
 another format needs it back with a `VkImageFormatListCreateInfo` (validation: VUID-VkImageViewCreateInfo-image-01762).
+
+## The draws per frame, by draw list (2026-11-25)
+
+The owner: "why are the draws per frame so high?" (1,450 to 2,100 a frame at sea in a heavy spot, against 200 to 980
+elsewhere: the render thread's 7 to 8 us a draw took it past 22 ms). The log had only the total. Every 10 s now:
+`[draws] (10 s) N draws a frame as the game issues them, over F frames; ...`, each draw counted against the game's draw
+list painted when it was issued (draw_census.h: J3DDrawBuffer walks bracketed by OP_DRAW_CENSUS, counted on the render
+thread), largest first: the islands and rooms (BG), the sky, Link's lists (P0, P1), the other lists by their slot
+(+0x5Dxx in the game's draw lists), another J3D buffer, and the draws outside any list (the sea, effects, 2D, with the
+weather's quads among them). Counted before the renderer joins any. The marker is transparent to every run of draws:
+nothing drawn changes.
+
+The first census (the owner's run, 2026-11-25): in the slow windows (about 30 fps, logic 19 to 21 steps) 1,200 to 1,930
+of the 1,900 to 3,000 draws a frame were outside the game's lists; the islands and rooms 200 to 370, Link 135, the sky
+10; one unnamed list, +0x5D78, 1,100 to 1,250 in two windows. So a second census on the game's thread: each draw and
+display list call the game makes outside its lists, counted by its three callers (the return addresses up the
+stack's back chain), every 10 s the twelve largest: `[draws] (10 s) the game's own calls a frame: N in its lists, M
+outside them ..., by caller; ...`. The addresses name the code (the sea, an effect's emitter, ...) to look at.
+
+## The light draw cost, always on (2026-11-25)
+
+The owner: "add log tracking (not profiling this will tank his performance) so we can see how to improve fps further".
+The Quest 3S log's draws cost 20 to 22 us each, three times a PC's, and the phase split that says why came only with
+Detailed performance profiling (every op counted, draws classified, guest reads tracked). Now, with the profiler off,
+one draw in 256 on each drawing thread and on the render thread is timed by phase and nothing else
+(`rprof::light`, `WWHD_DRAW_COST=0` turns it off): about 8 draws a frame on a Quest, each with its phases' clock reads.
+The other draws read one shared counter at each phase mark (`rprof::g_light_sampling`, zero between timed draws),
+no per-thread state. The scene thread's 10 s log has them:
+- `[vulkan scene thread] drawing threads' draw phases, us a draw (N sampled): shader ... submit; sum S` (the scene's
+  thread and the second drawing thread);
+- `[vulkan scene thread] the render thread's draw phases, us a draw (N sampled): ...` (its own draws).
+
+With the draw census (`[draws]`: draws by list and the callers outside them) and the scene threads' lines, one log
+says how many draws there are, whose, and where each one's time goes.
+
+## Diagnostics that cost frame time: off (2026-11-25)
+
+The owner: "do we have anything on for the quest 3 or 3s for debugging or logging right now that will causes performance
+to drop? we need to turn that all off". Checked, the Quest's defaults: Detailed performance profiling off; no stats
+switches (`WWHD_VK_STATS`, `WWHD_PROFILE`, `WWHD_VK_GPU_TIMESTAMPS`: only the smoke tests set them); the 10 s summaries
+are counters read once in 10 s. One costly diagnostic was on: the draw census's callers (a lock at every draw the game
+makes, a stack walk and a map at each of the 1,100 to 1,900 a frame outside its lists, on the game thread). It is off
+unless `WWHD_DRAW_CALLERS=1`. Kept on, as they cost next to nothing: the census by list (one count a draw on the render
+thread), the light draw cost (1 draw in 256 timed), the drawing threads' draw timer (the split's balance uses it), the
+GPU's busy time (two timestamps a command buffer, dynamic resolution's).
+
+## The game's particles joined as the weather's quads; Auto back to the full rate when lighter (2026-11-25)
+
+The census by caller (a PC run with `WWHD_DRAW_CALLERS=1`): of the 1,250 to 1,530 draws a frame outside the game's lists at
+sea, 880 to 1,120 came from one place, 02825328: the game's particle library's (JParticle) draw helper (02825284,
+reached from its draw routines and dPa_rippleParticleDraw), one GX2DrawIndexedEx of 4 indices a particle, each with
+its own vertex buffer and fetch shader (027BFE5C: GX2SetFetchShader, GX2SetAttribBuffer). The renderer's same-state
+runs joined none of them (they keep only uniform block addresses apart). They are now bracketed as the weather's
+quads (`OP_WEATHER_QUADS`, gx2_core.cpp `particle_bracket`): open at a particle's draw, closed at any other draw or
+display list call and at the swap; the weather runs join consecutive quads whose only changes are that buffer's and
+fetch shader's addresses and draw them as one, and draw what they hold at any other change (unchanged). The weather
+line says how many: `[gx2] weather quads per frame: ... (the game's particles among them: N)`, and its "not joined"
+line why a run ended (the register a write changed). `WWHD_VK_PARTICLE_QUADS=0` turns it off. Not tried in a headset.
+
+Auto Mode at half the rate tried the full rate again only after its wait (60 s, doubling after a failed try to 5
+minutes): after a heavy spot the half rate held for a minute or more. Now the game's draws a step (all its draws and
+display list calls, one count each) are watched over 3 s; at half, once they have fallen to 70 % of the load when the
+rate dropped (at least 10 s after it), the full rate is tried at once, once for each such fall:
+`[interp] VR frame rate auto: the scene is lighter (N draws a step, M when the rate dropped): the full rate tried now`.
+
+## Disable shadow map, and the sun atlas thread's priority (2026-11-26)
+
+A Quest 3S player's log (da02a20, 23 gameplay windows): 25.6 fps on average (23.5 to 31.3), 39.2 ms a frame, the render
+thread 34.7 ms a pass (median 37.8), 1 % lows 13.4 fps. The process ran on 3 cores ("may run on 3,4,5"), all at 99 to
+100 %. A gameplay frame: the sun atlas 1,200 to 2,900 draws on its thread (the game's three cascades, each with its
+casters), the render thread waiting 8 to 10 ms a frame for it at the joins; the scene's 400 to 700 draws on the render
+thread at 25 to 48 us each.
+
+- **The atlas thread's priority** (`atlas_thread.cpp` setup): every other thread on the frame's path (the game's threads,
+  the render thread, the record worker, the scene's drawing threads) ran at `host::boost_thread_priority`, the atlas's
+  thread at the default. Now it is raised too; `WWHD_VK_ATLAS_THREAD_NO_BOOST=1` leaves it at the default.
+- **Disable shadow map** (`vr.sunShadows`, the VR menu and the launcher, after Disable lens flare): off, the atlas's draws
+  are left out on both paths (single draws, `draw_stereo_one`; held runs, `draw_stereo`, which `WWHD_VK_SKIP_SUN_ATLAS=1`
+  missed before). The game's clears stay (one before each cascade), so the map holds no caster and every lookup is lit:
+  no sun shadows. Off by default on a Quest 3 and Quest 3S (the owner's choice: to measure the frame rate without it),
+  on elsewhere. The upper bound it gives is what drawing each caster once for the three cascades could save.

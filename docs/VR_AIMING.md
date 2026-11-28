@@ -82,11 +82,27 @@ Nothing new writes these models, so the four items use the same attachment, hand
 - **`vr.aimLaser`** (on by default) turns it off. It is in the launcher ("Sword and arms": Aiming laser) and in
   F1 > VR.
 
+**In the desktop window** (2026-11-26): the laser's quads are drawn into the window's picture too, as the headset shows
+them (`vr_laser_draw.cpp`, from `vrvk::laser_quads`; docs/VR_GOD_HANDS_PLAN.md "The rays in the desktop window"): before,
+the window never had them, the compositor laying them over the eyes' pictures only.
+
 ## Used again while held (2026-10-31)
 
 After one use, Link holds the grappling hook without aiming. Its trigger only became the hook's button while he aimed, so it could not be fired again (reported in the headset). The boomerang had the same problem after its catch.
 
 Now the trigger presses the hook's own item button while Link holds it standing or walking (actions 4 to 7), as it does for the held boomerang and Deku Leaf (`vr_game.cpp`, the aimed items' trigger block). That lasts until he puts it away or takes out another item. While he hangs on or swings from the rope, the trigger stays as before.
+
+## Used again after a roll (2026-11-22)
+
+Reported: after a roll, the hookshot, the grappling hook and perhaps the boomerang stayed in Link's hand but could not be used, as the bow couldn't before its fix (2026-11-14). The hookshot's trigger reached the game only while he aimed, and a roll leaves the aim. A pull during the roll was also lost: the game takes no press then, and a held trigger never gives it a fresh one.
+
+Now, the same way as the bow (`vr_sword.h` `trigger_raises_item`, `taps_to_raise`):
+
+- The hookshot and the grappling hook take their trigger while in his hand standing, walking, locked on or rolling (actions 4 to 9 and `PROC_FRONT_ROLL` 0x1E). The boomerang does always, as before.
+- Out of the aim, a held trigger taps the item's button on alternate steps until the game raises it, then holds it. The hookshot fires and the boomerang is thrown on the release, as before.
+- The log says when it starts ("[vr] item 0x2F: its trigger out of the aim ...") and when the game aims again ("raised again"). A pull with one of these items in hand during any other action is logged once per action ("... a trigger pulled in action 0x.., not given to it"), so a case still missed shows in the log.
+
+Not yet tried in the headset.
 
 ## Lock-on with the grappling hook (2026-10-31)
 
@@ -130,7 +146,10 @@ decompilation (`d_a_arrow.cpp`, `d_a_player_main` bow code) and the VR code:
   stick could not make Link crouch mid-aim), which also took away the only way to change arrows. With the bow aimed
   it now stays: push the right stick down to go through normal, fire, ice and light (the game skips those you don't
   have or lack the magic for). In third person the left grip already gave ZR. The log says `[vr] bow: right stick
-  down: Swap Modes`. On the boat the right stick is the camera's, as before.
+  down: Swap Modes`. On the boat too, with the bow aimed (2026-11-26: it was the camera's there, and the
+  arrows could not be changed). The game's boat bow (procedure 0x8D, `0243333C`) runs the same arrow code as the land's
+  (`023EB208`: Link's trigger flag `+0x690D` bit `0x40`, its R, calls the next-type function `0205578C`), so ZR works
+  the same. Sailing without the bow, the right stick stays the camera's.
 - **The right trigger too (2026-11-20, asked for).** With no arrow on the bow the triggers shoot nothing, so there the
   right controller's trigger is ZR as well: it sets the type of the next arrow (`changeArrowTypeNotReady`). With an
   arrow on the bow it still shoots; right stick down changes that arrow. Logged: `[vr] bow: the right trigger, no arrow

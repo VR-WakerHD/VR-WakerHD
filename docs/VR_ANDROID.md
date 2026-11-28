@@ -542,3 +542,126 @@ slots) and bind it, view 1's descriptor. The draw then goes to both eyes, the ta
 passes stop switching. The log: `[vulkan multiview] draws sampling their own target drawn for both eyes: n per frame`;
 the `held per eye: colour target ...` line should drop. `WWHD_VK_FEEDBACK_EYE_REPLAY=0` restores the old way.
 Not yet seen in a headset. (The AO substitute and the sun-shadow / point-light eye passes still bind for themselves.)
+
+## The scene's drawing threads not used on a Quest; the fast cores in the log (2026-11-26)
+
+A Quest 3S player's two logs (v0.6.0, c1cacb8; 72 Hz and 90 Hz): 14 to 27 frames a second, 14 to 16 at sea (5,300 draws
+a frame), 1 % lows 7 to 15, logic 14 to 25 of 30 steps. The render thread was the limit: the game thread waited 27 to 44
+ms a pass for it, it executed 61 to 73 ms a pass at sea, `xrWaitFrame` took 0.04 ms, the GPU 17 to 74 % busy. The
+runtime's counters had cpu3 to cpu5 at 100 % in every window and cpu0 to cpu2 at 22 to 58 %, with five busy threads
+placed on "the 4 fastest cores" (game, render, record worker and the scene's two drawing threads).
+
+The scene's drawing threads saved the render thread nothing on a Quest, in every log since they were turned on
+(2026-11-04, then never run on one): the render thread waited out nearly all their time at the join (6.00 of 6.68 ms,
+11.87 of 11.88, 14.07 of 14.08, 15.09 of 15.12 ms a frame), and their draws cost 2 to 3 times its own (50 to 66 us
+against 18 to 32 in these logs). Now a Quest never uses them (`scene_thread_min_draws`: `kSceneThreadNever`, in
+`stereo_switches.h`): the render thread draws those frames itself, as it already did in the other half of the frames
+(under 700 scene draws), with the same hooks. The threads are still made and sleep. Expected from those logs: about
+17 ms of join waits a heavy frame become about 4.5 to 8 ms of the render thread's own draws (227 to 278 draws at 20 to
+35 us), and two busy threads leave the three loaded cores. `WWHD_VK_SCENE_THREAD_MIN_DRAWS=700` in env.txt uses them
+again for a comparison. Steam Frame - Lepton keeps 700 (not measured).
+
+New log lines (none on the render thread):
+- `[perf] CPUs: cpu0 N GHz, ...; the fastest set ...; this process may run on ...; online ...` once, at the first
+  placement, and `[perf] thread N on the K fastest cores: yes (now on ...)` for each thread placed;
+- `[perf] threads on the fastest cores (10 s): tid (name) ran N%, waited for a core M%, last on cpuX; ...` from a
+  thread of its own that sleeps between (`/proc/self/task/<tid>/schedstat`): a high "waited for a core" share says the
+  placed threads share too few cores;
+- `[vr] XR thread scheduling: a drawing thread (renderer worker), thread N: declared/refused (code)` once a thread and
+  session (the end-frame thread's was refused, -1000003001; the drawing threads' were not logged).
+
+Built on Windows only (draw.cpp, stereo_switches.h); the Android lines not compiled here (no NDK) and not run on a Quest.
+
+## The kept descriptor sets no longer dropped every frame (2026-11-27)
+
+The next Quest 3S log (eb346f3, 90 Hz, Capped 30, 70 % resolution, shadows off): 19 to 26 fps at sea (14 to 16 before),
+the process on its only cores (`this process may run on 3,4,5`) at 284 to 292 % of one core. The render thread's draws
+cost 38 us each at sea, the descriptor phase alone 9.72 us (1.05 in the 72 Hz log of 2026-11-26), and every frame
+dropped the renderer's kept descriptor sets: `kept descriptor sets per frame: 1897 reused, 649.6 written, 1.00 drops`,
+`dropped by (600 frames): site 2: 600; images retired by vr_genframe.cpp:348 x3600`.
+
+The cause: `vr_genframe.cpp source_view` kept one sampled view per role (colour, depth, the hands' second depth), and
+each frame asked each role for both eyes' images or layers in turn (the hands layer's `dilate` once an eye, the fills'
+`draw`), so each call retired the other eye's view and made its own: 6 views a frame, each retirement a drop of every
+kept set (site 2: a submission retiring images, `backend.cpp`), about 650 sets written again a frame. Now the views are
+kept by image, layer and aspect (16 slots, the least recently used given up when full: never in a steady frame), and a
+surface's image retired takes its views with it (`vr_genframe::forget_image`, from `defer_surface_image`), so a reused
+handle never finds a stale view. Expected from that log: the descriptor phase back to about 1 to 2 us a draw, about 7
+ms a frame off the render thread at sea. The same code runs on a PC (the hands layer there too): its drops go as well.
+Built on Windows (the VR build); not run in a headset.
+
+## The frame overlap on a Quest, with its write-fault guard on Android (2026-11-27)
+
+The same log: the game thread ran 55 to 67 % of the time and the render thread 62 to 77 %, each about 25 ms of work a
+frame, while frames took 38 to 52 ms; the game waited for the render thread 5 to 17 ms a pass (`[perf split]`) at the
+frame-end GX2DrawDone, the two threads taking turns. The frame overlap (2026-11-20, `WWHD_GX2_DRAWDONE_OVERLAP=1`,
+pixel-identical on the desktop) lets that GX2DrawDone return at once and the game wait only where it must: a hint
+(DCFlush, GX2Invalidate of renderer data), the next frame end, or its first write to a page the renderer reads (a
+write-watch fault). That last guard ran only on Windows (`write_watch.cpp`: the vectored handler may lock; a Linux
+signal handler may not), so on Android a write to a page still being read went on without waiting.
+
+Now on Linux and Android the fault's signal handler calls `overlap_fault_guard` (`gx2_core.cpp`, set with
+`wwatch::set_fault_guard`): no lock, it waits on the fence count the render thread publishes (`g_fence_done_pub`, one
+atomic store at each OP_FENCE) in naps of 50 us (`nanosleep`, `clock_gettime`: async-signal-safe), and leaves the
+bookkeeping to the next `overlap_wait`. A wait over 500 ms (a deadlock: the render thread waiting on a lock the
+faulting game thread holds) ends it and turns the overlap off for the session, logged at the next frame end
+(`[gx2] frame overlap: off for this session`), so it cannot hang the game. On by default on a Quest (not Lepton, not
+a PC): `[gx2] frame overlap at the frame-end GX2DrawDone: on (a Quest's default ...)`; `WWHD_GX2_DRAWDONE_OVERLAP=0`
+in env.txt turns it off. Its 10 s line also counts the waits in a fault.
+
+Expected: the game thread's 5 to 17 ms a pass at the frame end mostly overlapping the render thread's work. Windows
+build and write-watch tests passed; the Android lines not compiled here and not run in a headset. Watch the picture
+for anything drawn with the next frame's data (flicker, a jumping model) and the 10 s line's waits.
+
+## Link's hands drawn once for both eyes (2026-11-27)
+
+The same log in first person: 36 of Link's draws a frame into the hands layer, the images that cannot take a draw for
+both eyes 54 a frame (18 to 19 in third person), eye 1's held commands flushed 5.0 times a frame (3.0), and the render
+thread's multiview setup 3.8 to 13.1 us a draw (0.67 to 2.2 in third person): about 2.5 to 9 ms a frame. The hands
+layer's colour (`hands_layer::surface`, `g_surface`) and Link's own depth (`own_depth`, `g_depthCombined`) were an image
+an eye, private (no guest address), so they were never paired as the scene's targets are: each of his draws was drawn
+twice and its eye 1 half held, then flushed in front of the next two-eye draw.
+
+Now both are one image both eyes share, a layer an eye: `create_eye_pair` (`surfaces.cpp`) makes eye 0's image with
+two layers (a thread-local request read by `create_surface_image`, which keeps the private image's own scale) and gives
+eye 1 its layer 1 (`link_eye1_layers`, as for the scene's targets), so the multiview check finds their `layerTwin`s
+and his draws go to both eyes at once. Both eyes' images are made again together (`remake_pair`: eye 1's half destroyed
+first); each eye clears and copies only its own layer (the clear, every `copy_depth` into or out of his depth, and the
+swapchain blit's fallback in `vr_vulkan.cpp` now use `baseLayer`; the edge pass's `source_view` already did).
+
+On by default on a standalone headset (a Quest, Lepton), off on a PC: `[vr hands] his images: one image both eyes
+share ...` at start, `[vr hands] both eyes' images WxH: one image, a layer an eye` when made. `WWHD_VR_HANDS_TWO_EYE=0`
+in env.txt: an image an eye, as before; =1 on a PC. Expected in a Quest log: `targets not two-eye` back to about 18,
+the flushes to about 3 a frame, multiview setup about 1 to 2 us a draw. Windows build and vr_test passed; not run in a
+headset. Watch for the left eye's hands in the right eye (a layer mixed up) or hands missing in one eye.
+
+## Every renderer thread named (2026-11-27)
+
+The same log's `[perf] all threads`: two threads named "GX2 render" (22040, 22044) ran 50 to 67 % of a core each,
+every window from the title screen on, always runnable (run + waiting for a core about 100 %), about 1.2 of the 3
+cores this process may use. The name is the render thread's, inherited by every thread it starts that does not name
+itself, so the log could not say what they are. Now each thread the renderer starts names itself once, as it starts
+(nothing a frame): `Vulkan draw` (any drawing thread), `Vulkan scene` / `Vulkan scene B`, `Vulkan atlas`,
+`Vulkan eye 1`, `Vulkan twins` (the multiview pipelines' builder), `Vulkan motion`, `Vulkan variant`,
+`Vulkan present`, `Vulkan mirror`, `XR end frame`, `XR wait ahead`, `Texture upload`, `Texture load`, `perf watch`,
+and the Quest theater's `Quest theater`. A thread still called "GX2 render" other than the render thread itself is not
+one of ours: one the runtime (Meta's OpenXR) or the driver (Adreno) started from the render thread.
+
+## Quest 3 and Quest 3S: 90 Hz, Capped 30 FPS by default (2026-11-27, settings format 35)
+
+The owner: "make quest 3 and 3s defaults 90hz and 30fps capped". At the old default (72 Hz, Capped 36) a Quest 3S
+player's frames could only be 2 or 3 refreshes (27.8 or 41.7 ms): they went between the two, the game time per frame
+0.33 to 1.83 steps (frame interpolation's in-between frames over their time), felt as stutter and rubber banding. At
+90 Hz, Capped 30 each frame is one logic step in three refreshes (33.3 ms), no in-between frames. Settings saved with the
+old defaults (72 Hz and Capped 36 together) take the new ones; a rate or frame rate chosen otherwise stays. The other
+Quests keep 72 Hz, Capped 36.
+
+**Frame synthesis Off by default on these two (format 36, the same day, the owner: "its not compatible with 30fps
+mode").** Meta's synthesis makes frames only at half the refresh rate (45 at 90 Hz): at Capped 30 it was held anyway and
+the refresh filling made the refreshes between frames. Settings saved with On (format 33's default) take Off; it stays
+choosable in F1 > VR. The other Quests keep Auto.
+
+**Frame synthesis Auto by default on these two again (format 38, 2026-11-28, the owner: "for quest 3 make frame syn
+default setting to auto").** At the default 90 Hz, Capped 30 it is still held, so it changes the picture only at half the
+refresh rate (Capped 45 at 90 Hz, Capped 36 at 72 Hz) or in Auto Mode. An Off saved by formats 36 and 37 takes Auto; an
+Off saved by an earlier format was chosen and stays. Off chosen from format 38 on stays.

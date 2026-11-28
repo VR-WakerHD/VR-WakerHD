@@ -102,6 +102,14 @@ constexpr uint8_t kShipModeCannon = 9, kShipModeCrane = 10, kShipModeCraneUp = 1
 inline bool sailing_ship_mode(uint8_t m) {
     return m <= 2 || m == kShipModeCannon || m == kShipModeCrane || m == kShipModeCraneUp;
 }
+// Link in a God Hand, or just thrown from one (vr_god_hands.h, the Free Roam Camera): he is taken off the boat by his own
+// jump off it, which puts the boat in its getting-off modes (5, 6; and getting on, 3, 4, as he lands back on it, and
+// being thrown, 16). Those are part of the God Hands' play and keep the boat's views (the headset, 2026-11-22: "they
+// keep turning off and moving to third person view on their own": each grab of Link had ended them at once). Events,
+// talks, tornados, warps and whirlpools still end them
+inline bool god_hand_link_ship_mode(uint8_t m) {
+    return sailing_ship_mode(m) || (m >= 3 && m <= 6) || m == 16;
+}
 
 // what decides whether the boat's views may be chosen (vr_game.cpp reads it each pad read and each frame)
 struct SailState {
@@ -112,6 +120,7 @@ struct SailState {
     bool playCamera = false;   // normal play with the player's camera: no event, cutscene, talk, title, conducting
     bool menu = false;         // a GamePad menu (items, map, pause...) is open
     bool zoomView = false;     // the telescope's or the Picto Box's view
+    bool godHandLink = false;  // Link in a God Hand or just thrown from one (god_hand_link_ship_mode)
 };
 // the stages where the boat's views may be chosen: the Great Sea ("sea", the open world), and the Tower of the Gods
 // ("Siren", asked for 2026-11-20: "in the tower of god when link is ... on the boat sailing ... we only get the 2 view,
@@ -120,7 +129,8 @@ inline bool boat_view_stage(const char* stage) {
     return stage && (!std::strcmp(stage, "sea") || !std::strcmp(stage, "Siren"));
 }
 inline bool sailing_eligible(const SailState& s) {
-    return s.ship && s.riding && s.greatSea && s.playCamera && !s.menu && !s.zoomView && sailing_ship_mode(s.shipMode);
+    return s.ship && s.riding && s.greatSea && s.playCamera && !s.menu && !s.zoomView &&
+           (s.godHandLink ? god_hand_link_ship_mode(s.shipMode) : sailing_ship_mode(s.shipMode));
 }
 // (log) why the boat's views are not offered: the first condition that fails
 inline const char* sail_blocker(const SailState& s) {
@@ -130,7 +140,8 @@ inline const char* sail_blocker(const SailState& s) {
     if (!s.playCamera) return "an event, a talk or a cutscene";
     if (s.menu) return "a menu";
     if (s.zoomView) return "the telescope or the Picto Box";
-    if (!sailing_ship_mode(s.shipMode)) return "the boat is not sailing (getting on or off, a tornado, a warp...)";
+    if (!(s.godHandLink ? god_hand_link_ship_mode(s.shipMode) : sailing_ship_mode(s.shipMode)))
+        return "the boat is not sailing (getting on or off, a tornado, a warp...)";
     return "sailing";
 }
 
@@ -218,11 +229,15 @@ inline BoatDpad boat_dpad(float x, float y) {
     return x > 0 ? BoatDpad::Right : BoatDpad::Left;
 }
 
-// ---- the Free Roam Camera's picture (asked for, 2026-11-06): Link's whole body is not drawn there (his model, the
-// items in his hands, his shadow: mods/vr_hooks.cpp daPy_Draw), so the boat is seen clear; the "Free Roam" label is
-// not shown any more (kFreeRoamLabel)
+// ---- the Free Roam Camera's picture: Link is drawn there again (asked for, 2026-11-22: "make link fully visible again
+// too in free roam boat view", with the God Hands, which grab him there). From 2026-11-06 his whole body had been left
+// out of it (his model, the items in his hands, his shadow: mods/vr_hooks.cpp daPy_Draw) so the boat was seen clear;
+// kFreeRoamHidesLink brings that back. The "Free Roam" label is not shown (kFreeRoamLabel)
 constexpr bool kFreeRoamLabel = false;
-inline bool free_roam_hides_link(ViewMode m, bool playCamera) { return m == ViewMode::FreeRoam && playCamera; }
+constexpr bool kFreeRoamHidesLink = false;
+inline bool free_roam_hides_link(ViewMode m, bool playCamera) {
+    return kFreeRoamHidesLink && m == ViewMode::FreeRoam && playCamera;
+}
 
 // ---- the boat's frame: T(current.pos) * ZXY(shape_angle), as daShip_c::setMtx builds its body's base matrix
 // (mDoMtx_ZXYrotM: about Y, then X, then Z; game units, s16 angles)

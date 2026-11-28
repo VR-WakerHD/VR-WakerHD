@@ -79,6 +79,7 @@
 // WWHD_TEXTURE_PACK_LOG=1: also a line per texture made, released, first bound, dropped load, and per near miss (an
 // uploaded texture of a shape the packs have, but other contents).
 #include "texture_pack_vk.h"
+#include "platform/host.h"
 
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "deferred_dispatch.h"
@@ -981,6 +982,7 @@ bool upload_batch(UploadThread& t) {
 }
 
 void upload_main() {
+    host::set_thread_name("Texture upload");  // (2026-11-27: not the render thread's name it inherits)
     UploadThread t;
     if (make_staging(tp::kStagingRingBytes, t.ring, t.ringMemory, t.ringMapped)) t.staging.capacity = tp::kStagingRingBytes;
     else LOG("[texture pack] the upload staging ring (%llu MiB) could not be made: each replacement uploads alone",

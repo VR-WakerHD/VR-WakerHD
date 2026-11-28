@@ -82,6 +82,10 @@ struct HostWrite {
 // (2026-11-20, the frame overlap: gx2_core.cpp overlap_wait) called at the start of every hint, and of every write
 // fault on Windows, while set: the game thread may have to wait there for the render thread before it writes on
 void set_write_guard(void (*guard)());
+// (2026-11-27, Linux and Android) called in the write fault's signal handler, before the page is made writable: the
+// same wait as set_write_guard's, which cannot run there (a mutex and condition variable). The guard must be
+// async-signal-safe: atomics, clock_gettime and nanosleep only
+void set_fault_guard(void (*guard)());
 void probe_mark();
 bool probe_take(int64_t& ns, uint32_t& addr);
 // statistics for the renderers' periodic report: write faults and pages protected since the last call

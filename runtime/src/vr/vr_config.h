@@ -5,7 +5,9 @@
 // (hostui::get / hostui::set, the form motion.h uses for "gyro.*"). Every value is validated and clamped;
 // an unknown key or an unreadable value keeps the default, so a damaged settings file never stops the game.
 #pragma once
+#include <initializer_list>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +17,9 @@
 
 #include "../platform/quest_theater.h"
 #include "vr_dynres.h"
+#include "vr_handheld.h"
+#include "vr_headset.h"
+#include "vr_god_hands.h"
 #include "vr_framesynth.h"
 #include "vr_upscale.h"
 
@@ -23,7 +28,9 @@ namespace vr {
 enum class Turn : int { Snap = 0, Smooth = 1 };
 enum class MoveDirection : int { Head = 0, LeftHand = 1 };
 enum class Posture : int { Standing = 0, Seated = 1 };
-enum class GamePadScreen : int { Menus = 0, Always = 1, Off = 2 };  // the GamePad screen as a panel in the headset
+// the GamePad screen in the headset: a panel while its menus are open, always, never, or (Handheld) a handheld device
+// drawn from either hip (docs/VR_HANDHELD_GAMEPAD.md), with the panel still shown for the menus opened by a button
+enum class GamePadScreen : int { Menus = 0, Always = 1, Off = 2, Handheld = 3 };
 // where the menu panel goes: where the head looks when it opens (then fixed in the room), locked to the head,
 // or straight ahead of the tracking space's forward direction (the recentred direction)
 enum class MenuPlacement : int { Gaze = 0, Head = 1, Front = 2 };
@@ -54,6 +61,18 @@ inline bool quest_headset() {
     return false;
 #endif
 }
+// (format 33, vr_headset.h) a Quest 3 or Quest 3S, by the device's own model (Android's ro.product.model): 90 Hz with
+// Capped 30 FPS by default (format 35); frame synthesis Auto as every Quest (format 38)
+inline bool quest3_family() {
+#ifdef __ANDROID__
+    if (!quest_theater::device()) return false;
+    std::string m = quest_theater::product_model();
+    for (char& ch : m) ch = char(std::tolower((unsigned char)ch));
+    return m.find("quest 3") != std::string::npos || m.find("quest3") != std::string::npos;
+#else
+    return false;
+#endif
+}
 // a Steam Frame build (Native: Linux arm64; Lepton: its Android flavor), whose defaults may differ from a Quest's
 #if defined(WWHD_STEAM_FRAME_NATIVE) || defined(WWHD_STEAM_FRAME_LEPTON) || (defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__))
 inline constexpr bool kSteamFrameBuild = true;
@@ -75,10 +94,15 @@ enum class FrameRate : int { Unlocked = 0, Half = 1, Original = 2, Auto = 3, Ful
 // choose (XR_FB_display_refresh_rate), and the one the frame-rate caps are named after
 inline constexpr int kRefreshRates[] = {60, 72, 80, 90, 120};
 constexpr int kDefaultRefreshRate = 90;
-// the refresh rate a headset starts at: 90 Hz (a Quest too since format 21, 2026-11-11, the user's choice: with Steady
-// 30 FPS every frame is shown for exactly three refreshes, AstroQuest's pacing; 72 Hz with 36 fps, format 20, judders
-// at the 20-25 fps a Quest 3 draws: its frames held three and four refreshes in turn)
-inline int default_refresh_rate() { return kDefaultRefreshRate; }
+// the refresh rate a headset starts at: 90 Hz. A Quest: 72 Hz with Capped 36 FPS and the runtime's frame synthesis
+// making the frame between two (format 31, 2026-11-23, the user's choice: "make the quest 3 default 72hz and 36 fps and
+// make sure frame synth works for it"); 90 Hz with Steady 30 FPS from format 21 to 30
+constexpr int kQuestRefreshRate = 72;
+// (format 35, 2026-11-27, the owner: "make quest 3 and 3s defaults 90hz and 30fps capped") a Quest 3 or Quest 3S at
+// 90 Hz (with Capped 30 FPS, below: each frame three refreshes, 33.3 ms); the other Quests keep 72 Hz
+inline int default_refresh_rate() {
+    return quest3_family() ? 90 : quest_headset() ? kQuestRefreshRate : kDefaultRefreshRate;
+}
 // a refresh rate as one of kRefreshRates: within 0.6 Hz of one (runtimes report 89.9, 119.88, 59.94, 72.0: a rate
 // rounded or in NTSC steps; 61 or 88 Hz are other rates), else 0
 inline int supported_refresh_rate(float hz) {
@@ -100,8 +124,17 @@ inline int supported_refresh_rate(float hz) {
 // default on a Quest and Steam Frame - Native (High before); 23: Steam Frame - Native at 90 Hz with Capped 30 FPS by
 // default; 25: a Quest's Headset resolution 0.70 by default; 24: "Move where you look" off by default (the left stick walks where the left controller points);
 // 26: "Move where you look" on by default again; 27: foveation Low by default on a Quest (Medium before); 28: frame
-// synthesis Auto on a Quest; 29: Steam Frame - Native foveation Low and edge smoothing (FXAA) on, as a Quest
-constexpr int kSettingsFormat = 29;
+// synthesis Auto on a Quest; 29: Steam Frame - Native foveation Low and edge smoothing (FXAA) on, as a Quest; 30: the
+// GamePad screen's default the handheld GamePad (docs/VR_HANDHELD_GAMEPAD.md; "menus" saved before takes it); 31: a Quest
+// at 72 Hz with Capped 36 FPS (frame synthesis making the frame between two) by default; 33: frame synthesis On by
+// default on a Quest 3 and Quest 3S (Auto before; 72 Hz, Capped 36 as every Quest); 34: a Quest's field of view 0.75
+// by default (0.85 before); 35: a Quest 3 and Quest 3S at 90 Hz with Capped 30 FPS by default (72 Hz, Capped 36 before);
+// 36: frame synthesis Off by default on a Quest 3 and Quest 3S (On before; not used at 30 fps);
+// 37: the Cyclos Hands' defaults the owner's settings (grab distance, selection forgiveness, throw, slap and thrust);
+// 38: frame synthesis Auto by default on a Quest 3 and Quest 3S (Off before);
+// 32: the item wheel by hand
+// 0.35 m ahead of the eyes (0.5 before: "they need to reach too far")
+constexpr int kSettingsFormat = 38;
 
 // The defaults are the settings the project's VR port was tuned with in the headset (PS VR2, SteamVR; 2026-10-25)
 // Headset resolution's quick choices (the VR menus' buttons beside the slider; 2026-11-09: 0.70 between the 0.65
@@ -292,6 +325,12 @@ struct Config {
     // transparent quads across much of both eyes when looking near the sun). Off by default on a Quest (2026-11-11, the
     // user's choice: fewer expensive effects where the GPU is the limit), on elsewhere; the sun itself is drawn either way
     bool lensFlare = !quest_headset();
+    // the sun's shadow map (the HD version's sun atlas: three cascades, its casters drawn into each, gfx/vulkan draw.cpp
+    // sun_atlas_target): off, none of its draws are drawn; the game still clears the map each frame, so nothing casts a
+    // sun shadow and everything is lit. Off by default on a Quest 3 and Quest 3S (2026-11-26, the owner's choice, to
+    // measure the frame rate without it: a Quest 3S log had 1,200 to 2,900 of its draws a frame and the render thread
+    // waiting 8 to 10 ms a frame for them), on elsewhere
+    bool sunShadows = !quest3_family();
     // the draw distance (aspect.cpp stereo_clipper, docs/VR_PERFORMANCE.md "Draw distance"): the share of the game's own
     // culling distance (mDoLib_clipper's far plane) things are drawn to: actors, the islands' scenery, grass and trees
     // past it are not drawn. The projection's far plane is unchanged. 0.7 on a Quest (2026-11-11, the user's choice:
@@ -300,9 +339,10 @@ struct Config {
     float drawDistance = (quest_headset() || kSteamFrameNativeBuild) ? 0.7f : 1.0f;
     // the field of view drawn (docs/VR_EYE_PROJECTION.md "Field of view", vr.cpp fov_scale): each eye's field narrowed
     // to this share of its tangents, the eye pictures by as much (the same sharpness, fewer pixels), the rest black.
-    // 0.75 .. 1 in steps of 0.05, the launcher's slider, applied at the session's start. 0.85 on a Quest (2026-11-12, the
+    // 0.75 .. 1 in steps of 0.05, the launcher's slider, applied at the session's start. 0.75 on a Quest since format 34 (0.85 from 2026-11-12, the
     // user's choice, AstroQuest's default), 1 elsewhere; always 1 in PC VR (not offered there)
-    float fieldOfView = quest_headset() ? 0.85f : 1.0f;
+    // (format 34, 2026-11-25, the owner: "set FOV default to 75% now") 0.75 on a Quest (0.85 before)
+    float fieldOfView = quest_headset() ? 0.75f : 1.0f;
     bool trackedSword = true;           // draw the sword at the tracked hand (else where Link's animation holds it)
     // TPVR's physical sword: while the sword hand swings (swingStartSpeed), the blade cuts and hits along its tracked
     // path without the game's attack animation; full swings still play the game's attack
@@ -336,9 +376,17 @@ struct Config {
     float swordStrongHitSpeed = 10.0f;
     // (diagnostics) once a second, the sword's motion as measured: samples, their rate, the tip's peak speed
     bool swordDebug = false;
-    // the item wheel (docs/VR_ITEM_WHEEL.md): reach over the off hand's shoulder, choose with the right stick, bring the
-    // hand forward to put the item on itemWheelButton (X: the off hand's primary button)
+    // the item wheel (docs/VR_ITEM_WHEEL.md): opened by the sword hand's trigger or the off hand's grip over its shoulder;
+    // the item goes on itemWheelButton (X: the off hand's primary button)
     bool itemWheel = true;
+    // chosen by moving the hand that opened it onto the item, taken by letting go of the trigger or grip (off: chosen with
+    // the right stick, taken by letting go of the trigger or by pulling the arm forward, as before 2026-11-22)
+    bool itemWheelHand = true;
+    // the off hand's grip over its shoulder: off (the default since 2026-11-22), it takes out the last item Link held
+    // out (its button pressed, as the wheel's choice is); on, it opens the item wheel as before. The sword hand's trigger
+    // opens the wheel either way
+    bool shoulderItemWheel = false;
+    float itemWheelDistance = 0.35f;  // m: choosing by hand, the wheel this far ahead of the eyes (0.5 until format 32)
     // the body follows the head (docs/VR_BODY_FOLLOW.md): standing in first-person play, Link turns to face where you
     // look once your head has turned this far (degrees) from his body, and turns until within 5 degrees of it
     float bodyFollowDegrees = 30.0f;
@@ -375,12 +423,36 @@ struct Config {
     bool armHearts = true, wristItems = true, wristRupees = true, wristMagic = true;
     float wristHudAlong = 0.07f, wristHudLift = 0.035f, wristHudScale = 1.0f;
     // the menu panel (the GamePad screen: pause, item, map and bag menus); its own settings, not the camera's
-    GamePadScreen gamepadScreen = GamePadScreen::Menus;
+    GamePadScreen gamepadScreen = GamePadScreen::Handheld;
     MenuPlacement menuPlacement = MenuPlacement::Gaze;
     float menuDistance = 1.4f;          // metres from the head to the panel (headset: 1.7 looked small, 1.1 too close)
     float menuHeight = -0.08f;          // metres above (+) or below (-) eye level
     float menuScale = 1.0f;             // times the base width of 0.8 m
     float menuCurvature = 0.0f;         // 0 flat .. 1 curved around the head (runtimes with cylinder layers)
+    // the handheld GamePad (vr.gamepad.*, docs/VR_HANDHELD_GAMEPAD.md; gamepadScreen Handheld): see vr_handheld.h
+    // HandheldConfig for each one's meaning; handheld_config() below gathers and checks them
+    bool gamepadEnabled = true, gamepadHolster = true, gamepadTouch = true, gamepadHaptics = true;
+    float gamepadLeftHip[3] = {-0.20f, -0.62f, 0.02f}, gamepadRightHip[3] = {0.20f, -0.62f, 0.02f};
+    float gamepadHolsterHeight = 0.0f, gamepadHolsterRotation = 20.0f;
+    float gamepadReachRadius = 0.16f, gamepadPullDistance = 0.04f, gamepadSensitivity = 1.0f;
+    float gamepadZoneScale = 1.0f;
+    // God Hands (docs/VR_GOD_HANDS_PLAN.md): the player's translucent hands in the boat's Free Roam Camera
+    bool godHands = true;
+    float godHandsOpacity = 0.45f, godHandsScale = 1.3f;
+    float godHandsHoldDrop = 40.0f, godHandsHoldOut = 150.0f, godHandsThrowScale = 1.96f;
+    float godHandsReachLeft = 60.0f, godHandsReachRight = 60.0f;
+    // the finger's ray tilted down (degrees) and a slap's swing (m/s across the view; across over out): vr_god_hands.h
+    float godHandsRayPitch = 30.0f, godHandsSlapSpeed = 0.5f, godHandsSlapAcross = 1.0f;
+    float godHandsThrustSpeed = 0.8f, godHandsThrustForward = 0.72f;  // a thrust's forward speed (m/s) and share
+    // the God Hands' targeting (vr_god_hands.h TargetingConfig): the tolerance past a target's outline (degrees), how far
+    // the locked one is kept (times its outline), a switch's margin and time, an acquisition's time, the ray's fades (s)
+    float godHandsTargetTolerance = 10.0f, godHandsTargetKeep = 1.15f, godHandsTargetSwitchMargin = 0.25f;
+    float godHandsTargetSwitchTime = 0.08f, godHandsTargetAcquireTime = 0.0f;
+    float godHandsTargetFadeIn = 0.08f, godHandsTargetFadeOut = 0.12f;  // vr.gamepad.holster.zoneScale: the grab zone's size (vr_handheld.h in_grab_zone)
+    float gamepadGripOffset[3] = {0.142f, 0.0f, 0.009f};  // (0.15, 0, 0.026 on the first design's horns)
+    float gamepadFingertip[3] = {0.0f, -0.025f, -0.085f}, gamepadTouchOffset[3] = {0, 0, 0};
+    float gamepadTouchContact = 0.0f, gamepadFingerRadius = 0.006f;
+    float gamepadGripRotation = 0.0f, gamepadScale = 1.25f, gamepadTouchSensitivity = 1.0f, gamepadReturnDistance = 0.14f;
     float refreshRate = float(default_refresh_rate());  // Hz, one of kRefreshRates: asked of the headset (XR_FB_display_refresh_rate)
     // switch frame interpolation on for the session if it is off (the rates above 30 fps need it). On by default: briefly
     // off on 2026-11-12, then on again the same day (the user's choice: 90 fps needs it; at 30 and 45 every frame shows
@@ -390,7 +462,12 @@ struct Config {
     // capped at the refresh rate while its frames fit, else at half (was full)
     // On a Quest capped at half the refresh rate: 36 fps at its default 72 Hz (the user's choice, 2026-11-11)
     // (a Quest and Steam Frame - Native: Capped 30 FPS, steady at 90 Hz; the Frame since format 23, the user's choice)
-    FrameRate frameRate = (quest_headset() || kSteamFrameBuild) ? FrameRate::Original : FrameRate::Auto;  // (both Frame builds)
+    // (a Quest: Capped 36 FPS at its 72 Hz since format 31, 2026-11-23, the user's choice; frame synthesis, Auto there,
+    // makes the frame between two: vr_vulkan.cpp paces the game at half the refresh rate while frames carry motion vectors)
+    // (format 35) a Quest 3 or Quest 3S: Capped 30 FPS at its 90 Hz (a Quest 3S player's logs at 72 Hz, Capped 36: frames
+    // 27.8 and 41.7 ms in turn and the game time per frame 0.33 to 1.83 steps, the in-between frames over their time)
+    FrameRate frameRate = quest3_family() ? FrameRate::Original
+                        : quest_headset() ? FrameRate::Half : kSteamFrameBuild ? FrameRate::Original : FrameRate::Auto;
     // vr.upscaler (docs/VR_UPSCALING.md, vr_upscale.h): auto (the best the device offers: Quest Super Resolution, DLSS
     // on an NVIDIA RTX PC, else SGSR1 where the eye picture is upscaled), off, sgsr1, superResolution, dlss, and by
     // choice only sgsr2 and fsr1
@@ -428,6 +505,16 @@ struct Config {
     // (2026-11-04: auto there for one test build, then off again by the user's choice). Every choice stays choosable.
     // 2026-11-13: Auto by default on a Quest (the user's choice, after a Quest 3 player's run with it on felt good to
     // them: about 21 fps drawn, shown about twice as smooth, the GPU 86-98% busy); still off on PC VR and the Steam Frame
+    // (format 33, 2026-11-25, the owner: "make it 72hz and capped 36fps with frame syn on") On for a Quest 3 and Quest
+    // 3S at their 72 Hz, Capped 36: Meta's synthesis (half the refresh rate) makes the frame between two. A Quest 3S's log
+    // with it off had frames 2 and 3 refreshes apart in turn (the render thread at 23 to 37 ms of 27.8)
+    // (format 36, 2026-11-27, the owner: "turn it off by default because its not compatible with 30fps mode") Off for a
+    // Quest 3 and Quest 3S, now at 90 Hz, Capped 30 by default (format 35): Meta's synthesis makes frames only at half the
+    // refresh rate (45 at 90 Hz), so at 30 it was held anyway (vr_framesynth::set_held) and the refresh filling made the
+    // refreshes between frames. Still choosable (F1 > VR); the other Quests keep Auto
+    // (format 38, 2026-11-28, the owner: "for quest 3 make frame syn default setting to auto") Auto for a Quest 3 and
+    // Quest 3S too, as the other Quests. At their 90 Hz, Capped 30 it is still held (above): it works at half the
+    // refresh rate only
     framesynth::Mode frameSynthesis = quest_headset() ? framesynth::Mode::Auto : framesynth::Mode::Off;
     // vr.dynamicResolution (docs/VR_DYNAMIC_RESOLUTION.md, vr_dynres.h): off, quality, balanced, performance, custom;
     // Custom's range (of the internal resolution, linear), GPU target (busy %) and settle time (s). Applies at once
@@ -460,6 +547,10 @@ struct Config {
     // (vr.calibration.quest3s.*), every other headset (vr.calibration.other.*). All 0 by default
     float calibQuest3Pitch = 0, calibQuest3Yaw = 0, calibQuest3Roll = 0;
     float calibQuest3SPitch = 0, calibQuest3SYaw = 0, calibQuest3SRoll = 0;
+    // (vr_headset.h, the launcher's Detect Headset) the headset's profile: the one identified from the runtime's name, or
+    // with vr.headset.override this one (Quest 3, Quest 3S, Steam Frame, PS VR2)
+    bool headsetOverride = false;
+    HeadsetModel headsetModel = HeadsetModel::Quest3;
     float calibOtherPitch = 0, calibOtherYaw = 0, calibOtherRoll = 0;
     // replacement texture packs ("textures" mod packages, gfx/texture_pack.h; docs/superpowers/specs runtime texture
     // adapter): vr.texturePacks switches them on (does anything only with such a package enabled; applies at the next
@@ -583,6 +674,47 @@ inline const FloatKey kFloats[] = {
     {"vr.dynresGpuTarget", &Config::dynresGpuTarget, 50.0f, 98.0f},
     {"vr.dynresSettle", &Config::dynresSettle, 0.5f, 32.0f},
     {"vr.texturePackBudgetMB", &Config::texturePackBudgetMB, 0.0f, 65536.0f},
+    {"vr.gamepad.holster.height", &Config::gamepadHolsterHeight, -0.5f, 0.5f},
+    {"vr.gamepad.holster.rotation", &Config::gamepadHolsterRotation, -90.0f, 90.0f},
+    {"vr.gamepad.holster.reachRadius", &Config::gamepadReachRadius, 0.06f, 0.40f},
+    {"vr.gamepad.holster.zoneScale", &Config::gamepadZoneScale, 0.5f, 1.5f},
+    {"vr.godHands.opacity", &Config::godHandsOpacity, 0.15f, 0.9f},
+    {"vr.itemWheelDistance", &Config::itemWheelDistance, 0.25f, 0.8f},
+    {"vr.godHands.scale", &Config::godHandsScale, 0.6f, 2.0f},
+    {"vr.godHands.holdDrop", &Config::godHandsHoldDrop, 0.0f, 150.0f},
+    {"vr.godHands.holdOut", &Config::godHandsHoldOut, 0.0f, 400.0f},
+    {"vr.godHands.throwScale", &Config::godHandsThrowScale, 0.2f, 2.0f},
+    {"vr.godHands.reachLeft", &Config::godHandsReachLeft, 2.0f, 60.0f},
+    {"vr.godHands.reachRight", &Config::godHandsReachRight, 2.0f, 60.0f},
+    {"vr.godHands.rayPitch", &Config::godHandsRayPitch, 0.0f, 60.0f},
+    {"vr.godHands.slapSpeed", &Config::godHandsSlapSpeed, 0.5f, 3.0f},
+    {"vr.godHands.slapAcross", &Config::godHandsSlapAcross, 0.3f, 3.0f},
+    {"vr.godHands.thrustSpeed", &Config::godHandsThrustSpeed, 0.8f, 4.0f},
+    {"vr.godHands.thrustForward", &Config::godHandsThrustForward, 0.5f, 0.98f},
+    {"vr.godHands.targetTolerance", &Config::godHandsTargetTolerance, 0.0f, 10.0f},
+    {"vr.godHands.targetKeep", &Config::godHandsTargetKeep, 1.0f, 1.6f},
+    {"vr.godHands.targetSwitchMargin", &Config::godHandsTargetSwitchMargin, 0.0f, 1.0f},
+    {"vr.godHands.targetSwitchTime", &Config::godHandsTargetSwitchTime, 0.0f, 0.5f},
+    {"vr.godHands.targetAcquireTime", &Config::godHandsTargetAcquireTime, 0.0f, 0.5f},
+    {"vr.godHands.targetFadeIn", &Config::godHandsTargetFadeIn, 0.0f, 0.5f},
+    {"vr.godHands.targetFadeOut", &Config::godHandsTargetFadeOut, 0.0f, 0.5f},
+    {"vr.gamepad.holster.pullDistance", &Config::gamepadPullDistance, 0.04f, 0.40f},
+    {"vr.gamepad.holster.sensitivity", &Config::gamepadSensitivity, 0.5f, 2.0f},
+    {"vr.gamepad.gripRotation", &Config::gamepadGripRotation, -90.0f, 90.0f},
+    {"vr.gamepad.scale", &Config::gamepadScale, 0.6f, 1.6f},
+    {"vr.gamepad.touch.sensitivity", &Config::gamepadTouchSensitivity, 0.5f, 2.0f},
+    {"vr.gamepad.returnDistance", &Config::gamepadReturnDistance, 0.06f, 0.40f},
+    {"vr.gamepad.touch.contact", &Config::gamepadTouchContact, -0.01f, 0.03f},
+    {"vr.gamepad.touch.fingerRadius", &Config::gamepadFingerRadius, 0.0f, 0.03f},
+};
+// the three-number settings ("x,y,z", metres)
+struct Vec3Key { const char* key; float (Config::*field)[3]; float limit; };
+inline const Vec3Key kVec3s[] = {
+    {"vr.gamepad.holster.leftOffset", &Config::gamepadLeftHip, 1.2f},
+    {"vr.gamepad.holster.rightOffset", &Config::gamepadRightHip, 1.2f},
+    {"vr.gamepad.gripOffset", &Config::gamepadGripOffset, 0.3f},
+    {"vr.gamepad.touch.fingertip", &Config::gamepadFingertip, 0.2f},
+    {"vr.gamepad.touch.offset", &Config::gamepadTouchOffset, 0.05f},
 };
 struct BoolKey { const char* key; bool Config::*field; };
 inline const BoolKey kBools[] = {
@@ -595,6 +727,7 @@ inline const BoolKey kBools[] = {
     {"vr.turnSmoothing", &Config::turnSmoothing}, {"vr.handsLayer", &Config::handsLayer},
     {"vr.trackedSword", &Config::trackedSword}, {"vr.firstPersonTalk", &Config::firstPersonTalk}, {"vr.autoFrameRate", &Config::autoFrameRate},
     {"vr.physicalSword", &Config::physicalSword}, {"vr.itemWheel", &Config::itemWheel},
+    {"vr.itemWheelHand", &Config::itemWheelHand}, {"vr.shoulderItemWheel", &Config::shoulderItemWheel},
     {"vr.swordImpactHaptics", &Config::swordImpactHaptics}, {"vr.swordDebug", &Config::swordDebug},
     {"vr.swordPlayerOnly", &Config::swordPlayerOnly},
     {"vr.armIK", &Config::armIK}, {"vr.matchLinkBody", &Config::matchLinkBody},
@@ -605,16 +738,21 @@ inline const BoolKey kBools[] = {
     {"vr.roomScale", &Config::roomScale},
     {"vr.spinCamera", &Config::spinCamera},
     {"vr.streamingOptimal", &Config::streamingOptimal},
+    {"vr.headset.override", &Config::headsetOverride},
     {"vr.vdxrDepth", &Config::vdxrDepth},
     {"vr.headSmoothing", &Config::headSmoothing},
     {"vr.screenBlur", &Config::screenBlur}, {"vr.bloom", &Config::bloom}, {"vr.heatHaze", &Config::heatHaze},
     {"vr.depthOfField", &Config::depthOfField},
     {"vr.ambientOcclusion", &Config::ambientOcclusion},
     {"vr.lensFlare", &Config::lensFlare},
+    {"vr.sunShadows", &Config::sunShadows},
     {"vr.casFxaa", &Config::casFxaa},
     {"vr.debugCollision", &Config::debugCollision}, {"vr.batonHands", &Config::batonHands},
     {"vr.batonAutoStart", &Config::batonAutoStart},
     {"vr.texturePacks", &Config::texturePacks},
+    {"vr.godHands", &Config::godHands},
+    {"vr.gamepad.enabled", &Config::gamepadEnabled}, {"vr.gamepad.holster.enabled", &Config::gamepadHolster},
+    {"vr.gamepad.touch.enabled", &Config::gamepadTouch}, {"vr.gamepad.haptics", &Config::gamepadHaptics},
 };
 }  // namespace detail
 
@@ -629,6 +767,18 @@ inline bool from_kv(Config& c, const std::string& key, const std::string& value)
         }
     for (const auto& b : detail::kBools)
         if (key == b.key) return parse_bool(value, c.*b.field);
+    for (const auto& k : detail::kVec3s)
+        if (key == k.key) {
+            float v[3];
+            size_t at = 0;
+            for (int i = 0; i < 3; ++i) {
+                const size_t end = i < 2 ? value.find(',', at) : value.size();
+                if (end == std::string::npos || !parse_float(value.substr(at, end - at), v[i])) return false;
+                at = end + 1;
+            }
+            for (int i = 0; i < 3; ++i) (c.*k.field)[i] = std::clamp(v[i], -k.limit, k.limit);
+            return true;
+        }
     if (key == "vr.turn") {
         if (value == "snap") c.turn = Turn::Snap;
         else if (value == "smooth") c.turn = Turn::Smooth;
@@ -656,7 +806,14 @@ inline bool from_kv(Config& c, const std::string& key, const std::string& value)
         if (value == "menus") c.gamepadScreen = GamePadScreen::Menus;
         else if (value == "always") c.gamepadScreen = GamePadScreen::Always;
         else if (value == "off") c.gamepadScreen = GamePadScreen::Off;
+        else if (value == "handheld") c.gamepadScreen = GamePadScreen::Handheld;
         else return false;
+        return true;
+    }
+    if (key == "vr.headset.model") {
+        HeadsetModel m;
+        if (!parse_headset_key(value, m) || m == HeadsetModel::Generic) return false;
+        c.headsetModel = m;
         return true;
     }
     if (key == "vr.eyeCrop") {
@@ -837,6 +994,60 @@ inline DetectedRefresh apply_detected_refresh(Config& c, float current, const st
     return d;
 }
 
+// the handheld GamePad's settings, gathered and checked (vr_handheld.h)
+inline handheld::HandheldConfig handheld_config(const Config& c) {
+    handheld::HandheldConfig h;
+    auto v3 = [](const float (&a)[3]) { return Vec3{a[0], a[1], a[2]}; };
+    h.enabled = c.gamepadEnabled && c.gamepadScreen == GamePadScreen::Handheld;
+    h.holster = c.gamepadHolster;
+    h.leftHip = v3(c.gamepadLeftHip);
+    h.rightHip = v3(c.gamepadRightHip);
+    h.hipHeight = c.gamepadHolsterHeight;
+    h.holsterTilt = c.gamepadHolsterRotation;
+    h.reachRadius = c.gamepadReachRadius;
+    h.zoneScale = c.gamepadZoneScale;
+    h.pullDistance = c.gamepadPullDistance;
+    h.sensitivity = c.gamepadSensitivity;
+    h.gripOffset = v3(c.gamepadGripOffset);
+    h.gripRotation = c.gamepadGripRotation;
+    h.scale = c.gamepadScale;
+    h.touch = c.gamepadTouch;
+    h.touchSensitivity = c.gamepadTouchSensitivity;
+    h.returnDistance = c.gamepadReturnDistance;
+    h.haptics = c.gamepadHaptics;
+    h.fingertip = v3(c.gamepadFingertip);
+    h.touchOffset = v3(c.gamepadTouchOffset);
+    h.touchContact = c.gamepadTouchContact;
+    h.fingerRadius = c.gamepadFingerRadius;
+    return handheld::sanitize(h);
+}
+
+// God Hands' settings, gathered and checked (vr_god_hands.h)
+inline god_hands::GodHandsConfig god_hands_config(const Config& c) {
+    god_hands::GodHandsConfig g;
+    g.enabled = c.godHands;
+    g.opacity = c.godHandsOpacity;
+    g.scale = c.godHandsScale;
+    g.reachMax[0] = c.godHandsReachLeft;
+    g.reachMax[1] = c.godHandsReachRight;
+    g.holdDrop = c.godHandsHoldDrop;
+    g.holdOut = c.godHandsHoldOut;
+    g.throwScale = c.godHandsThrowScale;
+    g.rayPitch = c.godHandsRayPitch;
+    g.slapSpeed = c.godHandsSlapSpeed;
+    g.slapAcross = c.godHandsSlapAcross;
+    g.thrustSpeed = c.godHandsThrustSpeed;
+    g.thrustForward = c.godHandsThrustForward;
+    g.targeting.tolerance = c.godHandsTargetTolerance * 3.14159265f / 180.0f;
+    g.targeting.keep = c.godHandsTargetKeep;
+    g.targeting.switchMargin = c.godHandsTargetSwitchMargin;
+    g.targeting.switchTime = c.godHandsTargetSwitchTime;
+    g.targeting.acquireTime = c.godHandsTargetAcquireTime;
+    g.targeting.fadeIn = c.godHandsTargetFadeIn;
+    g.targeting.fadeOut = c.godHandsTargetFadeOut;
+    return god_hands::sanitize(g);
+}
+
 inline std::vector<std::pair<std::string, std::string>> to_kv(const Config& c) {
     std::vector<std::pair<std::string, std::string>> out;
     out.emplace_back("vr.format", std::to_string(kSettingsFormat));
@@ -847,7 +1058,15 @@ inline std::vector<std::pair<std::string, std::string>> to_kv(const Config& c) {
     out.emplace_back("vr.menuPlacement", c.menuPlacement == MenuPlacement::Gaze ? "gaze"
                                          : c.menuPlacement == MenuPlacement::Head ? "head" : "front");
     out.emplace_back("vr.gamepadScreen", c.gamepadScreen == GamePadScreen::Menus ? "menus"
-                                         : c.gamepadScreen == GamePadScreen::Always ? "always" : "off");
+                                         : c.gamepadScreen == GamePadScreen::Always ? "always"
+                                         : c.gamepadScreen == GamePadScreen::Handheld ? "handheld" : "off");
+    for (const auto& k : detail::kVec3s) {
+        const float* v = c.*k.field;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%g,%g,%g", double(v[0]), double(v[1]), double(v[2]));
+        out.emplace_back(k.key, buf);
+    }
+    out.emplace_back("vr.headset.model", headset_key(c.headsetModel));
     out.emplace_back("vr.eyeCrop", c.eyeCrop == EyeCrop::On ? "on" : c.eyeCrop == EyeCrop::Off ? "off" : "auto");
     out.emplace_back("vr.dynamicResolution", dynres_vr::mode_key(c.dynamicResolution));
     out.emplace_back("vr.frameSynthesis", c.frameSynthesis == framesynth::Mode::Off  ? "off"
@@ -896,6 +1115,8 @@ inline std::vector<std::string> keys() {
 // settings saved by an older format: values that were that format's defaults move to the new ones (a value chosen
 // since stays)
 inline void migrate_config(Config& c, int savedFormat) {
+    // format 32: the item wheel by hand nearer (the old default 0.5 goes to the new; a distance chosen stays)
+    if (savedFormat < 32 && c.itemWheelDistance == 0.5f) c.itemWheelDistance = Config{}.itemWheelDistance;
     if (savedFormat < 5 && (c.gripPitchDegrees == -40.0f || c.gripPitchDegrees == -10.0f || c.gripPitchDegrees == 20.0f))
         c.gripPitchDegrees = 45.0f;
     // format 6: the sword's tilt is from where the controller points, not the fist (a different angle: the new
@@ -985,9 +1206,53 @@ inline void migrate_config(Config& c, int savedFormat) {
         if (c.foveation == 2) c.foveation = Config{}.foveation;
         c.casFxaa = Config{}.casFxaa;
     }
+    // format 30: the handheld GamePad by default; the old default (the panel while its menus are open) saved takes it,
+    // Always or Off chosen stays. The menus opened by a button still show the panel with it
+    if (savedFormat < 30 && c.gamepadScreen == GamePadScreen::Menus) c.gamepadScreen = Config{}.gamepadScreen;
     if (savedFormat < 24 && kSteamFrameBuild && int(c.refreshRate) == kDefaultRefreshRate &&
         c.frameRate == FrameRate::Auto)
         c.frameRate = Config{}.frameRate;
+    // format 31: a Quest's settings with format 21's defaults (90 Hz, Steady 30 FPS) take the new ones (72 Hz, Capped 36
+    // FPS); a rate or frame rate chosen otherwise stays
+    if (savedFormat < 31 && quest_headset() && int(c.refreshRate) == kDefaultRefreshRate && c.frameRate == FrameRate::Original) {
+        c.refreshRate = Config{}.refreshRate;
+        c.frameRate = Config{}.frameRate;
+    }
+    // format 34: a Quest's field of view at the old default (0.85) takes the new one (0.75); another chosen stays
+    if (savedFormat < 34 && quest_headset() && c.fieldOfView == 0.85f) c.fieldOfView = Config{}.fieldOfView;
+    // format 33: a Quest 3 or Quest 3S with frame synthesis Auto (the old default) takes On; Off chosen stays
+    if (savedFormat < 33 && quest3_family() && c.frameSynthesis == framesynth::Mode::Auto)
+        c.frameSynthesis = Config{}.frameSynthesis;
+    // format 35: a Quest 3 or Quest 3S with format 31's defaults (72 Hz, Capped 36 FPS) takes the new ones (90 Hz, Capped
+    // 30 FPS); a rate or frame rate chosen otherwise stays
+    if (savedFormat < 35 && quest3_family() && int(c.refreshRate) == 72 && c.frameRate == FrameRate::Half) {
+        c.refreshRate = Config{}.refreshRate;
+        c.frameRate = Config{}.frameRate;
+    }
+    // format 36: a Quest 3 or Quest 3S with frame synthesis On (format 33's default) takes the default (Off at format 36,
+    // Auto since 38); Auto chosen stays (On cannot be told from the old default: choosable again in F1 > VR)
+    if (savedFormat < 36 && quest3_family() && c.frameSynthesis == framesynth::Mode::On)
+        c.frameSynthesis = Config{}.frameSynthesis;
+    // format 38: a Quest 3 or Quest 3S with frame synthesis Off saved by formats 36 and 37 (their default) takes Auto; an
+    // Off saved by an earlier format was chosen (the default was Auto or On then) and stays
+    if (savedFormat >= 36 && savedFormat < 38 && quest3_family() && c.frameSynthesis == framesynth::Mode::Off)
+        c.frameSynthesis = Config{}.frameSynthesis;
+    // format 37: the Cyclos Hands' settings still at an earlier default take the new ones (the owner's, 2026-11-28);
+    // another value chosen stays
+    if (savedFormat < 37) {
+        const Config d;
+        auto take = [](float& v, float now, std::initializer_list<float> before) {
+            for (float b : before)
+                if (v == b) { v = now; return; }
+        };
+        take(c.godHandsReachLeft, d.godHandsReachLeft, {25.0f});
+        take(c.godHandsReachRight, d.godHandsReachRight, {25.0f});
+        take(c.godHandsThrowScale, d.godHandsThrowScale, {1.0f});
+        take(c.godHandsTargetTolerance, d.godHandsTargetTolerance, {3.0f, 5.0f});
+        take(c.godHandsSlapSpeed, d.godHandsSlapSpeed, {1.2f, 0.75f});
+        take(c.godHandsThrustSpeed, d.godHandsThrustSpeed, {1.6f, 1.1f});
+        take(c.godHandsThrustForward, d.godHandsThrustForward, {0.8f});
+    }
 }
 
 inline Config from_saved(const std::vector<std::pair<std::string, std::string>>& saved) {

@@ -89,7 +89,7 @@ def recipe(arguments, build, sdk, strip):
     return result
 
 
-def package(build, ndk, abi, output):
+def package(build, ndk, abi, output, profile=None, lto=False):
     build, ndk, output = build.resolve(), ndk.resolve(), output.resolve()
     if output.exists():
         raise ValueError("Output must be a new directory")
@@ -119,6 +119,14 @@ def package(build, ndk, abi, output):
         manifest = {"schema": 1, "host_api": 1, "abi": abi, "api": 33, "ndk_revision": NDK_REVISION,
                     "gamecode_cflags": flags, "link": recipe(arguments, build, sdk, tools[0])}
         shutil.copytree(ROOT / "runtime/include", sdk / "include")
+        if profile is not None:
+            # (PGO on the headset: setup_adapter.py compile, which falls back to no profile. Not among the
+            # compile flags: every other user of them compiles as without it)
+            (sdk / "pgo").mkdir()
+            shutil.copyfile(profile, sdk / "pgo/game.profdata")
+            manifest["gamecode_profile"] = "pgo/game.profdata"
+        if lto:
+            manifest["gamecode_lto"] = True  # (ThinLTO across the game code, linked on the headset: with a fallback too)
         # Hash runtime objects, libraries, headers and flags, not a git label.
         manifest["files"] = {str(path.relative_to(sdk)): digest(path) for path in sorted(sdk.rglob("*")) if path.is_file()}
         identity = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
@@ -142,8 +150,11 @@ def main():
     parser.add_argument("--ndk", required=True, type=Path)
     parser.add_argument("--abi", required=True, choices=TRIPLES)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--profile", type=Path, help="the game code's profile (tools/android/pgo_profile.py), "
+                        "which the headset compiles the game with")
+    parser.add_argument("--thinlto", action="store_true", help="the headset links the game code with ThinLTO")
     args = parser.parse_args()
-    print(json.dumps(package(args.build, args.ndk, args.abi, args.out), indent=2))
+    print(json.dumps(package(args.build, args.ndk, args.abi, args.out, args.profile, args.thinlto), indent=2))
 
 
 if __name__ == "__main__":

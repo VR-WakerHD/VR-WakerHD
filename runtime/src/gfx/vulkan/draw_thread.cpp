@@ -9,6 +9,7 @@
 
 #include "deferred_commands.h"
 #include "draw_threads.h"
+#include "platform/host.h"
 #include "gx2/gx2_regs.h"
 #include "render_prof.h"
 
@@ -144,6 +145,9 @@ void DrawThread::resync(const uint32_t* regs) {
 }
 
 void DrawThread::setup() {
+    // (2026-11-27) its own name, not the render thread's it inherits ([perf] all threads: two threads named "GX2 render"
+    // ran half a core each all session in a Quest 3S log, unknown); the kinds below name themselves again
+    host::set_thread_name("Vulkan draw");
     draw_threads::onDrawThreadTls = true;
     rprof::set_thread_uncounted();
     set_thread_draw_counters(&counters_);
@@ -189,6 +193,8 @@ void DrawThread::run() {
         ready_.pop_front();
         busy_ = true;
         lock.unlock();
+        // (a VR session on a standalone headset) this drawing thread declared a renderer worker, once a session
+        if (auto declare = draw_threads::g_declare_worker) declare();
         // after an error nothing more is done until the render thread has seen it (wait)
         if (!error_) {
             try {

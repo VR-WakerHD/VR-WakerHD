@@ -55,6 +55,17 @@ uint64_t thread_cpu_ns();  // CPU time of the calling thread (0: not available)
 // ---- render thread
 // (per thread, docs/VR_ATLAS_THREAD.md stage 2.9: a thread drawing the sun atlas is never sampled)
 PER_THREAD(bool, g_draw_sampled, false)  // the current draw is sampled (phase marks are recorded; per_thread.h)
+// (2026-11-25, the owner: "add log tracking (not profiling this will tank his performance) so we can see how to improve
+// fps further") the light draw cost: with the profiler off, one draw in 256 on each drawing thread and on the render
+// thread is timed by phase, nothing else counted; the scene thread's 10 s log says them ("draw phases, us a draw").
+// WWHD_DRAW_COST=0 turns it off. g_light_sampling: draws being timed so now (any thread), so the phase marks of every
+// other draw read one shared word and no per-thread state
+bool light();
+inline std::atomic<int> g_light_sampling{0};
+PER_THREAD(bool, g_light_render, false)  // (render thread) its timed draw's phases go to the render thread's light pool
+void begin_render_light_draw();
+void end_render_light_draw();
+uint64_t render_light_phases(uint64_t* ns);  // ns[kDrawPhases]: the render thread's light draws since the last call
 PER_THREAD(uint64_t, g_mark, 0)          // time of the previous phase mark
 void mark_slow(Phase p);
 // (docs/VR_SCENE_THREADS.md, "Why S6 is slow") a draw thread's sampled draws' phases, apart from the render thread's:
@@ -64,7 +75,8 @@ void begin_thread_draw();  // (a draw thread, profiler on) its next draw's phase
 void end_thread_draw();
 uint64_t thread_phases(uint64_t* ns);  // ns[kDrawPhases]: the draw threads' since the last call; returns the draws timed
 inline void mark(Phase p) {
-    if (g_on.load(std::memory_order_relaxed) && g_draw_sampled()) mark_slow(p);
+    if ((g_on.load(std::memory_order_relaxed) || g_light_sampling.load(std::memory_order_relaxed)) && g_draw_sampled())
+        mark_slow(p);
 }
 // parts of a phase, timed on their own sample of draws (one in 64, never a draw whose phases are
 // timed, so the phase totals do not carry these timers' cost); reported on their own line, scaled

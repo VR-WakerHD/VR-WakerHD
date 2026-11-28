@@ -28,7 +28,7 @@ the ZeldaWWHDRecomp native port, for PC VR (OpenXR) and standalone Meta Quest 3 
   - **The Wind Waker**: conduct with your hand or the sticks ([VR_WIND_WAKER.md](VR_WIND_WAKER.md)).
   - **The boomerang and grappling hook**, aimed from your view.
   - **The telescope and the Picto Box**, in their own frames.
-- **Item wheel at your shoulder**: reach over your shield shoulder, choose with the stick, and pull the item out
+- **Item wheel chosen by hand**: open it with the trigger, move your hand over an item, and let go to take it out
   ([VR_ITEM_WHEEL.md](VR_ITEM_WHEEL.md)).
 - **Ropes, ladders, sidling and ledges** follow the first-person view.
 - **Left-handed play** swaps the sword and shield hands.

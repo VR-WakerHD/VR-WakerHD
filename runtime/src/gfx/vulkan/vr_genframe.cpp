@@ -18,6 +18,7 @@ bool dilate(VkCommandBuffer, Surface&, VkImage, VkFormat, uint32_t, uint32_t, Su
 bool hands_coverage_from_depth() { return false; }
 void copy_rows(VkCommandBuffer, VkImage, uint32_t, uint32_t, uint32_t, VkBuffer) {}
 void forget_views() {}
+void forget_image(VkImage, std::vector<VkImageView>&) {}
 bool prepare(VkFormat) { return false; }
 }  // namespace gfxvk::vr_genframe
 #else
@@ -28,6 +29,7 @@ bool prepare(VkFormat) { return false; }
 #include "runtime.h"
 
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -218,8 +220,25 @@ VkPipelineLayout g_layout = VK_NULL_HANDLE;
 VkSampler g_sampler = VK_NULL_HANDLE;
 std::unordered_map<uint32_t, VkPipeline> g_pipelines;  // by format
 std::unordered_map<VkImage, VkImageView> g_targets;   // the swapchain images' views
-struct SourceView { VkImage image = VK_NULL_HANDLE; uint32_t layer = 0; VkImageView view = VK_NULL_HANDLE; };
-SourceView g_sources[3];  // [0 colour, 1 depth, 2 a second depth (the hands layer)]
+// The sampled views of the surfaces these passes read, kept by image, layer and aspect. (2026-11-27) They were kept one
+// per role ([0 colour, 1 depth, 2 a second depth]), and every frame each role was asked for both eyes' images or layers
+// in turn (the hands layer's dilate once an eye, the fills' draw), so each call destroyed the other eye's view and made
+// its own: 6 views retired a frame, and every retired view drops the renderer's kept descriptor sets (draw.cpp
+// stage_descriptor_set). A Quest 3S player's log: "kept descriptor sets dropped by (600 frames): site 2: 600; images
+// retired by vr_genframe.cpp:348 x3600", 650 descriptor sets written again a frame, the render thread's descriptor
+// phase 9.72 us a draw (1.05 without the drops). Now each image and layer keeps its view until the surface's image is
+// retired (forget_image, from defer_surface_image) or the slots run out (the least recently used one goes)
+struct SourceView {
+    VkImage image = VK_NULL_HANDLE;
+    uint32_t layer = 0;
+    bool depth = false;
+    VkImageView view = VK_NULL_HANDLE;
+    uint64_t used = 0;
+};
+constexpr size_t kSourceSlots = 16;  // (both eyes' colour, depth and the hands' depths: 6 to 10 a frame)
+SourceView g_sources[kSourceSlots];
+uint64_t g_sourceUse = 0;
+std::mutex g_sourceMutex;  // (forget_image comes from whichever thread retires a surface's image)
 bool g_failed = false;
 
 VkShaderModule module(const char* source, bool vertex) {
@@ -342,21 +361,34 @@ VkImageView target_view(VkImage image, VkFormat format) {
 // a sampled view of a surface's layer, made again when the surface's image changes (the old one destroyed once the GPU is
 // past it), as vr_framesynth.cpp source_view
 VkImageView source_view(int role, Surface& s, uint32_t slice) {
-    SourceView& d = g_sources[role];
     const uint32_t layer = s.baseLayer + slice;
-    if (d.view && d.image == s.image && d.layer == layer) return d.view;
-    if (d.view) defer_surface_image(VK_NULL_HANDLE, VK_NULL_HANDLE, {d.view});
-    d = {};
-    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = s.image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = s.fmt.pixel;
-    vi.subresourceRange = {role >= 1 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
-                           0, 1, layer, 1};
-    if (vkCreateImageView(R.device, &vi, nullptr, &d.view) != VK_SUCCESS) return VK_NULL_HANDLE;
-    d.image = s.image;
-    d.layer = layer;
-    return d.view;
+    const bool depth = role >= 1;
+    VkImageView evicted = VK_NULL_HANDLE;
+    VkImageView made = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(g_sourceMutex);
+        SourceView* slot = nullptr;
+        for (auto& d : g_sources) {
+            if (d.view && d.image == s.image && d.layer == layer && d.depth == depth) {
+                d.used = ++g_sourceUse;
+                return d.view;
+            }
+            // an empty slot first, else the least recently used
+            if (!slot || (slot->view && (!d.view || d.used < slot->used))) slot = &d;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = s.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = s.fmt.pixel;
+        vi.subresourceRange = {depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
+                               0, 1, layer, 1};
+        if (vkCreateImageView(R.device, &vi, nullptr, &made) != VK_SUCCESS) return VK_NULL_HANDLE;
+        evicted = slot->view;
+        *slot = {s.image, layer, depth, made, ++g_sourceUse};
+    }
+    // (the slots full: the oldest view destroyed once the GPU is past it; not in a steady frame)
+    if (evicted) defer_surface_image(VK_NULL_HANDLE, VK_NULL_HANDLE, {evicted});
+    return made;
 }
 
 // 0 normal; 1 tinted red (WWHD_VR_GENFRAME_TINT=1); 2 the near field green, 3 the depth grey (WWHD_VR_GENFRAME_DEBUG=1, 2)
@@ -631,6 +663,16 @@ void forget_views() {
     for (auto& [image, view] : g_targets)
         if (view) vkDestroyImageView(R.device, view, nullptr);
     g_targets.clear();
+}
+
+void forget_image(VkImage image, std::vector<VkImageView>& views) {
+    if (!image) return;
+    std::lock_guard<std::mutex> lock(g_sourceMutex);
+    for (auto& d : g_sources)
+        if (d.view && d.image == image) {
+            views.push_back(d.view);  // (destroyed with the image, once the GPU is past it)
+            d = {};
+        }
 }
 
 }  // namespace gfxvk::vr_genframe

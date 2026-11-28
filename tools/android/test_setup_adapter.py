@@ -304,6 +304,60 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(objects, self.compile(self.adapter(), prepared, native=retry))
         self.assertEqual(len(calls), 1)
 
+    def with_profile(self, prepared):
+        """a package of its own whose manifest names a profile file"""
+        package = self.root / "profiled"
+        (package / "sdk/pgo").mkdir(parents=True)
+        (package / "sdk/pgo/game.profdata").write_bytes(b"not a profile any compiler reads")
+        (package / "tools/installer").mkdir(parents=True)
+        (package / "tools/installer/setup.py").write_bytes((PACKAGE / "tools/installer/setup.py").read_bytes())
+        prepared[2]["gamecode_profile"] = "pgo/game.profdata"
+        adapter = self.adapter()
+        adapter.package = package
+        return adapter
+
+    def test_an_unreadable_profile_falls_back_to_the_normal_build(self):
+        prepared = self.prepare()
+        calls = []
+        def native(command, **kwargs):
+            calls.append(any(a.startswith("-fprofile-instr-use=") for a in command))
+            return prepared[3](command, **kwargs)
+        adapter = self.with_profile(prepared)
+        objects = self.compile(adapter, prepared, native=native)
+        self.assertEqual(len(objects), 3)
+        self.assertTrue(all(Path(path).stat().st_size for path in objects))
+        self.assertEqual(calls, [True, False, False, False])  # (tried once, then never again)
+        self.assertFalse(adapter.profile_used or adapter.lto_used)
+
+    def test_a_killed_thinlto_link_is_given_up_after_its_attempts(self):
+        prepared = self.prepare()
+        objects = self.compile(self.adapter(), prepared)
+        toolchain, manifest = prepared[1], dict(prepared[2], link=["{gamecode}", "-o", "{out}"])
+        toolchain.cxx, toolchain.ar, toolchain.rsp = toolchain.cc, ["ar"], False
+        calls = []
+        def killed(command, **kwargs):
+            calls.append(command)
+            raise KeyboardInterrupt  # (the app's process gone: nothing handles it)
+        def link():
+            self.adapter().link(toolchain, manifest, objects, "toolchain-v1", killed,
+                                sdk_roots=[PACKAGE / "runtime/include"], lto_jobs=2)
+        for _ in range(2):
+            with self.assertRaises(KeyboardInterrupt):
+                link()
+        with self.assertRaisesRegex(RuntimeError, "interrupted 2 times"):
+            link()
+        self.assertEqual(len(calls), 2)
+
+    def test_without_its_profile_file_or_asked_not_to_no_profile_is_used(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                prepared = self.prepare()
+                def native(command, **kwargs):
+                    self.assertFalse(any(a.startswith("-fprofile-instr-use=") for a in command))
+                    return prepared[3](command, **kwargs)
+                prepared[2]["gamecode_profile"] = "pgo/none.profdata"
+                self.compile(self.adapter(), prepared, native=native, use_profile=missing)
+
     def test_restart_removes_abandoned_command_directory_and_reuses_objects(self):
         prepared = self.prepare()
         objects = self.compile(self.adapter(), prepared)

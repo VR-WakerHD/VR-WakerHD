@@ -22,6 +22,10 @@
 #include <atomic>
 #include <cstdlib>
 #include "android_display_rate.h"
+#include "quest_theater.h"
+#ifdef WWHD_VR
+#include "../vr/vr.h"
+#endif
 #endif
 
 namespace display_rate {
@@ -68,7 +72,14 @@ void request(SDL_Window* tv, int actualHz) {
     static android_display_rate::Resend resend;
     auto* window = tv ? static_cast<ANativeWindow*>(SDL_GetPointerProperty(
         SDL_GetWindowProperties(tv), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) : nullptr;
-    const int hz = android_display_rate::requested_hz(interp::mode(), interp::fps(), disabled);
+    // (2026-11-28) not while VR is chosen on a standalone headset: its rate is OpenXR's (vr.refreshRate), and this 60 Hz
+    // request, "change always", for a window nobody sees was a second one to the same display. 0 clears it
+#ifdef WWHD_VR
+    static const bool xrOwns = quest_theater::standalone_headset() && vr::wanted();  // (fixed for a start)
+#else
+    constexpr bool xrOwns = false;
+#endif
+    const int hz = android_display_rate::requested_hz(interp::mode(), interp::fps(), disabled || xrOwns);
     if (window) interp::set_requested_display_hz(hz);  // for the performance report
     const int64_t now = (int64_t)SDL_GetTicks();
     const bool again = window && resend.due(now, actualHz);
@@ -90,7 +101,7 @@ void request(SDL_Window* tv, int actualHz) {
         call_void_int("preferDisplayMode", hz);
     }
     if (result == 0)
-        LOG("[display] requested %d Hz for Android surface%s%s", hz, disabled ? " (system choice)" : "",
+        LOG("[display] requested %d Hz for Android surface%s%s", hz, hz == 0 ? " (system choice)" : "",
             again ? " again (the display stayed at a lower rate)" : "");
     else LOG("[display] Android frame-rate request %d Hz failed (%d); system choice retained", hz, result);
 }

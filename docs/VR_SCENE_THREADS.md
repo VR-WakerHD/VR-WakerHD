@@ -1094,3 +1094,34 @@ standalone headset (`quest_theater::standalone_headset`) the threshold is now 70
 Expected gain small: where it ran, its draws took 6.68 ms a frame and the render thread waited 6.00 ms of it at a
 join (18 us a draw there). The next Quest log's `[vulkan scene thread] used in N% of frames` and its joins' waits
 show what it changed. Not tried in the headset.
+
+## The second drawing thread after Link's brackets (2026-11-25)
+
+A Quest 3S player's log (v0.6.0): the scene's thread drew 533 draws a frame at 22 us (11.88 ms) and the render thread
+waited 11.87 ms of it at the join, while the second drawing thread drew 0 to 60 of main runs of 900 to 1,300 draws, 0 to
+0.46 spans a frame. In first person the hands layer is on every frame (286 of 286), Link's lists come early in the main
+pass, and any of his brackets handed in a part (`g_handsInPart`) kept the second thread from starting for the rest of
+the part: the two threads hardly ever drew at once.
+
+His brackets copy the eye's depth at their start and put it back at their end, on the scene's thread in order with the
+draws; the second thread draws into the same target and must not start before those are done. Now every mark of his
+handed over is counted (render thread, `g_handsEndsHanded`) against those the scene's thread has done
+(`g_handsEndsDone`), and a span begun after them starts with `kAwaitHands`: the second thread waits until the scene's
+thread has done them, then draws beside it. Inside a bracket (`hands_layer::dispatch_inside`) no span starts, as before.
+A wait over 200 ms turns the second thread off for the session (logged). `[vulkan scene thread] second drawing thread:
+N spans a frame began after Link's brackets, waiting M ms ...` says how often and how long. Not tried in a headset.
+
+## The split's balance with Link's brackets (2026-11-25)
+
+A PC log after the change above: the second drawing thread drew every frame (484 draws), the scene's thread 1,154 at
+7.4 us (8.6 ms), the render thread waiting 7.7 ms for it at the join; B waited 2.5 ms a frame for his brackets, A
+waited 0.24 ms for B, and the balance (A's wait over 0.1 ms: B later) kept moving B's start later (54 % of the run).
+That wait was B's late start, not its share. Now:
+- the balance leaves B's own wait for his brackets out of A's wait for it (`g_lastHandsAwaitNs`);
+- B starts no earlier than where his last bracket ended in the last frame (`g_handsEndLast`), so a bracket after its
+  start never cuts its span short;
+- the log says where that is: `... his last bracket ended at N% of the main run`.
+
+And the render thread's own draws (14 to 27 us each, 4 to 5 times a drawing thread's in the shader and descriptor
+phases) by kind, all counted and the light draw cost's timed ones by time: `[vulkan scene thread] the render thread's
+own draws per frame: N the game's UI (us each); N Link's hands layer; N other`. Not tried in a headset.

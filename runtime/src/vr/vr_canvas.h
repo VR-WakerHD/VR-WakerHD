@@ -18,11 +18,18 @@ struct Canvas {
     int w = 0, h = 0;
     int n = 0;              // the side of a square canvas (w)
     std::vector<float> px;  // premultiplied
+    // drawing touches only the pixels x0 <= x < x1, y0 <= y < y1 (the whole canvas unless set: a part drawn again)
+    int clipX0 = 0, clipY0 = 0, clipX1 = 0, clipY1 = 0;
     explicit Canvas(int size) : Canvas(size, size) {}
-    Canvas(int width, int height) : w(width), h(height), n(width), px(size_t(width) * height * 4, 0.0f) {}
+    Canvas(int width, int height)
+        : w(width), h(height), n(width), px(size_t(width) * height * 4, 0.0f), clipX1(width), clipY1(height) {}
+    void clip(int x0, int y0, int x1, int y1) {
+        clipX0 = std::max(x0, 0), clipY0 = std::max(y0, 0), clipX1 = std::min(x1, w), clipY1 = std::min(y1, h);
+    }
+    void unclip() { clipX0 = clipY0 = 0, clipX1 = w, clipY1 = h; }
     // `c` (straight alpha) over the pixel, with coverage k
     void blend(int x, int y, Colour c, float k) {
-        if (x < 0 || y < 0 || x >= w || y >= h || k <= 0) return;
+        if (x < clipX0 || y < clipY0 || x >= clipX1 || y >= clipY1 || k <= 0) return;
         float* p = &px[(size_t(y) * w + x) * 4];
         const float a = std::clamp(c.a * k, 0.0f, 1.0f);
         p[0] = c.r * a + p[0] * (1 - a);
@@ -86,5 +93,7 @@ bool have_font();
 int with_icons(void (*use)(const std::vector<std::vector<uint8_t>>& icons, void* ctx), void* ctx);
 // the canvas as 8-bit premultiplied RGBA (or BGRA), rows top-down, into `out`
 void to_pixels(const Canvas& c, bool bgra, std::vector<uint8_t>& out);
+// only the part x0 <= x < x1, y0 <= y < y1 into `out` (already the canvas's size)
+void to_pixels(const Canvas& c, bool bgra, std::vector<uint8_t>& out, int x0, int y0, int x1, int y1);
 
 }  // namespace vr::canvas

@@ -15,6 +15,7 @@
 #include <ctime>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -34,6 +35,8 @@
 #include "vr_platform.h"
 #include "vr.h"
 #include "vr_framesynth.h"
+#include "vr_config.h"  // (kSteamFrameBuild)
+#include "vr_headset.h"
 #include "vr_laser.h"       // (kLaserWidth: made with the eyes' swapchains)
 #include "vr_wrist_hud.h"   // (kWristHudWidth: made with the eyes' swapchains)
 
@@ -444,12 +447,31 @@ bool Session::init(const std::string& appName) {
         for (char& c : name) c = char(std::tolower((unsigned char)c));
         quest_ = name.find("quest") != std::string::npos ||
                  (name.find("steamvr") != std::string::npos && name.find("oculus") != std::string::npos);
+        // (2026-11-25, vr_headset.h) the headset's profile: identified from the runtime's name (the Quest 3S apart from
+        // the Quest 3), or the one vr.headset.override chooses. With the override its Quest fixes are the profile's;
+        // without it the name's rule above (a Quest through SteamVR keeps them)
+        {
+            const Config& hc = config();
+#ifdef __ANDROID__
+            const HeadsetId detected = identify_headset(sp.systemName, runtimeName_, quest_theater::steam_frame(),
+                                                        quest_theater::product_model());
+#else
+            const HeadsetId detected = identify_headset(sp.systemName, runtimeName_, kSteamFrameBuild);
+#endif
+            const ChosenHeadset chosen = choose_headset(detected, hc.headsetOverride, hc.headsetModel);
+            const HeadsetProfile profile = headset_profile(chosen.model);
+            headsetModel_ = chosen.model;
+            if (chosen.overridden) quest_ = profile.questFixes;
+            LOG("[vr] headset profile: %s (%s); identified as %s from %s", headset_name(chosen.model),
+                chosen.overridden ? "chosen by vr.headset.override" : "identified", headset_name(detected.model),
+                detected.reason.c_str());
+            // (2026-11-13) the controller profile: each Quest model its own calibration, so a correction for one never
+            // moves another's hands (the profile's)
+            controllerModel_ = profile.calibration == HeadsetProfile::Calibration::Quest3S ? ControllerModel::Quest3S
+                               : profile.calibration == HeadsetProfile::Calibration::Quest3 ? ControllerModel::Quest3
+                                                                                            : ControllerModel::Other;
+        }
         if (const char* e = std::getenv("WWHD_VR_QUEST_FIXES")) quest_ = std::atoi(e) != 0;
-        // (2026-11-13) the controller profile: each Quest model its own calibration, so a correction for one never moves
-        // another's hands. "Meta Quest 3S" checked before "Meta Quest 3" (the 3S's name contains the 3's)
-        controllerModel_ = name.find("quest 3s") != std::string::npos ? ControllerModel::Quest3S
-                           : name.find("quest 3") != std::string::npos ? ControllerModel::Quest3
-                                                                         : ControllerModel::Other;
         {
             const Config& cfg = config();
             const char* model = controllerModel_ == ControllerModel::Quest3S ? "Quest 3S (vr.calibration.quest3s)"
@@ -980,9 +1002,16 @@ bool Session::request_refresh_rate(float hz) {
             double(hz), double(refresh_rate()));
         return false;
     }
+    static const auto firstAsked = std::chrono::steady_clock::now();
     const XrResult r = xrRequestDisplayRefreshRateFB_(session_, match);
-    LOG("[vr] refresh rates offered: %s Hz; asked for %.0f Hz (%s)", list.c_str(), double(match),
-        XR_SUCCEEDED(r) ? "accepted" : "refused");
+    // (2026-11-28) the exact result (success is only "request taken": XR_FB_display_refresh_rate promises no switch), the
+    // session's state, when, and the rate read back at once. Requests only, never a frame's
+    float now = 0;
+    const XrResult got = xrGetDisplayRefreshRateFB_(session_, &now);
+    LOG("[vr] refresh rates offered: %s Hz; asked for %.2f Hz (%s, result %d) in session state %d, %.1f s after the game's "
+        "first request; reads %.2f Hz at once (result %d)", list.c_str(), double(match),
+        XR_SUCCEEDED(r) ? "accepted" : "refused", int(r), int(xrState_),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - firstAsked).count(), double(now), int(got));
     return XR_SUCCEEDED(r);
 }
 
@@ -1006,18 +1035,21 @@ void Session::poll_events() {
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (check(xrBeginSession_(session_, &bi), "xrBeginSession")) {
                     sessionBegins_.fetch_add(1, std::memory_order_relaxed);  // (declare_thread: again for this session)
+                    vr::set_xr_session_stopped(false);
                     set_state(State::Running);
                 }
                 break;
             }
             case XR_SESSION_STATE_STOPPING:
                 waited_.store(false, std::memory_order_release);  // (no xrBeginFrame follows it)
+                vr::set_xr_session_stopped(true);  // (the headset off: the game held until it begins again)
                 check(xrEndSession_(session_), "xrEndSession");
                 set_state(State::Idle);
                 break;
             case XR_SESSION_STATE_EXITING:
             case XR_SESSION_STATE_LOSS_PENDING:
                 // the runtime ends the session (headset removed, runtime quitting): back to the desktop
+                vr::set_xr_session_stopped(false);
                 LOG("[vr] the runtime ended the session (%s)",
                     s.state == XR_SESSION_STATE_EXITING ? "exiting" : "loss pending");
                 set_state(State::Lost);
@@ -1028,6 +1060,7 @@ void Session::poll_events() {
         }
         case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
             LOG("[vr] the OpenXR instance will be lost (the runtime is going away)");
+            vr::set_xr_session_stopped(false);
             set_state(State::Lost);
             break;
         case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
@@ -1246,9 +1279,10 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
     XrCompositionLayerQuad wristQuads[5] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD},
                                              {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD},
                                              {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-    XrCompositionLayerQuad laserQuads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+    XrCompositionLayerQuad laserQuads[4] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD},
+                                            {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
     XrCompositionLayerQuad uiQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader* layers[14] = {};
+    const XrCompositionLayerBaseHeader* layers[16] = {};  // (OpenXR's least maxLayerCount)
     XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
     ei.displayTime = predictedTime_.load();
     ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -1523,7 +1557,7 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
         layers[ei.layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&q);
     }
     const auto& ls = swapchains_[kLaser];
-    for (int i = 0; laser && ls.handle && ei.layerCount && i < std::min(laserCount, 2); ++i) {
+    for (int i = 0; laser && ls.handle && ei.layerCount && i < std::min(laserCount, 4) && ei.layerCount < 16; ++i) {
         // the aiming laser: its beam and its dot, parts of one picture, its alpha (premultiplied) over the scene
         const SubQuad& l = laser[i];
         if (!l.quad.visible || l.w <= 0 || l.h <= 0) continue;
@@ -1739,6 +1773,21 @@ void Session::quest_diag_log(double now) {
     d.logAt = now;
 }
 
+void Session::declare_worker_thread() {
+#ifdef __ANDROID__
+    if (!threadSettingsExt_ || !xrSetAndroidApplicationThreadKHR_ || !session_) return;
+    static thread_local uint32_t declared = 0;  // (the session's begin count it was declared in)
+    const uint32_t begins = sessionBegins_.load(std::memory_order_relaxed);
+    if (!begins || declared == begins) return;
+    declared = begins;
+    // (2026-11-26) the result logged, once a thread and session: the end-frame thread's declaration was refused
+    // (-1000003001) in a Quest 3S player's logs, and these were not logged at all
+    const uint32_t tid = uint32_t(gettid());
+    const XrResult r = xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, tid);
+    LOG("[vr] XR thread scheduling: a drawing thread (renderer worker), thread %u: %s (%d)", tid,
+        XR_SUCCEEDED(r) ? "declared" : "refused", int(r));
+#endif
+}
 void Session::declare_thread(XrThread kind) {
 #ifdef __ANDROID__
     const int k = int(kind);
@@ -1831,12 +1880,89 @@ void Session::poll_perf_metrics() {
         std::string line;
         for (size_t i = 0; i < perfPaths_.size(); ++i) {
             char part[160];
+            if (lastAverages_.size() != perfPaths_.size()) lastAverages_.assign(perfPaths_.size(), 0.0);
+            lastAverages_[i] = perfSums_[i] / double(perfReads_);
             std::snprintf(part, sizeof part, "%s%s %.2f (max %.2f)", line.empty() ? "" : ", ", perfNames_[i].c_str(),
                           perfSums_[i] / double(perfReads_), perfMax_[i]);
             line += part;
             perfSums_[i] = perfMax_[i] = 0;
         }
         LOG("[vr] runtime counters (10 s, %u reads; averages): %s", perfReads_, line.c_str());
+#ifdef __ANDROID__
+        // (2026-11-26) the game's cores' use, the game's own and the rest: a Quest 3S player's logs had the process on 3
+        // cores at 94-97 % while the game's measured threads used about a third of that, and waited 13-22 % of the time
+        // for a core. An app cannot read other processes' CPU time, so the rest is worked out: the runtime's busy share
+        // of each core the process may run on (its cpuset), less the process's own CPU time over the same 10 s
+        // (/proc/self/stat). 100 % = one core busy for the whole time
+        {
+            static double lastTicks = -1;
+            static auto lastAt = now;
+            double ticks = -1;
+            if (FILE* f = std::fopen("/proc/self/stat", "r")) {
+                char buf[1024];
+                const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+                std::fclose(f);
+                buf[n] = 0;
+                if (const char* close = std::strrchr(buf, ')')) {
+                    unsigned long long utime = 0, stime = 0;
+                    // the fields after the name: state is field 3, utime 14, stime 15
+                    const char* q = close + 2;
+                    for (int field = 3; field < 14 && q && *q; ++field) q = std::strchr(q, ' '), q = q ? q + 1 : nullptr;
+                    if (q && std::sscanf(q, "%llu %llu", &utime, &stime) == 2) ticks = double(utime + stime);
+                }
+            }
+            std::string cpus;  // the process's cpuset's cores ("3-5"), else empty
+            if (FILE* f = std::fopen("/proc/self/cpuset", "r")) {
+                char path[256] = {};
+                if (std::fgets(path, sizeof path, f)) {
+                    path[std::strcspn(path, "\r\n")] = 0;
+                    if (FILE* g = std::fopen((std::string("/dev/cpuset") + path + "/cpus").c_str(), "r")) {
+                        char list[64] = {};
+                        if (std::fgets(list, sizeof list, g)) cpus = list;
+                        std::fclose(g);
+                    }
+                }
+                std::fclose(f);
+            }
+            while (!cpus.empty() && (cpus.back() == '\n' || cpus.back() == ' ')) cpus.pop_back();
+            bool allowed[16] = {};
+            for (size_t pos = 0; pos < cpus.size();) {  // "3-5", "0-2,4"
+                int a = -1, b = -1, used = 0;
+                if (std::sscanf(cpus.c_str() + pos, "%d%n", &a, &used) != 1) break;
+                pos += size_t(used);
+                b = a;
+                if (pos < cpus.size() && cpus[pos] == '-') {
+                    ++pos;
+                    if (std::sscanf(cpus.c_str() + pos, "%d%n", &b, &used) != 1) break;
+                    pos += size_t(used);
+                }
+                for (int k = std::max(a, 0); k <= b && k < 16; ++k) allowed[k] = true;
+                if (pos < cpus.size() && cpus[pos] == ',') ++pos;
+            }
+            double busy = 0;
+            int cores = 0;
+            for (size_t i = 0; i < perfPaths_.size(); ++i) {
+                int k = -1;
+                if (std::sscanf(perfNames_[i].c_str(), "device/cpu%d_utilization", &k) == 1 && k >= 0 && k < 16 &&
+                    allowed[k])
+                    busy += lastAverages_[i], ++cores;
+            }
+            const double secs = std::chrono::duration<double>(now - lastAt).count();
+            const double hz = double(sysconf(_SC_CLK_TCK));
+            if (ticks >= 0 && lastTicks >= 0 && secs > 1 && hz > 0) {
+                const double game = (ticks - lastTicks) / hz / secs * 100.0;
+                if (cores)
+                    LOG("[perf] the game's cores (%s, 10 s): busy %.0f%% of one core in all (the runtime's counters), the "
+                        "game's own process %.0f%%, other work on them %.0f%% (other processes: the system, the runtime)",
+                        cpus.c_str(), busy, game, std::max(0.0, busy - game));
+                else
+                    LOG("[perf] the game's own process (10 s): %.0f%% of one core in all (its cores not readable: %s)",
+                        game, cpus.empty() ? "no cpuset" : cpus.c_str());
+            }
+            lastTicks = ticks;
+            lastAt = now;
+        }
+#endif
         perfReads_ = 0;
     }
 }

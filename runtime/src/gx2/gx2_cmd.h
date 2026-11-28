@@ -68,6 +68,9 @@ enum Op : uint32_t {
     // +0x5D50: the sky dome, its back clouds) begin (1) / end (0): drawn at infinity, each eye's own field of view and no
     // eye offset (stereo::sky_draw)
     OP_VR_SKY,
+    // (diagnostics, draw_census.h) recorded with the draws it brackets: a J3D draw list's walk begins (its word) / ends
+    // (0); counted on the render thread, transparent to every run of draws
+    OP_DRAW_CENSUS,
     OP_COUNT
 };
 

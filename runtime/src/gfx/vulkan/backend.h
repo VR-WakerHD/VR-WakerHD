@@ -17,6 +17,8 @@
 #include <memory>
 #include <functional>
 #include <mutex>
+#include "pending_cause.h"
+#include <source_location>
 #include <unordered_map>
 #include <vector>
 #include "formats.h"
@@ -169,6 +171,7 @@ struct Screen {
  VkExtent2D scanDisplayExtent{},buildingScanDisplayExtent{};
  std::atomic<bool> visible{true},srgb{false},resize{false};
  int presentMode=-1,presentWanted=-1; // present mode of the swapchain, and the setting it was made for
+ bool vrSpareImage=false; // (backend.cpp window_spare_image) the swapchain made with an image above the surface's minimum
  std::atomic<int> width{1280},height{720};
  uint64_t swapchainGeneration=0; // renderer-thread lifecycle diagnostics
  std::atomic<uint64_t> presented{0}; // successful queue presentations, for display diagnostics
@@ -330,7 +333,7 @@ struct Renderer {
  std::vector<Buffer> garbageBuffers;
  std::vector<VkFramebuffer> garbageFramebuffers;
  std::vector<bufcache::Region> garbageCacheRegions; // buffer cache regions replaced while recording
- struct RetiredImage { VkImage image;VkDeviceMemory memory;std::vector<VkImageView> views; }; std::vector<RetiredImage> garbageImages;
+ struct RetiredImage { VkImage image;VkDeviceMemory memory;std::vector<VkImageView> views;const char* file=nullptr;uint32_t line=0; }; std::vector<RetiredImage> garbageImages;
  // Each submission retains its pools, upload bytes and deferred objects until
  // its fence completes. The fields above alias the active recording slot.
  struct Submission {
@@ -438,6 +441,7 @@ void invalidate_surface_cache(decltype(Renderer::surfaces)& surfaces,
 // Render-thread checkpoint; failures leave the cache dirty for a later retry.
 void save_pipeline_cache(bool shutdown = true);
 void present_completed_frame_while_pipeline_pending();
+// (pending_cause.h: what the render thread waits for while it repeats frames)
 void begin_pipeline_pending_frame();
 // Only guest GX2Flush uses this asynchronous path. flush() remains a drain for
 // readbacks and renderer tools; final presentation also waits synchronously.
@@ -478,7 +482,12 @@ void note_descriptor_targets_destroyed(int site = 0);  // (site: diagnostics, WW
 uint64_t destroyed_buffers_generation();
 // the buffers destroyed after generation `since` into out; false when the record no longer reaches back that far
 bool destroyed_buffers_since(uint64_t since, std::vector<VkBuffer>& out);
-void defer_surface_image(VkImage image,VkDeviceMemory memory,std::vector<VkImageView> views);
+// (at: diagnostics, the code that retired it: the kept descriptor sets' drops by their cause, take_descriptor_drops)
+void defer_surface_image(VkImage image,VkDeviceMemory memory,std::vector<VkImageView> views,
+                         std::source_location at = std::source_location::current());
+// (2026-11-26) the kept descriptor sets' drops since the last call, by site (note_descriptor_targets_destroyed) and,
+// for retired images, by the code that retired them; "" when there were none
+std::string take_descriptor_drops();
 VkCommandBuffer command_buffer();
 void end_encoder();
 void gpu_begin_render_scope(const std::array<Surface*,8>&,Surface*,const uint32_t*,uint32_t,uint32_t,uint32_t);
@@ -501,6 +510,8 @@ void request_tv_dump(const std::string&, int);
 void create_surface_image(Surface*,bool forRendering,VkExtent3D explicitExtent = {},
                           uint32_t sharedQueueFamily = VK_QUEUE_FAMILY_IGNORED);
 void reset_ao_private_cache();
+// (surfaces.cpp) a private image both eyes share: eye 0's with two layers, eye 1 its layer 1; false: each its own
+bool create_eye_pair(Surface* eye0, Surface* eye1, VkExtent3D extent);
 void destroy_surface_image(Surface*);
 // Quest: the two-eye targets rescaled in the frame paired with eye 1 again, between frames (surfaces.cpp)
 void run_pending_eye_repairs();

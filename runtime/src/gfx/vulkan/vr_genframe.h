@@ -59,6 +59,9 @@ bool dilate(VkCommandBuffer cmd, Surface& src, VkImage target, VkFormat format, 
 bool prepare(VkFormat format);
 // the swapchain images' views made for it: dropped with the swapchains (vr_vulkan.cpp ensure_swapchain)
 void forget_views();
+// (defer_surface_image, any thread) a surface's image retired: its kept sampled views go into `views`, to be destroyed
+// with it
+void forget_image(VkImage image, std::vector<VkImageView>& views);
 
 }  // namespace vr_genframe
 }  // namespace gfxvk

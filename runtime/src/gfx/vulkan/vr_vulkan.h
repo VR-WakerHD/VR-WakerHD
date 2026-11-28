@@ -26,6 +26,13 @@ void device_ready();  // R.device and R.queue (and R.xrQueue when made) exist: t
 // every frame (render thread)
 void frame_begin();                    // swap(), before the TV present
 void record_eyes(VkCommandBuffer cmd); // the TV present, after the window's picture
+// (docs/VR_HANDHELD_GAMEPAD.md, "In the desktop window") the handheld GamePad drawn into the desktop window's picture,
+// as into the headset's eyes: each part of the window showing an eye's picture (x, y, w, h: where that picture is in
+// the window, clip: what of it shows) gets the device as that eye saw it, and the Cyclos Hands (docs/VR_GOD_HANDS_PLAN.md)
+// likewise while shown. `image` (its `view`) in PRESENT_SRC, left so
+struct WindowEyePart { int eye; float x, y, w, h; float cx, cy, cw, ch; };
+bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent,
+                          const WindowEyePart* parts, int count);
 void frame_end();                      // swap(), after the TV present (its work is submitted)
 // a VR frame begun whose eyes the TV present did not record: Android in a headset has no window surface to present
 // (docs/VR_ANDROID.md); swap() then records and submits them itself before frame_end

@@ -88,7 +88,11 @@ const Font& font() {
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
             "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf"};
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            // (2026-11-25, a Quest's logs: "no font found", the handheld's plaque without "TINGLE / TUNER v.2.0") Android's
+            // system fonts (the Quest's OS)
+            "/system/fonts/Roboto-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/DroidSans.ttf"};
         for (const char* p : paths) {
             if (!load_font(out, p)) continue;
             LOG("[vr] VR pictures: text in %s", p);
@@ -179,18 +183,24 @@ int with_icons(void (*use)(const std::vector<std::vector<uint8_t>>& icons, void*
 }
 
 void to_pixels(const Canvas& c, bool bgra, std::vector<uint8_t>& out) {
-    const size_t count = size_t(c.w) * size_t(c.h);
-    out.resize(count * 4);
-    for (size_t i = 0; i < count; ++i) {
-        const float* p = &c.px[i * 4];
-        uint8_t* o = &out[i * 4];
-        const uint8_t r = uint8_t(std::lround(std::clamp(p[0], 0.0f, 1.0f) * 255.0f));
-        const uint8_t b = uint8_t(std::lround(std::clamp(p[2], 0.0f, 1.0f) * 255.0f));
-        o[0] = bgra ? b : r;
-        o[1] = uint8_t(std::lround(std::clamp(p[1], 0.0f, 1.0f) * 255.0f));
-        o[2] = bgra ? r : b;
-        o[3] = uint8_t(std::lround(std::clamp(p[3], 0.0f, 1.0f) * 255.0f));
-    }
+    out.resize(size_t(c.w) * size_t(c.h) * 4);
+    to_pixels(c, bgra, out, 0, 0, c.w, c.h);
+}
+void to_pixels(const Canvas& c, bool bgra, std::vector<uint8_t>& out, int x0, int y0, int x1, int y1) {
+    x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, c.w), y1 = std::min(y1, c.h);
+    if (out.size() < size_t(c.w) * size_t(c.h) * 4) return;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const size_t i = size_t(y) * size_t(c.w) + size_t(x);
+            const float* p = &c.px[i * 4];
+            uint8_t* o = &out[i * 4];
+            const uint8_t r = uint8_t(std::lround(std::clamp(p[0], 0.0f, 1.0f) * 255.0f));
+            const uint8_t b = uint8_t(std::lround(std::clamp(p[2], 0.0f, 1.0f) * 255.0f));
+            o[0] = bgra ? b : r;
+            o[1] = uint8_t(std::lround(std::clamp(p[1], 0.0f, 1.0f) * 255.0f));
+            o[2] = bgra ? r : b;
+            o[3] = uint8_t(std::lround(std::clamp(p[3], 0.0f, 1.0f) * 255.0f));
+        }
 }
 
 }  // namespace vr::canvas

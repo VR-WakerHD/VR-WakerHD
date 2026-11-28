@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 VR-WakerHD (https://github.com/VR-WakerHD/). VR mode by VR-WakerHD:
 // credit required, see LICENSE-VR.md.
-// The VR item wheel (docs/VR_ITEM_WHEEL.md): reach over the off hand's shoulder, choose an item with the right stick,
-// bring the hand forward to put it on an item button.
+// The VR item wheel (docs/VR_ITEM_WHEEL.md): opened with the sword hand's trigger or the off hand's grip over its
+// shoulder; the item is chosen by moving the hand onto it (vr.itemWheelHand, the default; or with the right stick) and
+// put on an item button by letting go of the trigger or the grip.
 //
 // Pure parts here (unit-tested in runtime/tools/vr_test.cpp): the inventory read from the save's bytes (WheelSave ->
 // wheel_pages), the gesture and navigation (ItemWheel), and the wheel's layout. vr_game.cpp reads the save and the
@@ -25,8 +26,11 @@
 #include <vector>
 
 #include "vr_math.h"
+#include "vr_sword.h"  // (behind_shoulders: the shoulder's reach, shared with the sword's draw)
 
 namespace vr {
+
+constexpr uint32_t kWheelPixels = 768;  // the wheel's picture's side (square; vr_item_wheel_draw.cpp)
 
 // ---- items
 
@@ -237,6 +241,21 @@ inline bool wheel_presses_button(uint8_t item) {
     return item != 0x21;                             // the Tingle Bottle
 }
 
+// the shoulder's pull (WheelEvent::pulled): the item button to press to take out `last` (the item Link last held out,
+// kNoItem: none yet), given the play's items on X, Y and R: the button holding it; with none holding it (it was taken
+// off), -1 (the caller puts it on `fallback` first, if it is still in the inventory); with no last item, `fallback`
+// when it holds something. -1 also when Link holds it already (nothing to take out)
+inline int last_item_button(const uint8_t items[3], uint8_t last, int fallback, uint8_t holding) {
+    if (last != kNoItem) {
+        if (last == holding) return -1;
+        for (int i = 0; i < 3; ++i)
+            if (items[i] == last) return i;
+        return -1;
+    }
+    if (fallback < 0 || fallback > 2 || items[fallback] == kNoItem || items[fallback] == holding) return -1;
+    return fallback;
+}
+
 // ---- the gesture and the navigation
 
 enum class WheelPhase : uint8_t { Idle, Reaching, Selecting, Committing, Cooldown };
@@ -264,22 +283,35 @@ struct WheelInput {
     // the off hand's grip is held: it opens the wheel at the shoulder and keeps it open there (asked for in the headset:
     // the hand over the holder alone opened it); once the arm pulls forward it no longer matters
     bool grip = false;
+    // what the grip at the shoulder does: open the wheel (vr.shoulderItemWheel), or (false, the default since
+    // 2026-11-22: "now lets just have it pull out your last used item") a pull: WheelEvent::pulled, the wheel stays shut
+    bool shoulderOpens = true;
     // the sword hand's trigger, while Link holds nothing (asked for in the headset): a press opens the wheel, the right
     // stick chooses, letting go takes the choice out. triggerHand: that controller is tracked; emptyHanded: Link holds
     // nothing (no sword, item or carried thing out), needed to open it
     bool trigger = false, triggerHand = false, emptyHanded = false;
+    // choosing by hand (vr.itemWheelHand, the default): the hand that opened it (the sword hand for the trigger, the off
+    // hand for the shoulder) at its controller-estimated fingertip, in the wheel's own frame (metres from its middle:
+    // x right, y up, z out of the picture towards the head), and the wheel's side (metres). Taken when it opens
+    bool pointing = false;
+    bool pointerTracked = false;
+    Vec3 pointer;
+    float wheelSize = 0.42f;
     float dt = 0;
 };
 struct WheelEvent {
     bool opened = false, committed = false, cancelled = false;
+    bool pulled = false;      // the grip held at the shoulder with shoulderOpens off: take out the last used item
     const char* why = "";     // the cancel's reason (log)
 };
+
+inline int wheel_hover(Vec3 p, float size, int n, int current);  // (below, with the layout)
 
 class ItemWheel {
 public:
     // the shoulder: as the sword's draw (vr_sword.h ShoulderReach) on the off hand's side; inside within kEnter of the
     // point, out again beyond kExit
-    static constexpr float kEnter = 0.28f, kExit = 0.34f;
+    static constexpr float kEnter = kShoulderReachEnter, kExit = kShoulderReachExit;
     static constexpr float kOpenDwell = 0.12f;   // s inside before the wheel opens (passing through does not)
     static constexpr float kCommitWindow = 0.8f; // s from leaving the shoulder to reaching the front
     static constexpr float kCooldown = 0.4f;
@@ -292,7 +324,9 @@ public:
     bool open() const { return phase_ == WheelPhase::Selecting || phase_ == WheelPhase::Committing; }
     bool consumes_stick() const { return phase_ != WheelPhase::Idle && phase_ != WheelPhase::Cooldown; }
     int page() const { return page_; }
+    // the chosen item on the page; choosing by hand, -1 while the hand is over none
     int index() const { return index_; }
+    bool pointing() const { return pointing_ && open(); }
     // the pages and their sizes changed (the inventory read again): the selection stays on the same key when it can
     void set_pages(const std::vector<int>& sizes) {
         sizes_ = sizes;
@@ -303,13 +337,14 @@ public:
         index_ = index;
         clamp();
     }
-    static Vec3 shoulder(int side) { return {0.15f * float(side), -0.08f, 0.12f}; }
+    static Vec3 shoulder(int side) { return shoulder_reach_point(side); }
     static bool at_front(Vec3 h) { return h.z < -kFrontAhead && h.y > -kFrontLow && std::fabs(h.x) < kFrontSide; }
 
     WheelEvent update(const WheelInput& in) {
         WheelEvent e;
         const float d = length(in.hand - shoulder(in.side));
-        inside_ = in.tracked && (inside_ ? d < kExit : d < kEnter);
+        // (behind the body's front only, as the sword's: the front of the neck is the GamePad's grab zone)
+        inside_ = in.tracked && (inside_ ? d < kExit : d < kEnter) && behind_shoulders(in.hand, inside_, in.side);
         auto cancel = [&](const char* why) {
             e.cancelled = true;
             e.why = why;
@@ -323,7 +358,8 @@ public:
             if (!in.triggerHand) { cancel("the sword hand lost tracking"); return e; }
             if (in.cancel) { cancel("the right stick clicked"); return e; }
             navigate(in);
-            if (!in.trigger) commit(e);  // let go: the choice taken out
+            hover(in);
+            if (!in.trigger) commit(e);  // let go: the choice taken out (by hand: only one the hand is over)
             return e;
         }
         if (consumes_stick() && phase_ != WheelPhase::Reaching) {
@@ -336,7 +372,7 @@ public:
             phase_ = WheelPhase::Selecting;
             byTrigger_ = true;
             e.opened = true;
-            resetStick();
+            opening(in);
             return e;
         }
         if (phase_ == WheelPhase::Idle || phase_ == WheelPhase::Reaching) byTrigger_ = false;
@@ -351,14 +387,25 @@ public:
         case WheelPhase::Reaching:
             if (!inside_ || !in.grip || !in.allowed || in.swordReaching) {
                 phase_ = WheelPhase::Idle;  // passed through: nothing opened
+            } else if (timer_ >= kOpenDwell && !in.shoulderOpens) {
+                phase_ = WheelPhase::Cooldown;  // the pull: once, then the hand must leave the shoulder again
+                timer_ = 0;
+                armed_ = false;
+                e.pulled = true;
             } else if (timer_ >= kOpenDwell) {
                 phase_ = WheelPhase::Selecting;
                 armed_ = false;
                 e.opened = true;
-                resetStick();
+                opening(in);
             }
             break;
         case WheelPhase::Selecting:
+            if (pointing_) {  // by hand: the grip held while the hand goes onto an item, let go to take it
+                navigate(in);
+                hover(in);
+                if (!in.grip) commit(e);
+                break;
+            }
             if (inside_ && !in.grip) { cancel("the grip was let go at the shoulder"); return e; }
             navigate(in);
             if (!inside_) {
@@ -390,6 +437,7 @@ public:
         inside_ = false;
         armed_ = true;
         byTrigger_ = false;
+        pointing_ = false;
         timer_ = 0;
         resetStick();
     }
@@ -397,14 +445,25 @@ public:
 
 private:
     void commit(WheelEvent& e) {
-        e.committed = !sizes_.empty();
-        if (!e.committed) e.cancelled = true, e.why = "nothing to choose";
+        e.committed = !sizes_.empty() && index_ >= 0;
+        if (!e.committed) e.cancelled = true, e.why = sizes_.empty() ? "nothing to choose" : "let go over no item";
         phase_ = WheelPhase::Cooldown;
         timer_ = 0;
     }
+    void opening(const WheelInput& in) {
+        resetStick();
+        pointing_ = in.pointing;
+        if (pointing_) index_ = -1;  // nothing chosen until the hand is over an item
+    }
+    // by hand: the item under the hand's point (wheel_hover), kept while the hand stays near it
+    void hover(const WheelInput& in) {
+        if (!pointing_) return;
+        index_ = in.pointerTracked && !sizes_.empty() ? wheel_hover(in.pointer, in.wheelSize, sizes_[page_], index_) : -1;
+    }
     void clamp() {
-        if (sizes_.empty()) { page_ = index_ = 0; return; }
+        if (sizes_.empty()) { page_ = 0, index_ = pointing_ ? -1 : 0; return; }
         page_ = std::clamp(page_, 0, int(sizes_.size()) - 1);
+        if (pointing_ && index_ < 0) return;
         index_ = sizes_[page_] > 0 ? std::clamp(index_, 0, sizes_[page_] - 1) : 0;
     }
     void resetStick() { held_ = 0; repeat_ = 0; }
@@ -414,6 +473,7 @@ private:
         const float ax = std::fabs(in.stickX), ay = std::fabs(in.stickY);
         int dir = 0;  // 1 next, -1 previous; 2 next page, -2 previous page
         if (std::max(ax, ay) >= kPush) dir = ax >= ay ? (in.stickX > 0 ? 1 : -1) : (in.stickY < 0 ? 2 : -2);
+        if (pointing_ && (dir == 1 || dir == -1)) dir = 0;  // by hand: the stick only changes the page
         if (held_ && std::max(ax, ay) < kRelease) held_ = 0;
         if (!dir) return;
         if (held_ != dir) {  // a new push (or another direction): one step now, then repeats while held
@@ -433,7 +493,7 @@ private:
         if (dir == 2 || dir == -2) {
             if (pages > 1) {
                 page_ = (page_ + (dir > 0 ? 1 : pages - 1)) % pages;
-                index_ = std::min(index_, std::max(0, sizes_[page_] - 1));
+                index_ = pointing_ ? -1 : std::min(index_, std::max(0, sizes_[page_] - 1));
             }
             return;
         }
@@ -444,6 +504,7 @@ private:
     WheelPhase phase_ = WheelPhase::Idle;
     bool inside_ = false, armed_ = true;
     bool byTrigger_ = false, triggerWas_ = false;  // opened by the sword hand's trigger (WheelInput::trigger)
+    bool pointing_ = false;                        // chosen by hand (WheelInput::pointing, when it opened)
     float timer_ = 0, repeat_ = 0;
     int held_ = 0;
     std::vector<int> sizes_;
@@ -482,6 +543,75 @@ inline void ring_position(int i, int n, float radius, float& x, float& y) {
     const float a = n > 0 ? 2.0f * kPi * float(i) / float(n) : 0.0f;
     x = radius * std::sin(a);
     y = -radius * std::cos(a);
+}
+
+// ---- where it opens, choosing by hand (2026-11-23, the owner: "bring the item wheel closer ... right now they need to
+// reach to far to get there"): vr.itemWheelDistance ahead of the eyes (0.35 m by default; 0.5 before), below them and a
+// little to the choosing hand's side, its size and those offsets in proportion to the distance, so it covers the same part
+// of the view (the same hand movement sweeps it), only nearer. At 0.5 m: 0.42 m wide, 0.14 m below, 0.06 m aside
+constexpr float kWheelHandMin = 0.25f, kWheelHandMax = 0.8f;  // m: vr.itemWheelDistance's range
+constexpr float kWheelHandRefDistance = 0.5f, kWheelHandRefSize = 0.42f;
+inline float wheel_hand_distance(float d) { return std::isfinite(d) ? std::clamp(d, kWheelHandMin, kWheelHandMax) : 0.35f; }
+inline float wheel_size_by_hand(float d) { return kWheelHandRefSize * wheel_hand_distance(d) / kWheelHandRefDistance; }
+// the wheel's middle from the eyes, in the head's level frame (x right, y up, -z ahead); `side` the choosing hand's (-1, 1)
+inline Vec3 wheel_offset_by_hand(float d, float side) {
+    const float dd = wheel_hand_distance(d), k = dd / kWheelHandRefDistance;
+    return {0.06f * side * k, -0.14f * k, -dd};
+}
+
+// ---- as seen (2026-11-23, the headset: "item wheel was too difficult to select items ... I had to push my hand too far
+// forward to use it"): the hand's point was taken where it was, so nothing counted until the hand was within 20 cm of
+// the wheel's face, 30 cm or more out from the eyes. Now the item the hand covers as seen counts: the line from the eyes
+// through the fingertip, onto the wheel's face (as the God Hands pick, vr_god_hands.h). A small move near the body
+// sweeps across the wheel. In the wheel's frame (x right, y up, z out of its face towards the head): `eye` and `tip`;
+// false when the fingertip isn't out in front of the eyes towards the wheel (kWheelSeenAhead) or is far through it
+constexpr float kWheelSeenAhead = 0.04f;   // m: the fingertip at least this far from the eyes towards the wheel (0.08
+                                           // until 2026-11-23: "they need to reach too far"; the interaction sooner)
+constexpr float kWheelSeenThrough = 0.25f; // m: and at most this far through its face
+inline bool wheel_seen_point(Vec3 eye, Vec3 tip, Vec3& out) {
+    if (!finite(eye) || !finite(tip) || eye.z <= 0.05f) return false;  // (the eyes in front of its face)
+    if (tip.z > eye.z - kWheelSeenAhead || tip.z < -kWheelSeenThrough) return false;
+    const float s = eye.z / (eye.z - tip.z);  // (along the line from the eyes: 1 at the fingertip)
+    out = eye + (tip - eye) * s;
+    out.z = 0.0f;
+    return finite(out);
+}
+
+// ---- choosing by hand (vr.itemWheelHand): which of the page's `n` items the hand's point `p` is over, in the wheel's
+// frame (metres from its middle: x right, y up, z out of the picture towards the head) for a wheel `size` metres wide.
+// -1: none. An item owns the slice of the ring around it (the icons' circle out to just past the gold ring), so the hand
+// needn't be exactly on its icon; the middle (the name and the hints) and anywhere off the picture's depth are no item.
+// `current` (the item chosen last update, or -1) is kept while the hand stays within a margin past its slice's edges, so
+// a hand on the line between two items doesn't flicker between them.
+constexpr float kWheelReachFront = 0.20f;   // m: the hand counts from this far in front of the picture (the head's side)
+constexpr float kWheelReachBehind = 0.12f;  // to this far behind it (reaching through it)
+constexpr float kWheelInner = 0.30f;        // nearer the middle than this share of the icons' circle: no item (0.45 until
+                                            // 2026-11-23: a smaller move from the middle chooses)
+constexpr float kWheelOuter = 1.6f;         // an item's slice out to this times the gold ring's outer edge (past the ring:
+                                            // moving towards an item chooses it, its icon needn't be reached; 2026-11-23)
+constexpr float kWheelKeepAngle = 0.18f;    // the chosen item kept this share of a slice past its edges
+constexpr float kWheelKeepRadial = 0.02f;   // m: and this much further in, out
+constexpr float kWheelKeepDepth = 0.04f;    // m: and in depth
+inline int wheel_hover(Vec3 p, float size, int n, int current) {
+    if (n <= 0 || !(size > 0) || !finite(p)) return -1;
+    const bool keep = current >= 0 && current < n;
+    const float depthPad = keep ? kWheelKeepDepth : 0.0f, radialPad = keep ? kWheelKeepRadial : 0.0f;
+    if (p.z > kWheelReachFront + depthPad || p.z < -(kWheelReachBehind + depthPad)) return -1;
+    const WheelLayout l = wheel_layout(float(kWheelPixels), n);
+    const float m = size / float(kWheelPixels);  // metres per pixel of the picture
+    const float r = std::hypot(p.x, p.y);
+    const float inner = l.centres * kWheelInner * m, outer = (l.ring + l.icon * 0.5f) * kWheelOuter * m;
+    if (r < inner - radialPad || r > outer + radialPad) return -1;
+    if (n == 1) return 0;
+    const float slice = 2.0f * kPi / float(n);
+    float a = std::atan2(p.x, p.y);  // from the top, clockwise as seen (ring_position)
+    if (a < 0) a += 2.0f * kPi;
+    if (keep) {
+        float d = std::fabs(a - slice * float(current));
+        d = std::min(d, 2.0f * kPi - d);
+        if (d <= slice * (0.5f + kWheelKeepAngle)) return current;
+    }
+    return int(std::lround(a / slice)) % n;
 }
 
 }  // namespace vr

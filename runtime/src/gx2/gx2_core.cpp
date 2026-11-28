@@ -1,3 +1,4 @@
+#include "platform/pc_sampler.h"
 #include "gfx/depth_peek.h"
 #include "gfx/draw_batch.h"
 #include "gfx/shader_prepare.h"
@@ -15,6 +16,12 @@
 #include "../platform/host.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#endif
+#ifndef _WIN32
+#include <time.h>  // (the frame overlap's fault guard: clock_gettime, nanosleep)
+#endif
+#ifdef __ANDROID__
+#include "../platform/quest_theater.h"  // (the frame overlap on by default on a Quest)
 #endif
 #include <condition_variable>
 #include <deque>
@@ -34,6 +41,7 @@
 
 #include "gx2.h"
 #include "gx2_cmd.h"
+#include "../draw_census.h"
 #include "submitted_uniforms.h"
 #include "../cloud_proto.h"
 #include "gx2_regs.h"
@@ -594,6 +602,8 @@ static std::condition_variable g_q_cv, g_q_done_cv;
 static std::vector<uint32> g_q_pending, g_q_work;
 static bool g_q_waiting = false;
 static uint64_t g_fence_issued = 0, g_fence_done = 0;
+// g_fence_done as an atomic, for the frame overlap's wait in a write fault's signal handler (no lock there)
+static std::atomic<uint64_t> g_fence_done_pub{0};
 static std::atomic<uint64_t> g_swaps_executed{0};  // swaps the render thread has executed (OP_SWAP)
 
 static int64_t steady_ns() {
@@ -609,6 +619,7 @@ static thread_local uint64_t t_game_waited_ns = 0;
 static thread_local int t_in_vsync_wait = 0;  // (render_sync inside GX2WaitForVsync: counted once, by the vsync wait)
 static void render_thread_main() {
     host::set_thread_name("GX2 render");
+    pc_sampler::add_current_thread("render");  // (where its CPU time goes: platform/pc_sampler.h)
     // the game thread waits at its swap for depth-peek answers: wake this thread's command wait so it
     // retires the copies (gfx/depth_peek.h)
     gfx::depth_peek::set_render_wake([] { { std::lock_guard<std::mutex> lk(g_q_mutex); } g_q_cv.notify_all(); });
@@ -719,7 +730,7 @@ static bool guarded(uint32 op, const uint32* p, uint32 n) {
     case OP_NOP: case OP_SET_REGS: case OP_COPY_TO_SCAN: case OP_EXPAND_COLOR: case OP_EXPAND_DEPTH: case OP_FLUSH:
     case OP_SWAP: case OP_SETUP_CONTEXT: case OP_FENCE: case OP_SET_PROJ_REGS: case OP_LAYOUT_ROOT:
     case OP_LAYOUT_CONTENT: case OP_CLOUDS_BEGIN: case OP_CLOUDS_END: case OP_SET_CONTEXT: case OP_INVALIDATE:
-    case OP_WEATHER_QUADS: case OP_VR_HANDS: case OP_VR_SKY:
+    case OP_WEATHER_QUADS: case OP_VR_HANDS: case OP_VR_SKY: case OP_DRAW_CENSUS:
         return false;
     case OP_DRAW_DONE: return n && p[0];  // (a full GPU wait reads linear targets back: save states)
     default: return true;
@@ -869,13 +880,57 @@ static void overlap_wait(int where) {
     }
 }
 static void overlap_guard() { overlap_wait(0); }
+// (2026-11-27) the write fault's guard on Linux and Android, in the SIGSEGV handler: the game thread's first write of a
+// page the renderer still reads waits until the render thread is past the frame-end fence, as overlap_guard does on
+// Windows (there the vectored handler may lock). No lock here: the fence count the render thread publishes
+// (g_fence_done_pub), naps of 50 us (nanosleep), clock_gettime; the bookkeeping waits for the next overlap_wait, which
+// then finds the fence passed. The render thread stuck 500 ms (it never is, short of a deadlock): the wait ends and the
+// overlap is off for the rest of the session (g_ovGaveUp, logged at the next frame end), so it can never hang the game
+static std::atomic<bool> g_ovGaveUp{false};
+static std::atomic<uint64_t> g_ovWaitFault{0};
+#ifndef _WIN32
+static void overlap_fault_guard() {
+    const uint64_t id = g_overlapFence.load(std::memory_order_acquire);
+    if (!id || g_ovGaveUp.load(std::memory_order_relaxed)) return;
+    if (ov_thread_id() != g_overlapThread.load(std::memory_order_relaxed)) return;
+    if (g_fence_done_pub.load(std::memory_order_acquire) >= id) return;
+    g_ovWaitFault.fetch_add(1, std::memory_order_relaxed);
+    timespec t0{};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const timespec nap{0, 50'000};
+    while (g_fence_done_pub.load(std::memory_order_acquire) < id) {
+        nanosleep(&nap, nullptr);
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - t0.tv_sec) * 1'000'000'000LL + (now.tv_nsec - t0.tv_nsec) > 500'000'000LL) {
+            g_ovGaveUp.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+#endif
 static bool overlap_on() {
     static const bool on = [] {
         const char* e = getenv("WWHD_GX2_DRAWDONE_OVERLAP");
-        const bool v = e && *e == '1';
-        LOG("[gx2] frame overlap at the frame-end GX2DrawDone: %s", v ? "on (the game goes on while the render thread finishes)"
-                                                                     : "off (WWHD_GX2_DRAWDONE_OVERLAP=1 turns it on)");
-        if (v) wwatch::set_write_guard(overlap_guard);
+        bool v = e && *e == '1';
+        bool byDefault = false;
+#ifdef __ANDROID__
+        // (2026-11-27) on by default on a Quest (not Lepton): a Quest 3S player's log had the game thread waiting for
+        // the render thread 5 to 17 ms a pass at the frame's end, the two threads taking turns (each about 25 ms of work
+        // a frame, frames 38 to 52 ms). Its guard on a write fault: overlap_fault_guard. =0 turns it off
+        if (!e && quest_theater::device() && !quest_theater::steam_frame()) v = byDefault = true;
+#endif
+        LOG("[gx2] frame overlap at the frame-end GX2DrawDone: %s",
+            v ? (byDefault ? "on (a Quest's default: the game goes on while the render thread finishes; "
+                             "WWHD_GX2_DRAWDONE_OVERLAP=0 turns it off)"
+                           : "on (the game goes on while the render thread finishes)")
+              : "off (WWHD_GX2_DRAWDONE_OVERLAP=1 turns it on)");
+        if (v) {
+            wwatch::set_write_guard(overlap_guard);
+#ifndef _WIN32
+            wwatch::set_fault_guard(overlap_fault_guard);
+#endif
+        }
         return v;
     }();
     return on;
@@ -1777,6 +1832,7 @@ uint64_t g_wMarkers = 0, g_wDraws = 0, g_wNotIndexed = 0, g_wPrim = 0, g_wCount 
          g_wBuffer = 0, g_wFetch = 0, g_wArgs = 0, g_wSize = 0, g_wFetchDiffers = 0, g_wFull = 0, g_wEndWrite = 0,
          g_wEndOp = 0;
 uint32 g_wEndReg = 0;  // the last register a write ended a run with
+std::atomic<uint64_t> g_particleStat{0};  // (the game's particles bracketed: particle_bracket, counted on the game's thread)
 // a fetch shader's length in bytes as the renderer reads it (vk::get_fetch_shader: the host's decoded form, the compact
 // form, or SQ_PGM_SIZE_FS); 0 when it cannot be read
 uint32 fetch_shader_bytes(uint32 address) {
@@ -1833,8 +1889,10 @@ void weather_stats() {
     if (frame < g_wFrame0 + 600) return;
     if (g_wFrame0) {
         LOG("[gx2] weather quads per frame: %.1f runs drawn as one draw each (%.1f quads in them), %.1f drawn alone, "
-            "%.1f runs drawn piece by piece (too large, or a restart index); brackets %.1f, draws in them %.1f",
-            g_wRuns / 600.0, g_wPieces / 600.0, g_wSingles / 600.0, g_wFallbacks / 600.0, g_wMarkers / 600.0, g_wDraws / 600.0);
+            "%.1f runs drawn piece by piece (too large, or a restart index); brackets %.1f, draws in them %.1f (the "
+            "game's particles among them: %.1f)",
+            g_wRuns / 600.0, g_wPieces / 600.0, g_wSingles / 600.0, g_wFallbacks / 600.0, g_wMarkers / 600.0, g_wDraws / 600.0,
+            g_particleStat.exchange(0, std::memory_order_relaxed) / 600.0);
         LOG("[gx2]   not joined: shape (op/index type %.1f, primitive %.1f, count %.1f, base vertex %.1f, instances %.1f, "
             "vertex buffer %.1f); after a run's draw: arguments %.1f, buffer size/stride %.1f, fetch shader bytes %.1f, "
             "run full %.1f; runs ended by a write %.1f (last register %04X), by another op %.1f",
@@ -2007,17 +2065,18 @@ static void held_or_draw(Op op, const uint32* p, uint32 n) {
 static inline void held_before(Op op, const uint32* p, uint32 n) {
     if (g_wrun.on) [[unlikely]] {  // (weather quads: only their buffer's and fetch shader's addresses may change)
         switch (op) {
-        case OP_NOP: case OP_DEBUG_CONTEXT: case OP_DRAW: case OP_DRAW_INDEXED: break;  // (a draw: weather_draw decides)
+        case OP_NOP: case OP_DEBUG_CONTEXT: case OP_DRAW_CENSUS: case OP_DRAW: case OP_DRAW_INDEXED: break;  // (a draw: weather_draw decides)
         case OP_SET_REGS: if (!weather_write_continues(p, n)) ++g_wEndWrite, weather_flush(); break;
         default: if (op != OP_WEATHER_QUADS) ++g_wEndOp; weather_flush(); break;
         }
     }
     if (index_run_stats_on()) [[unlikely]]
-        if (op != OP_NOP && op != OP_DEBUG_CONTEXT && op != OP_SET_REGS && op != OP_DRAW && op != OP_DRAW_INDEXED)
+        if (op != OP_NOP && op != OP_DEBUG_CONTEXT && op != OP_SET_REGS && op != OP_DRAW && op != OP_DRAW_INDEXED &&
+            op != OP_DRAW_CENSUS)
             g_statOpBetween = op;
     if (g_irun.on) [[unlikely]] {
         switch (op) {
-        case OP_NOP: case OP_DEBUG_CONTEXT: case OP_DRAW: case OP_DRAW_INDEXED: break;  // (a draw: held_or_draw decides)
+        case OP_NOP: case OP_DEBUG_CONTEXT: case OP_DRAW_CENSUS: case OP_DRAW: case OP_DRAW_INDEXED: break;  // (a draw: held_or_draw decides)
         case OP_SET_REGS:
             if (n && p[0] < kNumRegs && n - 1 <= kNumRegs - p[0] && !memcmp(&g_regs[p[0]], p + 1, (n - 1) * 4)) break;
             index_run_flush();
@@ -2028,12 +2087,12 @@ static inline void held_before(Op op, const uint32* p, uint32 n) {
     if (!g_held.on) [[likely]] {
         // (any other op between a run's draws: no run)
         if (g_last.valid && op != OP_SET_REGS && op != OP_DRAW && op != OP_DRAW_INDEXED && op != OP_NOP &&
-            op != OP_DEBUG_CONTEXT && op != OP_CALL)
+            op != OP_DEBUG_CONTEXT && op != OP_CALL && op != OP_DRAW_CENSUS)
             g_last.valid = false;
         return;
     }
     switch (op) {
-    case OP_NOP: case OP_DEBUG_CONTEXT: case OP_CALL: case OP_DRAW: case OP_DRAW_INDEXED: return;
+    case OP_NOP: case OP_DEBUG_CONTEXT: case OP_CALL: case OP_DRAW_CENSUS: case OP_DRAW: case OP_DRAW_INDEXED: return;
     case OP_SET_REGS:
         if (n && !held_breaks(p[0], p + 1, n - 1)) return;
         if (g_heldStats && n) {
@@ -2215,10 +2274,12 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
         apply_regs(p[0], p + 1, n - 1);
         break;
     case OP_DRAW:
+        draw_census::draw(g_weatherDepth > 0);
         if (vr_hands_draw()) break;
         if (!test_skip_batchable()) held_or_draw(op, p, n);
         break;
     case OP_DRAW_INDEXED:
+        draw_census::draw(g_weatherDepth > 0);
         if (vr_hands_draw()) break;
         if (!test_skip_batchable()) held_or_draw(op, p, n);
         break;
@@ -2279,6 +2340,7 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
         draw_done(lazy_draw_done(), n && p[0]);
         break;
     case OP_SWAP: {
+        draw_census::swap();
         static const bool load = getenv("WWHD_TEST_RENDER_LOAD_MS") != nullptr;
         if (load) test_frame_load("WWHD_TEST_RENDER_LOAD_MS");
         if (n) render::set_frame_aspect(gx2::bitsf(p[0]));  // aspect ratio from the next frame on (aspect.cpp)
@@ -2392,6 +2454,9 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
     case OP_VR_HANDS:
         vr_hands_marker(n ? p[0] : 0);
         break;
+    case OP_DRAW_CENSUS:
+        draw_census::marker(n ? p[0] : 0);
+        break;
     case OP_VR_SKY: {  // (the sky at infinity, stereo::sky_draw) to whichever thread draws the draws around it
         static unsigned depth = 0;
         if (n && p[0]) ++depth;
@@ -2417,6 +2482,7 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
     case OP_FENCE: {
         std::lock_guard<std::mutex> lk(g_q_mutex);
         g_fence_done = std::max<uint64_t>(g_fence_done, p[0]);
+        g_fence_done_pub.store(g_fence_done, std::memory_order_release);
         g_q_done_cv.notify_all();
         break;
     }
@@ -2891,12 +2957,46 @@ static void call_display_list(uint32 list, uint32 size) {
     emit(OP_CALL, {list, size});
     if (s) emit_host(OP_SUBMITTED_UNIFORMS, {});
 }
-HLE(gx2, GX2CallDisplayList) { call_display_list(arg(c, 0), arg(c, 1)); }
-HLE(gx2, GX2DirectCallDisplayList) { call_display_list(arg(c, 0), arg(c, 1)); }
+namespace { void particle_bracket(bool particle); }  // (below, with the draws)
+HLE(gx2, GX2CallDisplayList) { particle_bracket(false); draw_census::guest_draw(true, c->lr, c->r[1]); call_display_list(arg(c, 0), arg(c, 1)); }
+HLE(gx2, GX2DirectCallDisplayList) { particle_bracket(false); draw_census::guest_draw(true, c->lr, c->r[1]); call_display_list(arg(c, 0), arg(c, 1)); }
 
 // ---------------------------------------------------------------- draws
-HLE(gx2, GX2DrawEx) { mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW, {arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)}); }
-HLE(gx2, GX2DrawIndexedEx) { mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5)}); }
+// (2026-11-25, the owner: "fix 1", the draws per frame at sea) the game's particles (JParticle, its draw helper at
+// 02825284: one GX2DrawIndexedEx of 4 indices a particle, its own vertex buffer and fetch shader set before it,
+// 900 to 1,100 draws a frame at sea, a census by caller) bracketed as the weather's quads are (OP_WEATHER_QUADS):
+// open at a particle's draw, closed at the next draw or display list call from elsewhere and at the swap. Between
+// them the weather runs join consecutive quads whose only changes are that buffer's and fetch shader's addresses and
+// draw them as one; any other change draws what was joined and starts again (gx2_core's weather_draw, unchanged).
+// WWHD_VK_PARTICLE_QUADS=0 turns it off
+namespace {
+bool particle_quads_on() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_VK_PARTICLE_QUADS");
+        const bool v = render::vulkan() && !(e && *e == '0');
+        LOG("[gx2] particle quads: %s", v ? "bracketed as the weather's (joined where only their vertex buffers differ; "
+                                            "WWHD_VK_PARTICLE_QUADS=0 turns it off)" : "off");
+        return v;
+    }();
+    return on;
+}
+thread_local bool t_particleOpen = false;
+bool particle_caller(uint32_t lr) { return lr == 0x02825328u || lr == 0x028253B0u; }
+// (before a draw or display list call the game makes) the bracket opened for a particle's, closed for another's
+void particle_bracket(bool particle) {
+    if (particle) {
+        if (!particle_quads_on()) return;
+        g_particleStat.fetch_add(1, std::memory_order_relaxed);
+        if (!t_particleOpen) emit(OP_WEATHER_QUADS, {1u}), t_particleOpen = true;
+    } else if (t_particleOpen) {
+        emit(OP_WEATHER_QUADS, {0u});
+        t_particleOpen = false;
+    }
+}
+}  // namespace
+void particle_quads_close() { particle_bracket(false); }
+HLE(gx2, GX2DrawEx) { particle_bracket(false); draw_census::guest_draw(false, c->lr, c->r[1]); mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW, {arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)}); }
+HLE(gx2, GX2DrawIndexedEx) { particle_bracket(particle_caller(c->lr)); draw_census::guest_draw(false, c->lr, c->r[1]); mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5)}); }
 
 // ---------------------------------------------------------------- clears and copies
 static float farg(Cpu* c, int i) { return (float)c->f[1 + i].ps0; }
@@ -2998,9 +3098,15 @@ HLE(gx2, GX2DrawDone) {
     // fence still pending: at most one frame ahead)
     if (overlap_on()) {
         overlap_wait(1);
+        const bool gaveUp = g_ovGaveUp.load(std::memory_order_relaxed);
+        static bool gaveUpLogged = false;
+        if (gaveUp && !gaveUpLogged) {
+            gaveUpLogged = true;
+            LOG("[gx2] frame overlap: off for this session (a write waited 500 ms for the render thread at a fault)");
+        }
         // (its return address: the trace's "DrawDone from 0274C908"; through the build map, GC, so a European game's
         // address matches too)
-        if (!skipped && c->lr == GC(0x0274C908)) {
+        if (!gaveUp && !skipped && c->lr == GC(0x0274C908)) {
             g_overlapThread = ov_thread_id();
             uint64_t id;
             {
@@ -3015,11 +3121,12 @@ HLE(gx2, GX2DrawDone) {
             static auto since = std::chrono::steady_clock::now();
             if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) {
                 const uint64_t e = g_ovEarly.exchange(0), wh = g_ovWaitHint.exchange(0), wd = g_ovWaitDone.exchange(0),
-                               ns = g_ovWaitNs.exchange(0), pa = g_ovPassed.exchange(0);
+                               ns = g_ovWaitNs.exchange(0), pa = g_ovPassed.exchange(0), wf = g_ovWaitFault.exchange(0);
                 LOG("[gx2] frame overlap (10 s): %llu frame-end waits returned at once; the render thread was through "
                     "before the game needed it %llu times; the game waited %llu times at a write of renderer data and %llu "
-                    "at the next frame end, %.2f ms each on average", (unsigned long long)e, (unsigned long long)pa,
-                    (unsigned long long)wh, (unsigned long long)wd, (wh + wd) ? double(ns) / 1e6 / double(wh + wd) : 0.0);
+                    "at the next frame end, %.2f ms each on average; %llu waits in a write fault (Linux, Android)",
+                    (unsigned long long)e, (unsigned long long)pa, (unsigned long long)wh, (unsigned long long)wd,
+                    (wh + wd) ? double(ns) / 1e6 / double(wh + wd) : 0.0, (unsigned long long)wf);
                 since = std::chrono::steady_clock::now();
             }
             return;
@@ -3135,6 +3242,8 @@ static void wait_for_prepared_shaders() {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
 }
 HLE(gx2, GX2SwapScanBuffers) {
+    particle_bracket(false);
+    draw_census::guest_swap();
     if (shaderprep::active.load(std::memory_order_acquire)) wait_for_prepared_shaders();
     drawdone_trace::on_swap();
     const uint64_t watchSwap = g_watch_swaps.fetch_add(1, std::memory_order_relaxed) + 1;

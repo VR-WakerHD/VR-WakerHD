@@ -706,6 +706,8 @@ public class SetupActivity extends Activity {
                 } else if (step.equals("shaders")) phase(SetupPresentation.READING_SHADERS, getString(R.string.setup_leave_detail),
                     event.has("fraction") ? (int)(1000 * event.optDouble("fraction")) : -1);
                 else if (step.equals("translate")) phase(getString(R.string.setup_translating), getString(R.string.setup_leave_detail), -1);
+                else if (step.equals("link") && event.optString("state").equals("optimizing"))
+                    phase(SetupPresentation.OPTIMIZING, SetupPresentation.OPTIMIZING_DETAIL, -1);
                 else if (step.equals("link") || step.equals("activate")) phase(getString(R.string.setup_finishing), null, -1);
                 else phase(getString(R.string.setup_extracting), getString(R.string.setup_leave_detail), -1);
                 return;

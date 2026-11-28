@@ -26,6 +26,9 @@
 #include "draw_threads.h"
 
 namespace gfxvk::draw_threads {
+// (vr_vulkan.cpp, a VR session: Session::declare_worker_thread) called on each drawing thread before each batch of
+// its jobs; null outside VR
+inline void (*g_declare_worker)() = nullptr;
 
 // (namespace-scope constants and flags, not function statics: tested by every lock, many a draw)
 inline const bool kLockAlways = [] { const char* e = std::getenv("WWHD_VK_LOCK_ALWAYS"); return e && !std::strcmp(e, "1"); }();

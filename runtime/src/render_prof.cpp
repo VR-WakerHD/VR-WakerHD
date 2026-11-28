@@ -122,19 +122,57 @@ std::string report;
 
 namespace {
 std::atomic<uint64_t> threadPhaseNs[kDrawPhases]{}, threadPhaseDraws{0};
+std::atomic<uint64_t> renderLightNs[kDrawPhases]{}, renderLightDraws{0};
+PER_THREAD(bool, g_light_counted, false)  // (this thread's timed draw counted in g_light_sampling)
+}
+bool light() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_DRAW_COST");
+        const bool v = !(e && *e == '0');
+        LOG("[prof] draw cost: %s", v ? "one draw in 256 timed by phase on each drawing thread and the render thread (the "
+                                        "scene thread's 10 s log; WWHD_DRAW_COST=0 turns it off)"
+                                      : "off (WWHD_DRAW_COST=0)");
+        return v;
+    }();
+    return on;
 }
 void begin_thread_draw() {
     g_draw_sampled() = true;
+    if (!g_on.load(std::memory_order_relaxed)) g_light_sampling.fetch_add(1, std::memory_order_relaxed), g_light_counted() = true;
     g_mark() = now_ns();
     threadPhaseDraws.fetch_add(1, std::memory_order_relaxed);
 }
-void end_thread_draw() { g_draw_sampled() = false; }
+void end_thread_draw() {
+    g_draw_sampled() = false;
+    if (g_light_counted()) g_light_sampling.fetch_sub(1, std::memory_order_relaxed), g_light_counted() = false;
+}
+void begin_render_light_draw() {
+    g_draw_sampled() = true;
+    g_light_render() = true;
+    g_light_sampling.fetch_add(1, std::memory_order_relaxed);
+    g_mark() = now_ns();
+    renderLightDraws.fetch_add(1, std::memory_order_relaxed);
+}
+void end_render_light_draw() {
+    g_draw_sampled() = false;
+    g_light_render() = false;
+    g_light_sampling.fetch_sub(1, std::memory_order_relaxed);
+}
+uint64_t render_light_phases(uint64_t* ns) {
+    for (int p = 0; p < kDrawPhases; p++) ns[p] = renderLightNs[p].exchange(0, std::memory_order_relaxed);
+    return renderLightDraws.exchange(0, std::memory_order_relaxed);
+}
 uint64_t thread_phases(uint64_t* ns) {
     for (int p = 0; p < kDrawPhases; p++) ns[p] = threadPhaseNs[p].exchange(0, std::memory_order_relaxed);
     return threadPhaseDraws.exchange(0, std::memory_order_relaxed);
 }
 void mark_slow(Phase p) {
     uint64_t t = now_ns();
+    if (g_light_render()) {
+        renderLightNs[p].fetch_add(t - g_mark(), std::memory_order_relaxed);
+        g_mark() = t;
+        return;
+    }
     if (g_phase_thread()) {
         threadPhaseNs[p].fetch_add(t - g_mark(), std::memory_order_relaxed);
         g_mark() = t;

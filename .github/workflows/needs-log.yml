@@ -1,0 +1,68 @@
+# Asks for the log when a bug is reported without one. Bug report requires the log field, but a bug can still come in
+# through Feature request (no log field). When an issue is opened, or labeled "bug", and its text has no attached file
+# (a GitHub attachment link) and no log text, this comments with where wwhd.log is and labels it "needs-log".
+# Editing the issue to add the log, or the author commenting with an attachment, removes the label.
+name: needs-log
+on:
+  issues:
+    types: [opened, edited, labeled]
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+jobs:
+  check:
+    if: ${{ !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for a log
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          # A log counts when attached (user-attachments / .log / .zip / .txt link) or pasted ("[vr]" / "wwhd" log lines).
+          has_log() { grep -qiE 'github\.com/user-attachments/|\.log\b|\.zip\b|\.txt\b|\[vr[] ]|\[wwhd' ; }
+          labels=$(gh issue view "$ISSUE" --repo "$REPO" --json labels -q '.labels[].name')
+          if [ "$EVENT" = issue_comment ]; then
+            # Only the author's comment can supply the log; only matters while the label is on.
+            [ "$COMMENTER" = "$AUTHOR" ] || exit 0
+            grep -qx needs-log <<<"$labels" || exit 0
+            if gh api "repos/$REPO/issues/comments/${{ github.event.comment.id }}" -q .body | has_log; then
+              gh issue edit "$ISSUE" --repo "$REPO" --remove-label needs-log
+            fi
+            exit 0
+          fi
+          body=$(gh issue view "$ISSUE" --repo "$REPO" --json body -q .body)
+          # Feature requests that really are ideas are left alone; anything labeled bug, or any issue whose text
+          # reads like a problem, is checked.
+          is_bug=0
+          grep -qx bug <<<"$labels" && is_bug=1
+          if grep -qiE '\b(bug|crash|crashes|crashed|broken|freez|stutter|lag|slow|desync|out of sync|not working|doesn.t work|black screen|error|glitch)' <<<"$body"; then is_bug=1; fi
+          [ "$is_bug" = 1 ] || exit 0
+          if has_log <<<"$body"; then
+            grep -qx needs-log <<<"$labels" && gh issue edit "$ISSUE" --repo "$REPO" --remove-label needs-log
+            exit 0
+          fi
+          grep -qx needs-log <<<"$labels" && exit 0   # already asked
+          gh label create needs-log --repo "$REPO" --color fbca04 \
+            --description "Waiting for the reporter's log file" 2>/dev/null || true
+          gh issue edit "$ISSUE" --repo "$REPO" --add-label needs-log
+          gh issue comment "$ISSUE" --repo "$REPO" --body-file - <<'EOF'
+          Thanks for the report! This looks like a bug, and **bugs can't be looked at without your log file**.
+          Please drag your `wwhd.log` into a comment here (and `wwhd-previous.log` from the same folder if you started the game again after the problem):
+
+          | Where you play | Your log file |
+          |---|---|
+          | **Quest 3 / 3S** (APK) | `/sdcard/Android/data/org.wwhdrecomp.wwhd/files/captures/wwhd.log` (or **Share log** on the app's setup screen) |
+          | **Linux / SteamOS / Steam Frame** (AppImage) | `~/.local/share/wwhd/captures/wwhd.log` |
+          | **Windows** (release zip) | `data\captures\wwhd.log` inside the folder you unzipped |
+          | Windows, an older install | `%LOCALAPPDATA%\WWHD\captures\wwhd.log` |
+
+          Next time, please use the **Bug report** form: it shows where the log is and asks for it.
+          EOF

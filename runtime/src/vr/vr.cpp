@@ -57,11 +57,29 @@ Config config() {
 
 namespace {
 std::atomic<int> g_desktopView{0};  // vr.desktopView, and bit 8 vr.desktopViewFill (publish_desktop_view)
+bool g_desktopViewLogged = false;
 void publish_desktop_view(const Config& c) {
     const int view = c.desktopView >= 0 && c.desktopView <= 5 ? c.desktopView : 0;
-    g_desktopView.store(view | (c.desktopViewFill ? 8 : 0), std::memory_order_relaxed);
+    const int v = view | (c.desktopViewFill ? 8 : 0);
+    // (2026-11-21, a player: the desktop window black in VR) the choice logged as it is set and when it changes: with
+    // "off" (the launcher's VR View (desktop window): Off) the window is black by design
+    if (g_desktopView.exchange(v, std::memory_order_relaxed) != v || !g_desktopViewLogged) {
+        static const char* const kNames[] = {"the left eye", "the right eye", "both eyes side by side",
+                                             "off (the window black)", "both, left dominant", "both, right dominant"};
+        LOG("[vr] desktop window's VR View (vr.desktopView): %s%s", kNames[view],
+            c.desktopViewFill && view != 3 ? ", filling the window" : "");
+        g_desktopViewLogged = true;
+    }
+}
+// vr.sunShadows for the renderer, read at every sun atlas draw without the settings' lock (config() copies them all)
+std::atomic<int> g_sunShadows{-1};  // -1: not published yet (drawn)
+void publish_sun_shadows(const Config& c) {
+    const int v = c.sunShadows ? 1 : 0;
+    if (g_sunShadows.exchange(v, std::memory_order_relaxed) != v)  // (logged as it is set and when it changes)
+        LOG("[vr] shadow map (vr.sunShadows): %s", v ? "drawn" : "not drawn (Disable shadow map): no sun shadows");
 }
 }  // namespace
+bool sun_shadows() { return g_sunShadows.load(std::memory_order_relaxed) != 0; }
 int desktop_view(bool& fill) {
     const int v = g_desktopView.load(std::memory_order_relaxed);
     fill = (v & 8) != 0;
@@ -168,6 +186,7 @@ void set_config(const Config& c) {
         g_config = v;
     }
     publish_desktop_view(v);
+    publish_sun_shadows(v);
     for (const auto& [k, value] : to_kv(v)) hostui::set(k.c_str(), value);
 }
 
@@ -194,6 +213,7 @@ void load_settings() {
             LOG("[vr] settings format %d: the sword hand's trigger no longer presses A (it opens the item wheel)", format);
     }
     publish_desktop_view(c);
+    publish_sun_shadows(c);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_config = c;
     g_bindings = b;
@@ -293,6 +313,7 @@ std::atomic<bool> g_appBackground{false}, g_xrUnfocused{false};
 // 3S log: the session stayed visible, never focused, from the start; the game was held at its first frame for the whole
 // run, a black screen (before the pause, such a start played). The app sent to the background holds it always
 std::atomic<bool> g_xrFocusedOnce{false};
+std::atomic<bool> g_xrStopped{false};  // (set_xr_session_stopped)
 void note_away(const char* what, bool on) {
 #if defined(__ANDROID__) || defined(WWHD_STEAM_FRAME_NATIVE) || (defined(__linux__) && defined(__aarch64__))
     LOG("[vr] headset %s: %s (%s)", on ? "away" : "back", what,
@@ -317,10 +338,18 @@ void set_xr_unfocused(bool on) {
         note_away(on ? "the session lost focus" : "the session has focus", on);
 }
 void set_xr_session_idle() { g_xrFocusedOnce.store(false, std::memory_order_relaxed); }
+void set_xr_session_stopped(bool on) { g_xrStopped.store(on, std::memory_order_relaxed); }
+bool app_background() {
+#ifdef __ANDROID__
+    return g_appBackground.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
 bool headset_away() {
 #if defined(__ANDROID__) || defined(WWHD_STEAM_FRAME_NATIVE) || (defined(__linux__) && defined(__aarch64__))
     // (Steam Frame - Native, 2026-11-08: the session's focus only; the app's background is Android's)
-    return g_appBackground.load(std::memory_order_relaxed) ||
+    return g_appBackground.load(std::memory_order_relaxed) || g_xrStopped.load(std::memory_order_relaxed) ||
            (g_xrUnfocused.load(std::memory_order_relaxed) && g_xrFocusedOnce.load(std::memory_order_relaxed));
 #else
     return false;

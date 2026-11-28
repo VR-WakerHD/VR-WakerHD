@@ -296,3 +296,21 @@ frame exactly three refreshes, the same time on show as the next.
 - Head turns stay smooth at 90 Hz: the compositor turns each frame to the head's latest pose at every refresh.
 - Below 30 fps frames still fall unevenly; the GPU savings (foveation, draw distance, the GPU's clock level,
   docs/VR_PERFORMANCE.md) and the Headset resolution are what bring it up to 30.
+
+## Quest defaults: 72 Hz, Capped 36 FPS with frame synthesis (2026-11-23, settings format 31)
+
+Asked for: "make the quest 3 default 72hz and 36 fps and make sure frame synth works for it." On a Quest
+(`quest_headset()`): `default_refresh_rate()` is 72 (`kQuestRefreshRate`) and `vr.frameRate` is Half (Capped 36 FPS).
+Frame synthesis stays Auto there (format 28), so the runtime makes the frame between two of the game's.
+
+**Why synthesis works at it (from the code, `vr_vulkan.cpp` frame begin):** synthesis is held only at Capped 30 on a
+refresh rate that 30 divides (90, 120 Hz), or in Auto Mode while the game runs under half the refresh rate. At Capped 36
+on 72 Hz neither applies. While frames carry motion vectors, the game is paced at half the refresh rate (36) and the
+runtime fills every other refresh (72 shown).
+
+Format 31 moves a Quest's saved format-21 defaults (90 Hz, Capped 30) to the new ones once; a rate or frame rate chosen
+otherwise stays. Other headsets are unchanged.
+
+**Not known until a Quest run:** this build has not been run on a Quest. The 2026-11-11 notes above found 72 Hz with 36
+fps judders when a Quest 3 draws 20 to 25 fps, frames held three and four refreshes in turn. With synthesis the runtime
+fills between frames, but only at half the refresh rate: under 36 fps the gaps are uneven again.
