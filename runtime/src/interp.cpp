@@ -50,7 +50,9 @@ namespace interp {class NativeResumeBoundaryIssuer {public:static void after_ser
 #include "framegen.h"
 #include "interp_camera.h"
 #include "interp_fade.h"
+#include "interp_hold.h"
 #include "interp_joints.h"
+#include "interp_keep.h"
 #include "interp_nodraw.h"
 #include "interp_pacing.h"
 #include "aspect.h"
@@ -66,6 +68,8 @@ namespace interp {class NativeResumeBoundaryIssuer {public:static void after_ser
 #include "gx2/gx2_cmd.h"
 #include "write_watch.h"
 #include "gfx/renderer.h"
+#include "mods/link_appearance.h"
+#include "mods/link_masks.h"
 #ifdef WWHD_VR
 #include "vr/vr_game.h"
 #include "vr/vr.h"
@@ -76,6 +80,7 @@ extern "C" {
 void f_025F172C_orig(Cpu* c);  // main loop body
 void f_0203593C_orig(Cpu* c);  // per-frame function (HD systems around the loop body)
 void f_020315CC_orig(Cpu* c);  // audio frame callback (JAIZelBasic::gframeProcess)
+void f_0202FA3C_orig(Cpu* c);  // HD sound player update (updateSoundPlayer)
 void f_02032FE8_orig(Cpu* c);
 void f_020357CC_orig(Cpu* c);
 void f_025EE048_orig(Cpu* c);
@@ -114,7 +119,7 @@ void f_027F5018_orig(Cpu* c);  // J3DModel UBO update
 
 }
 
-namespace test_aids { void logic_step(uint64_t step); }
+namespace test_aids { void logic_step(uint64_t step); uint64_t origin_step(); }
 
 namespace interp {
 
@@ -164,8 +169,40 @@ static std::atomic<bool> g_vr_runtime_slow{false};   // (set_vr_runtime_slow)
 // held back (steady clock ns; 0: none)
 static int64_t g_vr_miss_window = 0;
 static int g_vr_misses = 0;
+// (2026-12-03, a Windows player's log, RTX 4090, PS VR2 through SteamVR, Capped 90) Capped's even half began on 3 late
+// frames within one second: brief stalls (2 to 12 late frames in 10 s at 90, under 1.5 % of frames, each reaching
+// xrWaitFrame after its slot had opened) sent the game to 45 fps for 5, 10, 20, 40, then 60 s at a time, most of the
+// session, while at 45 that PC had no late frame at all. Now the even half needs the full rate not held over a stretch:
+// kHalfMisses late frames within kHalfWindow (10 % of the frames late for 3 s at 90 Hz). The times of the last ones
+constexpr int kHalfMisses = 27;
+constexpr int64_t kHalfWindow = 3'000'000'000LL;
+static int64_t g_capped_miss_at[kHalfMisses] = {};
+static int g_capped_miss_next = 0;
 static std::atomic<int64_t> g_vr_miss_hold_until{0};
-static std::atomic<uint64_t> g_vr_miss_total{0};  // (every miss noted: Auto Mode's share, auto_rate_after_step)
+static std::atomic<uint64_t> g_vr_miss_total{0};  // (every miss noted: the log)
+// (2026-12-04, the owner's log: Auto went from 90 to 45 fps after a hitch whose late frames were of no normal play, 15 of
+// them a shader made or a load, and judged its 3 s window at 69 %; Capped had left such misses out since 2026-12-02, Auto
+// had not) the misses of normal play only: Auto Mode's share (auto_rate_after_step); and when the last of no normal play
+// was, so the steps around it are not judged either (their in-between frames were held back by the same hitch)
+static std::atomic<uint64_t> g_vr_miss_play{0};
+static std::atomic<int64_t> g_vr_noplay_miss_at{0};
+// (2026-12-01, the owner's audit: a PS VR2 player at Capped 90 judged at 61-64 fps, 2.1-2.2 frames a step all along)
+// Capped at the full rate, misses that repeat no longer hold one in-between frame back (2 frames a step: 60 fps on a
+// 90 Hz headset, a frame shown for 1 refresh and the next for 2, uneven by construction; and the hold's last step left
+// misses of its own, so it began again at once). The game goes to an even half instead (45 at 90 Hz, every frame 2
+// refreshes, the refreshes filled as at Capped 45) for a while, then tries the full rate again: 5 s, doubled each time
+// it has to come back within 30 s of the last try, up to 60 s. WWHD_VR_CAPPED_FALLBACK=0: the hold as before
+static std::atomic<int64_t> g_capped_half_until{0};   // steady clock ns: at half until then (0: not)
+static std::atomic<int64_t> g_capped_half_ended{0};   // when the last stay at half ended (game thread)
+static std::atomic<int64_t> g_capped_half_stay{0};    // its length (ns)
+static std::atomic<uint64_t> g_capped_half_times{0};  // stays this session (the log)
+static bool capped_fallback_on() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_VR_CAPPED_FALLBACK");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
 // (tests) WWHD_INTERP_VR_HZ=90: a headset's rate without one (desktop stereo runs at the headset's frame schedule: 3
 // frames a step at 90 Hz); a VR session sets its headset's rate over it
 static std::atomic<int> g_vr_hz{[] { const char* e = getenv("WWHD_INTERP_VR_HZ"); return e ? std::max(0, atoi(e)) : 0; }()};
@@ -227,15 +264,59 @@ void set_vr_runtime_slow(bool on) {
                                                      "whatever the game draws)"
                                                   : "judged again (the runtime's slow state ended; settling first)");
 }
-void note_vr_missed_refresh() {
+void note_vr_missed_refresh(bool fallback) {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
     // (during a hold the planner itself draws fewer frames than the refreshes, which show as late too: not counted, so
     // the hold ends after its second and the full rate is tried again)
     g_vr_miss_total.fetch_add(1, std::memory_order_relaxed);
+    if (fallback) g_vr_miss_play.fetch_add(1, std::memory_order_relaxed);
+    else g_vr_noplay_miss_at.store(now, std::memory_order_relaxed);
+    // (2026-12-04, the owner: "i tried capped 90 it dropped", "remove you 90 fps fall back its horrible") Capped at the
+    // full rate stays at it: a late frame is only late (the headset shows the last frame again for that refresh). The
+    // owner's 16:13 log: every drop in Capped 90 began when its even half began ("27 frames a refresh late within 3 s ...
+    // an even half the rate for 5 s", then 10 and 20 s), after 10 s windows with 0 to 16 late frames, and the half rate
+    // drew 52 to 64 frames a second unevenly (its hands layer and their own eye images turned on with it); the hold it
+    // replaced (one in-between frame held back for 1 s: 60 fps, uneven) is not used either. Auto decides its rate itself
+    if (!g_auto_on && g_vr_mode_next.load(std::memory_order_relaxed) == pacing::kVrFull) return;
     if (now < g_vr_miss_hold_until.load(std::memory_order_relaxed)) return;
+    if (now < g_capped_half_until.load(std::memory_order_relaxed)) return;  // (at half already: capped_fallback_on)
+    // (2026-12-02, a PS VR2 player's logs: every stay at half began with a shader made, a save state loaded, the menu or
+    // an event starting, 5 s doubling to 20 s, so the rate kept changing between 90 and 45 in play that held 90) those
+    // misses are not the work's: at Capped (full rate) they start neither the even half nor the hold
+    if (!fallback && capped_fallback_on() && g_vr_mode_next.load(std::memory_order_relaxed) == pacing::kVrFull) return;
     if (now - g_vr_miss_window > 1'000'000'000) g_vr_miss_window = now, g_vr_misses = 0;
-    if (++g_vr_misses >= 3) {
+    ++g_vr_misses;
+    // (Capped at the full rate: the even half only when kHalfMisses fell within kHalfWindow: the oldest of the last
+    // kHalfMisses no older than the window)
+    bool sustained = false;
+    if (capped_fallback_on() && g_vr_mode_next.load(std::memory_order_relaxed) == pacing::kVrFull) {
+        g_capped_miss_at[g_capped_miss_next] = now;
+        g_capped_miss_next = (g_capped_miss_next + 1) % kHalfMisses;
+        const int64_t oldest = g_capped_miss_at[g_capped_miss_next];  // (the slot written kHalfMisses misses ago)
+        sustained = oldest && now - oldest <= kHalfWindow;
+        if (!sustained) {
+            if (g_vr_misses >= 3) g_vr_misses = 0;  // (a burst: not the even half, and no hold at Capped either)
+            return;
+        }
+    }
+    if (sustained) {
+        g_vr_misses = 0;
+        for (auto& t : g_capped_miss_at) t = 0;
+        const int64_t ended = g_capped_half_ended.load(std::memory_order_relaxed);
+        const int64_t last = g_capped_half_stay.load(std::memory_order_relaxed);
+        const int64_t stay = ended && now - ended < 30'000'000'000LL && last > 0 ? std::min<int64_t>(2 * last, 60'000'000'000LL)
+                                                                                : 5'000'000'000LL;
+        g_capped_half_stay.store(stay, std::memory_order_relaxed);
+        g_capped_half_until.store(now + stay, std::memory_order_relaxed);
+        g_capped_half_times.fetch_add(1, std::memory_order_relaxed);
+        static int logged = 0;
+        if (logged++ < 30)
+            LOG("[interp] VR: %d frames a refresh late within %.0f s at Capped (full rate): an even half the rate for %.0f s, "
+                "then the full rate again", kHalfMisses, double(kHalfWindow) / 1e9, double(stay) / 1e9);
+        return;
+    }
+    if (g_vr_misses >= 3) {
         static int logged = 0;
         if (logged++ < 20) LOG("[interp] VR: 3 frames a refresh late within a second: one in-between frame held back for 1 s");
         g_vr_miss_hold_until.store(now + 1'000'000'000, std::memory_order_relaxed);
@@ -243,6 +324,13 @@ void note_vr_missed_refresh() {
     }
 }
 uint64_t vr_missed_refreshes() { return g_vr_miss_total.load(std::memory_order_relaxed); }
+bool vr_capped_half() {
+    if (g_vr_mode_next.load(std::memory_order_relaxed) != pacing::kVrFull) return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now < g_capped_half_until.load(std::memory_order_relaxed);
+}
+uint64_t vr_capped_half_times() { return g_capped_half_times.load(std::memory_order_relaxed); }
 // (planner) one in-between frame held back while misses repeat (note_vr_missed_refresh)
 static int vr_miss_capped(int n) {
     // (Auto Mode decides the rate itself, from the misses: auto_rate_after_step)
@@ -321,6 +409,21 @@ static void apply_vr_frame_mode() {
         g_auto.streamOptimal = streamOptimal;
     }
     if (g_auto_on) mode = g_auto.half ? pacing::kVrHalf : pacing::kVrFull;
+    // (capped_fallback_on) Capped at the full rate, at an even half while its misses repeat
+    {
+        static bool wasHalf = false;
+        const bool half = !g_auto_on && mode == pacing::kVrFull && vr_capped_half();
+        if (half != wasHalf) {
+            wasHalf = half;
+            if (!half) {
+                g_capped_half_ended.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                                          std::memory_order_relaxed);
+                g_capped_half_until.store(0, std::memory_order_relaxed);  // (Auto or another mode picked meanwhile too)
+            }
+        }
+        if (half) mode = pacing::kVrHalf;
+    }
     if (g_vr_mode.exchange(mode) != mode || g_auto_on != wasAuto) {
         char why[160] = "";
         if (g_auto_on && mode == pacing::kVrHalf && g_auto.lastShare >= 0)
@@ -1068,6 +1171,10 @@ void model_calc_before(uint32_t model) {
     g_model_kept.push_back({mtx, std::vector<uint32_t>(12 * n)});
     memcpy(g_model_kept.back().words.data(), ppc_ptr(mtx), 48 * n);
 }
+// The draws' GPU buffer selectors (interp_keep.h, issue #446): the put-back leaves them as the last
+// draw left them.
+DrawSideWords g_draw_side;
+void keep_draw_side(uint32_t ea) { g_draw_side.add(ea); }
 void actor_keep(uint32_t actor) {
     for (const auto& k : g_actor_kept)
         if (k.actor == actor) return;
@@ -1105,8 +1212,8 @@ void actors_put_back() {
         // into use. No draw writes them: left alone. debug: WWHD_INTERP_KEEP_PROCESS_TAGS=0 puts them
         // back too, as before)
         static const bool tags_too = getenv("WWHD_INTERP_KEEP_PROCESS_TAGS") && !atoi(getenv("WWHD_INTERP_KEEP_PROCESS_TAGS"));
-        for (uint32_t i = tags_too ? 0 : kProcessTags / 4; i < n; i++)
-            if (cur[i] != it->words[i] && std::find(keep.begin(), keep.end(), i) == keep.end()) cur[i] = it->words[i];
+        g_draw_side.indices_in(actor, n, keep);  // (the draws' GPU buffer selectors: as the last draw left them)
+        put_back_words(cur, it->words.data(), n, tags_too ? 0 : kProcessTags / 4, keep);
     }
     g_actor_kept.clear();
     for (auto it = g_model_kept.rbegin(); it != g_model_kept.rend(); ++it)
@@ -1394,6 +1501,7 @@ struct ModelPrev {
     uint64_t pass = 0;  // hold pass it was recorded on
     std::vector<uint32_t> w;  // raw guest words, 12 per matrix
     std::vector<uint8_t> stale;  // per joint: hidden and not updated on that record pass (interp_joints.h)
+    std::vector<float> turn;     // (looping spins only, loop_spin_model) per joint: its turn from the step before, axis * radians
 };
 std::unordered_map<uint32_t, ModelPrev> g_models;
 // 40 fps blended record pass: the records it replaced, which its blends use (cleared every pass)
@@ -1420,6 +1528,74 @@ std::mutex g_ubo_mu;
 std::unordered_map<uint32_t, uint32_t> g_ubo_done;
 
 float wf(uint32_t w) { return u32_as_f32(__builtin_bswap32(w)); }
+// ---- (2026-12-02, a PS VR2 player's video: the Earth Temple's sun emblems' rays "jumping, resetting their spin
+// cycle") daObjSwLight (d_a_obj_swlight.cpp) spins its 8 rays, 45 degrees apart, with a looping joint animation. At
+// the loop the joints turn back to the loop's start, the same picture to the eye, and the in-between frames blended
+// that turn the short way: the rays swung back for a step. The emblem's draw (02395ED4, wrapped through the
+// dispatch table: install_loop_spin_wrap) names its model; on that model's in-between frames a joint whose turn
+// reverses and is over 1.5 times its turn the step before (at least half a degree) is turned on forward from the
+// last step by that step's turn instead (its position blended). Any model's joints that turn in place are checked the
+// same way (the giant sun heads), the turn back at least 8 degrees. WWHD_INTERP_LOOP_SPIN=0: blended as before
+std::unordered_map<uint32_t, uint64_t> g_loopSpinModels;  // model -> the record pass its draw was last seen on
+PpcFunc g_swlightDrawOrig = nullptr;
+struct { uint64_t steps = 0, resets = 0; float maxDeg = 0; } g_spin;
+bool loop_spin_model(uint32_t model) { return !g_loopSpinModels.empty() && g_loopSpinModels.count(model); }
+// the turn from world matrix a to b (guest words, 3x4), as axis * radians (false: a degenerate matrix)
+bool joint_turn(const uint32_t* pa, const uint32_t* pb, float out[3]) {
+    float A[3][3], B[3][3];
+    for (int j = 0; j < 3; ++j) {
+        float sa = 0, sb = 0;
+        for (int i = 0; i < 3; ++i) {
+            A[i][j] = wf(pa[4 * i + j]), B[i][j] = wf(pb[4 * i + j]);
+            sa += A[i][j] * A[i][j], sb += B[i][j] * B[i][j];
+        }
+        if (!(sa > 1e-12f) || !(sb > 1e-12f)) return false;
+        sa = 1.0f / std::sqrt(sa), sb = 1.0f / std::sqrt(sb);
+        for (int i = 0; i < 3; ++i) A[i][j] *= sa, B[i][j] *= sb;
+    }
+    float D[3][3];  // B * A^T
+    for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k) D[i][k] = B[i][0] * A[k][0] + B[i][1] * A[k][1] + B[i][2] * A[k][2];
+    const float c = std::clamp((D[0][0] + D[1][1] + D[2][2] - 1.0f) * 0.5f, -1.0f, 1.0f);
+    const float ang = std::acos(c), s = std::sin(ang);
+    if (!(ang > 1e-5f) || !(s > 1e-4f)) return out[0] = out[1] = out[2] = 0, true;
+    const float k = ang / (2.0f * s);
+    out[0] = (D[2][1] - D[1][2]) * k, out[1] = (D[0][2] - D[2][0]) * k, out[2] = (D[1][0] - D[0][1]) * k;
+    return true;
+}
+// joint matrix a turned on by `turn * t` (world space, about its own position), position blended to b: guest words out
+void turn_on(const uint32_t* pa, const uint32_t* pb, const float turn[3], float t, uint32_t* po) {
+    const float ang = std::sqrt(turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2]) * t;
+    float R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    if (ang > 1e-6f) {
+        const float inv = t / ang, x = turn[0] * inv, y = turn[1] * inv, z = turn[2] * inv;
+        const float c = std::cos(ang), s = std::sin(ang), C = 1 - c;
+        const float r[3][3] = {{c + x * x * C, x * y * C - z * s, x * z * C + y * s},
+                               {y * x * C + z * s, c + y * y * C, y * z * C - x * s},
+                               {z * x * C - y * s, z * y * C + x * s, c + z * z * C}};
+        std::memcpy(R, r, sizeof R);
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const float v = R[i][0] * wf(pa[j]) + R[i][1] * wf(pa[4 + j]) + R[i][2] * wf(pa[8 + j]);
+            po[4 * i + j] = __builtin_bswap32(f32_as_u32(v));
+        }
+        const float a = wf(pa[4 * i + 3]), b = wf(pb[4 * i + 3]);
+        po[4 * i + 3] = __builtin_bswap32(f32_as_u32(a + (b - a) * t));
+    }
+}
+bool loop_spin_on() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_INTERP_LOOP_SPIN");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+void swlight_draw(Cpu* c) {
+    const uint32_t model = ld32(c->r[3] + 0x3B4);  // daObjSwlight::Act_c::m298 (the emblem's J3DModel)
+    if (model) g_loopSpinModels[model] = g_record_passes;
+    g_swlightDrawOrig(c);
+}
 uint32_t fw(float f) { return __builtin_bswap32(f32_as_u32(f)); }
 
 // debug: WWHD_INTERP_MODEL_TRACE=n logs n draws of one model (the first with at least
@@ -1653,6 +1829,28 @@ extern "C" void hook_027F55FC(Cpu* c) {
             LOG("[interp] step %llu: model %08X (joints %08X, %u) drawn again on the record pass, root %.1f away (vtable caller %08X)",
                 (unsigned long long)g_logic_steps, model, jnt, n, std::sqrt(dx * dx + dy * dy + dz * dz), c->lr);
         }
+        // (loop_spin_model) a looping spin's turn from the step before, per joint, for the next step's blends: every
+        // joint of a named emblem, and on any model the joints that turned in place (their position the same: the
+        // giant sun heads too, 2026-12-02, whatever their actor)
+        if (loop_spin_on() && p.pass != stamp) {
+            const bool prevStep = p.pass + 1 == stamp && p.mtx == mtx && p.w.size() == words;
+            const bool named = loop_spin_model(model);
+            bool any = false;
+            for (uint32_t j = 0; prevStep && j < n; j++) {
+                const uint32_t* a = p.w.data() + 12 * j;
+                const uint32_t* b = cur + 12 * j;
+                if (!named) {
+                    if (!std::memcmp(a, b, 48)) continue;
+                    const float dx = wf(a[3]) - wf(b[3]), dy = wf(a[7]) - wf(b[7]), dz = wf(a[11]) - wf(b[11]);
+                    if (!(dx * dx + dy * dy + dz * dz < 0.01f * 0.01f)) continue;  // (moved: not a spin in place)
+                }
+                float r[3];
+                if (!joint_turn(a, b, r) || !(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] > 0.0087f * 0.0087f)) continue;
+                if (!any) p.turn.assign(3 * n, 0.0f), any = true;
+                std::memcpy(&p.turn[3 * j], r, sizeof r);
+            }
+            if (!any) p.turn.clear();
+        }
         p.marker_cell = marker_cell;
         p.mtx = mtx;
         p.pass = stamp;
@@ -1705,6 +1903,30 @@ extern "C" void hook_027F55FC(Cpu* c) {
         trace_model("cut", jnt, n, cur);
         if (!draw_turned(c, model, mtx, n, cur, 1.0f)) f_027F55FC_orig(c);
         return;
+    }
+    // (loop_spin_model) a joint whose turn reverses, larger than its last step's: the spin's loop, turned on forward
+    if (loop_spin_on() && it->second.turn.size() == 3 * n) {
+        ++g_spin.steps;
+        for (uint32_t j = 0; j < n; j++) {
+            const float* r0 = &it->second.turn[3 * j];
+            if (r0[0] == 0 && r0[1] == 0 && r0[2] == 0) continue;
+            float r1[3];
+            if (!joint_turn(prev.data() + 12 * j, saved.data() + 12 * j, r1)) continue;
+            const float a0 = std::sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+            const float a1 = std::sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+            g_spin.maxDeg = std::max(g_spin.maxDeg, a0 * 57.29578f);
+            if (a0 > 0.0087f && r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2] < 0 && a1 > 1.5f * a0 && a1 > 0.1396f) {  // (8 degrees: a snap back, not a sway's turn)
+                turn_on(prev.data() + 12 * j, saved.data() + 12 * j, r0, t, mid.data() + 12 * j);
+                if (!g_hold) {
+                    static int logged = 0;
+                    if (logged++ < 10)
+                        LOG("[interp] a spin's loop (model %08X joint %u%s): %.1f degrees back after %.1f a step: "
+                            "turned on forward, not blended back (WWHD_INTERP_LOOP_SPIN=0: blended)",
+                            model, j, loop_spin_model(model) ? ", a sun emblem" : "", a1 * 57.29578f, a0 * 57.29578f);
+                    ++g_spin.resets;
+                }
+            }
+        }
     }
     g_mstats.blended++;
     g_mstats.shown += r.shown;
@@ -2227,13 +2449,26 @@ static void auto_rate_after_step(int holds, int capacity) {
     // only 26 % of its in-between frames and Auto went to 45 fps, where every game frame is two of the runtime's and the
     // waits for its xrEndFrame doubled: 30 fps, the game at half speed. The same scene held 90 on Monado. Its misses are
     // the runtime's, not the game's work: not judged meanwhile, as in a menu)
-    if (!aspect::gameplay_camera() || vrMenu || g_vr_runtime_slow.load(std::memory_order_relaxed)) {
+    static pacing::AutoHalf halfCheck;
+    // (2026-12-04, the owner's log: at 45 fps the slow state's detector, the last 20 real frames' xrEndFrame on average,
+    // read half's own frames, each followed by a refresh fill and its frame end longer, as the slow state: on and off for
+    // 50 s, and Auto, not judged meanwhile, stayed at 45 drawing 36 to 40 fps, its "half not held" check (AutoHalf) never
+    // run. At half the slow state does not stop the judging: half not held is the full rate again, where it does)
+    const bool runtimeSlow = g_vr_runtime_slow.load(std::memory_order_relaxed) && !g_auto.half;
+    // (2026-12-04, the owner's log at sea: the slow state's detector on and off every 10-20 s, each time Auto's slices
+    // emptied and 3 s of settling added, so it rarely had the 9 s it needs and never stepped in) the slow state only
+    // pauses the judging: Auto goes on where it was when it ends. A menu, a load or another camera still settles again
+    static bool pausedSlowOnly = false;
+    if (!aspect::gameplay_camera() || vrMenu || runtimeSlow) {
+        if (inPlay || pausedSlowOnly) pausedSlowOnly = runtimeSlow && aspect::gameplay_camera() && !vrMenu;
         inPlay = false;
+        halfCheck.pause();
         return;
     }
     if (!inPlay) {
         inPlay = true;
-        pacing::auto_rate_settle(g_auto);
+        if (!pausedSlowOnly) pacing::auto_rate_settle(g_auto);
+        pausedSlowOnly = false;
     }
     {  // a new stage: Auto's waits start again (pacing::auto_rate_new_stage)
         static char lastStage[9] = {};
@@ -2251,12 +2486,13 @@ static void auto_rate_after_step(int holds, int capacity) {
     }
     static pace_clock::duration fullLogic{}, fullHold{};
     const bool wasHalf = g_auto.half;
+    const int shownHolds = holds;
     const bool full = g_vr_mode.load(std::memory_order_relaxed) == pacing::kVrFull;
     // (docs/VR_RUNTIME_PACING_PLAN.md) paced by the runtime the planner draws every in-between frame its work allows, so
     // the share Auto judges counts each real frame shown a refresh late as one not drawn
     {
         static uint64_t seen = 0;
-        const uint64_t total = g_vr_miss_total.load(std::memory_order_relaxed);
+        const uint64_t total = g_vr_miss_play.load(std::memory_order_relaxed);
         const int misses = int(std::min<uint64_t>(total - seen, 8));
         seen = total;
         if (g_vr_runtime_paced.load(std::memory_order_relaxed)) holds = std::max(0, holds - misses);
@@ -2281,7 +2517,72 @@ static void auto_rate_after_step(int holds, int capacity) {
         g_auto.tryAt = g_auto.steps;
         dropLoad = 0;
     }
-    pacing::auto_rate_step(g_auto, full ? holds : 0, full ? capacity : 0);
+    // (pacing::auto_missing_steps, AutoEarly) the waits in real time, and the full rate tried once the work fits it
+    static pacing::AutoEarly early;
+    {
+        static auto last = std::chrono::steady_clock::now();
+        static double carry = 0;
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - last).count();
+        last = now;
+        if (g_auto.steps < early.dropAt) early = {}, carry = 0;  // (Auto just picked: its steps begin again)
+        if (g_auto.half) {
+            const int64_t extra = pacing::auto_missing_steps(seconds, carry);
+            g_auto.steps += extra;
+            const double logicMs = std::chrono::duration<double, std::milli>(g_logic_avg).count(),
+                         holdMs = std::chrono::duration<double, std::milli>(g_hold_avg).count(),
+                         refreshMs = 1000.0 / double(g_vr_hz.load(std::memory_order_relaxed));
+            // (paced by the runtime only: there the passes are timed by their work, the waits left out)
+            if (g_vr_runtime_paced.load(std::memory_order_relaxed) &&
+                early.ready(g_auto.steps, 1 + extra, logicMs, holdMs, refreshMs) && g_auto.tryAt > g_auto.steps) {
+                LOG("[interp] VR frame rate auto: the work fits the full rate (logic pass %.1f ms, in-between pass %.1f ms, "
+                    "%lld s at half): tried now", logicMs, holdMs, (long long)((g_auto.steps - early.dropAt) / 30));
+                g_auto.tryAt = g_auto.steps;
+                dropLoad = 0;
+            }
+        } else {
+            carry = 0;
+        }
+    }
+    const bool wasTrial = g_auto.trial;
+    // (pacing::AutoHalf) half the rate timed: not held, the full rate. A wired headset on a PC paced by its runtime only
+    auto halfVerdict = pacing::AutoHalf::kNone;
+#ifndef __ANDROID__
+    static int64_t autoSteps = 0;
+    if (g_auto.steps < autoSteps) halfCheck = {};  // (Auto just picked: its steps begin again)
+    autoSteps = g_auto.steps;
+    if (g_vr_runtime_paced.load(std::memory_order_relaxed) && !g_vr_streamed.load(std::memory_order_relaxed)) {
+        static auto lastStep = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        halfVerdict = halfCheck.step(g_auto.half, 0.5 * g_vr_hz.load(std::memory_order_relaxed), 1.0 + shownHolds,
+                                     std::chrono::duration<double>(now - lastStep).count(), holds, capacity);
+        lastStep = now;
+    } else {
+        halfCheck.staying = false;
+    }
+#endif
+    if (halfVerdict == pacing::AutoHalf::kToFull) {
+        g_auto.half = g_auto.trial = false;
+        g_auto.warmup = pacing::kAutoWarmup;
+        g_auto.windowSteps = g_auto.windowDrawn = g_auto.windowPossible = 0, g_auto.slices = 0;
+        LOG("[interp] VR frame rate auto: half the rate is not held (%.1f fps drawn): the full rate instead", halfCheck.halfFps);
+    } else if (halfVerdict == pacing::AutoHalf::kToHalf) {
+        g_auto.half = true;
+        g_auto.trial = false;
+        g_auto.tryAt = std::max(g_auto.tryAt, g_auto.steps + 300);  // (the wait it was in, 10 s at least)
+        LOG("[interp] VR frame rate auto: the full rate drew %.1f fps, half drew %.1f: half again", halfCheck.fps, halfCheck.halfFps);
+    } else if (halfCheck.staying) {
+        ++g_auto.steps;  // (the full rate kept: its 90 % not judged)
+    } else if (full && std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                               .count() - g_vr_noplay_miss_at.load(std::memory_order_relaxed) < 500'000'000LL) {
+        ++g_auto.steps;  // (within half a second of a miss of no normal play: a shader made, a load; not judged)
+    } else {
+        pacing::auto_rate_step(g_auto, full ? holds : 0, full ? capacity : 0);
+    }
+    if (g_auto.half && !wasHalf)
+        early.dropped(g_auto.steps, wasTrial, std::chrono::duration<double, std::milli>(g_logic_avg + 2 * g_hold_avg).count());
+    else if (!g_auto.half && wasHalf)
+        early.back(g_auto.steps);
     if (g_auto.half && !wasHalf) {
         dropLoad = load;
         dropStep = g_auto.steps;
@@ -2348,6 +2649,17 @@ static void after_pass(int phase) {
             paced_step_done(g_step_holds);
             g_wait_step = true;  // the next step waits for its time (fewer passes than planned would make the step short)
         }
+        return;
+    }
+    // test aid: WWHD_TEST_DROP_STEPS=n drops the in-between passes (the record pass included) of every n-th logic step
+    // after its logic pass, as pacing does when a step runs late, but at fixed steps (tests of what the next step's
+    // logic finds after a blended pass): counted from the scenario origin once there is one (the same steps of the
+    // scenario in every run, wherever a state load lands), before it from step 0
+    static const uint64_t drop_every = getenv("WWHD_TEST_DROP_STEPS") ? strtoull(getenv("WWHD_TEST_DROP_STEPS"), nullptr, 10) : 0;
+    if (drop_every && phase == 0 && (g_logic_steps - test_aids::origin_step()) % drop_every == 0) {
+        g_hold_next = false;
+        g_wait_step = g_drop_lead = false;
+        if (pacing) paced_step_done(g_step_holds);
         return;
     }
     if (!pacing) { g_hold_next = true; g_wait_step = g_drop_lead = false; return; }
@@ -2491,6 +2803,7 @@ extern "C" void hook_0203593C(Cpu* c) {
     if (!g_exact_writes.empty()) put_back_exact();
     if (!g_tev_kept.empty()) tevstr_put_back();
     if (!g_actor_kept.empty() || !g_model_kept.empty()) actors_put_back();
+    g_draw_side.clear();
     clipper_put_back();
     // (the step's camera drawn blended last: exact again before the next step's logic)
     if (g_cam_exact_pending && (!cam_exact_back_on() || !enabled() || !g_hold_next)) {
@@ -2521,6 +2834,7 @@ extern "C" void hook_0203593C(Cpu* c) {
     mods::cheats_service();
     mods::shop_ship_service();  // the ships' way back to the sea (mods/shop_ship.h)
     player_models::service();  // a GameCube player model over HD Link for the save file played (mods/player_models.h)
+    link_appearance::service();  // Link's colours for the save file played, nothing when none are chosen (mods/link_appearance.h)
 #ifdef WWHD_VR
     vr::test_env::service();  // the Forsaken Fortress VR test environment (docs/VR_TEST_ENVIRONMENT.md)
 #endif
@@ -2664,8 +2978,41 @@ extern "C" void hook_0203593C(Cpu* c) {
         g_mstats.blended = g_mstats.fresh = g_mstats.cut = g_mstats.shown = 0;
         for (auto it = g_models.begin(); it != g_models.end();)  // models no longer drawn
             it = it->second.pass + 2 < g_record_passes ? g_models.erase(it) : std::next(it);
+        // (loop_spin_model) the emblems not drawn for a while are forgotten (their models freed, the address reused)
+        for (auto it = g_loopSpinModels.begin(); it != g_loopSpinModels.end();)
+            it = it->second + 30 < g_record_passes ? g_loopSpinModels.erase(it) : std::next(it);
+        if (g_spin.steps) {
+            static int logged = 0;
+            if (logged++ < 40)
+                LOG("[interp] spins in place (300 steps): %llu blended model steps (%zu sun emblems seen), the largest turn "
+                    "a step %.1f degrees, %llu loops kept forward", (unsigned long long)g_spin.steps, g_loopSpinModels.size(),
+                    g_spin.maxDeg, (unsigned long long)g_spin.resets);
+            g_spin = {};
+        }
     }
 }
+// (loop_spin_model) the sun emblems' draw wrapped through the dispatch table: their models named for the blends
+namespace interp {
+void install_loop_spin_wrap() {
+    if (!loop_spin_on()) {
+        LOG("[interp] sun emblem rays: blended as before (WWHD_INTERP_LOOP_SPIN=0)");
+        return;
+    }
+    const uint32_t at = GC(0x02395ED4);  // daObjSwlight::Act_c::_draw
+    g_swlightDrawOrig = dispatch::lookup(at);
+    if (!g_swlightDrawOrig) {
+        LOG("[interp] sun emblem rays: their draw (%08X) not found: blended as before", at);
+        return;
+    }
+    dispatch::set(at, swlight_draw);
+    if (dispatch::lookup(at) != swlight_draw) {
+        LOG("[interp] sun emblem rays: their draw (%08X) could not be wrapped: blended as before", at);
+        g_swlightDrawOrig = nullptr;
+        return;
+    }
+    LOG("[interp] sun emblem rays: the spin's loop turned on forward between the steps (WWHD_INTERP_LOOP_SPIN=0: blended)");
+}
+}  // namespace interp
 
 // The pass whose draw lists are painted. The painter draws a pass's lists (J3DPacket draws: trails,
 // sky sprites) after the per-frame function, before the next pass starts (g_passes is still the
@@ -2733,8 +3080,11 @@ static bool called_from_frame_function() {
     return lr > lo && lr < hi;
 }
 static bool hold_skip_child(int i) {
-    // children 8-14 (after the loop body: frame setup, lighting, display) run; 1, 4, 5 (HD menus and
-    // systems) and 7 are held. Child 7 (0270870C, hdSceneBoot_c::execute, called while the boot
+    // children 8-10 and 12-14 (after the loop body: frame setup, lighting, display) run; 1, 4, 5 (HD
+    // menus and systems), 7 and 11 are held (interp_hold.h).
+    // Child 11 (027199C0 -> dMesg_core_c::update 025F77B0) is the message manager's frame end: the
+    // message frame counter and the button glyph timers of message boxes; run on every pass, the glyph
+    // animations played 2x/4x/8x too fast at 60/120/240 fps. Child 7 (0270870C, hdSceneBoot_c::execute, called while the boot
     // scene exists) plays the start-up loading screen (Boot_00: its parts' states and animations);
     // run on every pass it played 2x/4x/8x too fast at 60/120/240 fps (issue #300). Its draw (the
     // scene's draw delegate) still runs on every pass.
@@ -2745,8 +3095,8 @@ static bool hold_skip_child(int i) {
     // light counts of the HD light manager at *101F8A20 (+0x10..+0x1C), which dKy_setLight (child 8)
     // fills via 0273862C and child 9 hands to the renderer; held, every point light was added a
     // second time on hold passes: candle light twice as bright on every other frame at 60 fps).
-    static const uint32_t run = (getenv("WWHD_HOLD_RUN") ? (uint32_t)strtoul(getenv("WWHD_HOLD_RUN"), nullptr, 0) : 0x7F4C) | 1;
-    return interp::g_hold_frame && !(run & (1u << i)) && called_from_frame_function();
+    static const uint32_t run = getenv("WWHD_HOLD_RUN") ? (uint32_t)strtoul(getenv("WWHD_HOLD_RUN"), nullptr, 0) : interp::hold::kDefaultRunMask;
+    return interp::g_hold_frame && !interp::hold::runs_on_hold(run, i) && called_from_frame_function();
 }
 // debug: WWHD_INTERP_FADER_TRACE=n logs n changes of the HD display's fader object (*101F86B4 +0x440,
 // the stage fade dOvlpFd_startFadeInHD starts): which per-frame child, or the time between passes
@@ -2930,7 +3280,9 @@ extern "C" void hook_025DE788(Cpu* c) {
     if (!interp::g_hold_frame) mods::instant_text_step();
     mods::after_execute(c, execute_fn);  // quick doors / fast scene changes: extra steps (full passes only)
     if (!interp::g_hold_frame) {guestmods::frame(interp::g_logic_steps);guestmods::logic_service(c);editor::logic_service(c);mods::packages::frame(interp::g_logic_steps);}
+    if (!interp::g_hold_frame) link_masks::frame();  // the WWHD_LINK_COLOURS test aid (mods/link_masks.h)
     editor::camera_service(c, !interp::g_hold_frame);  // the fly camera: every logic pass
+    link_appearance::logic_service(c, !interp::g_hold_frame);  // the colour page's close camera (mods/link_appearance.h)
     if(!interp::g_hold_frame)guestmods::maphud::finish_logic();
     guestmods::draw_frame(c,interp::executed_steps());
     g_in_execute = false;
@@ -3151,6 +3503,43 @@ extern "C" void hook_020315CC(Cpu* c) {
         done_for = g_logic_steps;
     }
     f_020315CC_orig(c);
+}
+
+// The HD sound player's update (updateSoundPlayer 0202FA3C: the NW4F players' frame with their fade
+// frames, the master and BGM faders) is a per-frame step too, called from the frame loop on every
+// displayed frame: at 60 fps every fade (pause menu duck, BGM cross-fades, stream fade-outs) ran in
+// half its time. Once per logic step, as the audio frame callback above.
+// debug: WWHD_SND_PLAYER_EVERY_PASS=1 restores the old behaviour; WWHD_SND_FADE_TRACE=FILE writes
+// a line whenever a fader volume changes: logic step, pass, whether the update ran, the volumes of
+// the master faders (TV, GamePad) and the two BGM faders (player +0x194 / +0x1AC / +0x1C4 / +0x1DC).
+extern "C" void hook_0202FA3C(Cpu* c) {
+    using namespace interp;
+    static const bool every = getenv("WWHD_SND_PLAYER_EVERY_PASS") != nullptr;
+    static uint64_t done_for = ~0ull;
+    bool run = true;
+    if (enabled() && !every) {
+        run = done_for != g_logic_steps;
+        if (run) done_for = g_logic_steps;
+    }
+    const uint32_t player = c->r[3];  // (the callee leaves its own r3)
+    if (run) f_0202FA3C_orig(c);
+    static FILE* trace = [] {
+        const char* p = getenv("WWHD_SND_FADE_TRACE");
+        FILE* f = p ? fopen(p, "w") : nullptr;
+        if (f) setvbuf(f, nullptr, _IOLBF, 0);
+        return f;
+    }();
+    if (!trace) return;
+    static uint32_t last[4] = {~0u, ~0u, ~0u, ~0u};
+    static uint64_t passes = 0;
+    passes++;
+    uint32_t v[4];
+    for (int i = 0; i < 4; i++) v[i] = ld32(player + 0x194 + 0x18 * i);
+    if (!memcmp(v, last, sizeof v)) return;
+    memcpy(last, v, sizeof v);
+    auto f = [](uint32_t w) { float x; memcpy(&x, &w, 4); return (double)x; };
+    fprintf(trace, "%llu %llu %d %.4f %.4f %.4f %.4f\n", (unsigned long long)g_logic_steps, (unsigned long long)passes, run ? 1 : 0,
+            f(v[0]), f(v[1]), f(v[2]), f(v[3]));
 }
 
 // The night sky's stars (dKyr_drawStar 02574144, from the star packet's draw, which runs when the

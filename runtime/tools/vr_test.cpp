@@ -237,6 +237,49 @@ static void test_shield_orientation() {
 
 // conducting with the Wind Waker (vr_baton.h, docs/VR_WIND_WAKER.md)
 static void test_baton() {
+    {  // faster beats (2026-11-29): minimum-jerk moves of the wand's hand, 30 reads a second
+        auto play = [](std::vector<Vec3> to) {  // (x, y, seconds)
+            Baton b;
+            BatonInput in;
+            in.conducting = in.haveHead = in.swapHands = in.tracked[0] = in.tracked[1] = true;
+            in.noteHand = 1;
+            in.dt = 1.0f / 30.0f;
+            in.head = {0, 1.6f, 0};
+            const Vec3 c{0.2f, 1.2f, -0.4f};
+            in.hand[0] = {-0.2f, 1.2f, -0.3f};
+            in.hand[1] = c;
+            for (int i = 0; i < 31; ++i) b.update(in);
+            std::string notes;
+            BatonDir last = BatonDir::None;
+            Vec3 at{};
+            for (const Vec3& p : to) {
+                const int n = std::max(1, int(p.z * 30.0f + 0.5f));
+                for (int i = 1; i <= n; ++i) {
+                    const float t = float(i) / float(n), m = t * t * t * (10 - 15 * t + 6 * t * t);
+                    in.hand[1] = c + Vec3{at.x + (p.x - at.x) * m, at.y + (p.y - at.y) * m, 0};
+                    const BatonDir d = b.update(in).dir[1];
+                    if (d != last) notes += std::string(baton_dir_name(d)) + " ";
+                    last = d;
+                }
+                at = p;
+            }
+            return notes;
+        };
+        CHECK(play({{0, -0.3f, 0.3f}, {0.06f, -0.18f, 0.1f}, {0.38f, 0.02f, 0.25f}}) == "down right ");  // round to the side
+        CHECK(play({{0, -0.3f, 0.3f}, {-0.06f, -0.18f, 0.1f}, {-0.38f, 0.02f, 0.25f}}) == "down left ");
+        CHECK(play({{0, 0.5f, 0.3f}, {0, 0, 0.35f}, {0, 0, 0.5f}}) == "up - ");  // back to the middle
+        CHECK(play({{0, 0.5f, 0.3f}, {0, -0.35f, 0.35f}}) == "up - down ");
+        CHECK(play({{0.2f, 0, 0.15f}, {-0.06f, 0, 0.2f}, {-0.06f, 0, 0.5f}}).find("left") == std::string::npos);
+        for (int side = 0; side < 2; ++side) {  // the beat's bands: in half as far as out, either hand
+            const float in = side ? -1.0f : 1.0f, c = side ? 0.2f : -0.2f;
+            auto at = [&](float u) {
+                BatonBeatZones z;
+                return z.update(true, {c + in * u, 0, 0}, true, {}, 0, 0.12f, side);
+            };
+            CHECK(at(0.06f) == BatonDir::None && at(0.08f) == (side ? BatonDir::Left : BatonDir::Right));
+            CHECK(at(-0.13f) == BatonDir::None && at(-0.15f) == (side ? BatonDir::Right : BatonDir::Left));
+        }
+    }
     using D = BatonDir;
     // one source's direction: none in the dead zone, each of the four, an exact diagonal to the side, hysteresis
     {
@@ -652,9 +695,6 @@ static void test_baton() {
         in.hand[0] = lc + Vec3{0, 0.12f, 0};  // up: its up at 10.2 cm
         o = b.update(in);
         CHECK(o.handDir[0] == D::Up);
-        in.hand[1] = rc + Vec3{-0.09f, 0, 0};  // the right hand 9 cm to the left: not yet (the beat's circle is centred)
-        o = b.update(in);
-        CHECK(o.handDir[1] == D::None);
         in.hand[0] = lc;
         in.hand[1] = rc;
         for (int i = 0; i < 4; ++i) o = b.update(in);  // (a note is held kFlickHold at least)
@@ -698,11 +738,6 @@ static void test_baton() {
         in.hand[1] = rc + Vec3{-0.11f, 0, 0};  // 1 cm inside the middle band's edge: not yet (2 cm past it)
         o = b.update(in);
         CHECK(o.dir[1] == D::Left);
-        in.hand[1] = rc + Vec3{-0.09f, 0, 0};
-        o = b.update(in);
-        CHECK(o.dir[1] == D::None);
-        for (int i = 0; i < 100; ++i) o = b.update(in);
-        CHECK(o.dir[1] == D::None);
         in.hand[1] = rc + Vec3{0.16f, 0.2f, 0};  // out to its own side (up too: not read): the other beat (6/4)
         o = b.update(in);
         CHECK(o.dir[1] == D::Right);
@@ -930,6 +965,25 @@ static void test_test_env() {
 
 // the Skull Hammer (docs/VR_SKULL_HAMMER.md): held and swung by the sword hand, its attacks the game's
 static void test_skull_hammer() {
+    // what was kept of Link is his alone: not a new Link's at the same address, nor another's
+    CHECK(same_link(0x3E000000, 7, 0x3E000000, 7) && !same_link(0x3E000000, 7, 0x3E000000, 8) &&
+          !same_link(0x3E000000, 7, 0x3E000100, 7) && !same_link(0, 7, 0, 7));
+    {  // the front swing's hits (2026-11-29): the way down, the attack held
+        HammerHistory h;
+        const float ys[] = {50, 120, 180, 110, 40, 5};  // up, then down
+        for (int i = 0; i < 6; ++i) h.add(100 + i, {0, ys[i], float(i) * 20});
+        CHECK(h.n == kHammerHistory && h.tip[0].y == 5 && hammer_arc(h) == 3 && h.tip[3].y == 180);  // not the lift before
+        h.add(200, {0, 0, 0});  // a gap: no path
+        CHECK(h.n == 1 && hammer_arc(h) == 0);
+        h.add(201, {0, -400, 0});  // a jump
+        CHECK(hammer_arc(h) == 0);
+        HammerHistory still;
+        for (int i = 0; i < 5; ++i) still.add(i, {1, 2, 3});
+        CHECK(hammer_arc(still) == 0);
+        CHECK(hammer_hold(0x53, 12, 10, false) && hammer_hold(0x54, 14, 10, false) && !hammer_hold(0x54, 15, 10, false));
+        CHECK(!hammer_hold(0x53, 12, 10, true) && !hammer_hold(0x53, 12, ~0ull, false) && !hammer_hold(0x51, 12, 10, false) &&
+              !hammer_hold(4, 12, 10, false));
+    }
     CHECK(melee_item(kItemSkullHammer));
     CHECK(melee_attack(kItemSkullHammer, 0) == 0 && melee_attack(kItemSkullHammer, 0x10000000) == 0);  // no physical cut
     CHECK(!swing_presses_do_button(kItemSkullHammer));  // (its own item button: hammer_press)
@@ -964,6 +1018,35 @@ static void test_skull_hammer() {
 }
 
 // Link's yell waits for a hard swing (vr.swordVoiceSpeed): BladeSwing keeps the swing's peak through it
+// (2026-12-04) vr_swing.h UpwardLatch: an upward swing stays upward to its end; right after it, a swing cuts only going
+// clearly down or across (the owner's log: the blade turning over the top began a new swing that cut)
+static void test_upward_latch() {
+    UpwardLatch u;
+    const Vec3 up{0, 0.20f, 0}, still{0, 0.01f, 0}, down{0, -0.12f, 0}, across{0.15f, 0.02f, 0};
+    uint64_t step = 100;
+    CHECK(u.update(true, true, 7, false, up, step++).rising);             // judged upward
+    CHECK(u.update(false, true, 7, false, still, step++).rising);         // the same swing, the hand slowed at the top
+    // the swing ends; the blade's turn over the top is a new real swing (id 8) at once: not a cut
+    UpwardLatch::Out o = u.update(false, true, 8, false, still, step++);
+    CHECK(o.rising && o.continuation);
+    // that new swing going clearly down (the chop after a wind-up) cuts
+    CHECK(!u.update(false, true, 8, false, down, step++).rising);
+    // the settle: an upward swing, then a swing going across within it cuts; one long after it cuts too
+    UpwardLatch v;
+    step = 200;
+    CHECK(v.update(true, true, 3, false, up, step++).rising);
+    CHECK(!v.update(false, true, 4, false, across, step++).rising);
+    UpwardLatch w;
+    step = 300;
+    CHECK(w.update(true, true, 5, false, up, step).rising);
+    step += UpwardLatch::kSettleSteps + 1;
+    CHECK(!w.update(false, true, 6, false, still, step).rising);
+    // the same upward swing turned down cuts (a wind-up and chop in one swing)
+    UpwardLatch x;
+    CHECK(x.update(true, true, 9, false, up, 400).rising);
+    CHECK(!x.update(false, true, 9, false, down, 401).rising);
+}
+
 static void test_swing_voice_peak() {
     BladeSwing b;
     const BladeSwingConfig k{4.5f, 0.30f, 2.0f, 0.06f};
@@ -1371,6 +1454,42 @@ static void test_config() {
         fc.frameRate = FrameRate::Auto;
         d = apply_detected_refresh(fc, 0.0f, {});
         CHECK(!d.applied && fc.refreshRate == 80 && fc.frameRate == FrameRate::Auto);
+        // the streaming half: a Quest 3 / 3S on a PC, Virtual Desktop, ALVR, Pico and the Steam Frame are streamed, also
+        // without the probe's answer; a wired headset and an unknown one go by the probe, a standalone build too
+        const HeadsetModel Q3 = HeadsetModel::Quest3, Q3S = HeadsetModel::Quest3S, P2 = HeadsetModel::PSVR2;
+        auto st = [](int p, const char* n, const char* r, bool o = false, HeadsetModel m = HeadsetModel::Quest3) {
+            return detected_streamed(p, n, r, o, m, true);
+        };
+        CHECK(st(-1, "Meta Quest 3", "Oculus 1.1.0") == 1 && st(0, "Meta Quest 3S", "Oculus 1.1.0") == 1);
+        CHECK(st(-1, "SteamVR/OpenXR : oculus", "SteamVR/OpenXR 2.9.0") == 1);
+        CHECK(st(-1, "Something", "VirtualDesktopXR 1.1.0") == 1 && st(-1, "Something", "ALVR") == 1);
+        CHECK(st(-1, "PICO 4", "x") == 1 && st(0, "Steam Frame", "SteamVR/OpenXR 2.9.0") == 1);
+        CHECK(st(0, "SteamVR/OpenXR : playstation_vr2", "SteamVR/OpenXR", true, Q3) == 0);
+        CHECK(st(0, "SteamVR/OpenXR : lighthouse", "SteamVR/OpenXR") == 0);
+        CHECK(st(0, "Unknown", "x") == 0 && st(1, "Unknown", "x") == 1 && st(-1, "Unknown", "x") == -1);
+        CHECK(st(0, "Unknown", "x", true, Q3) == 1 && st(0, "Unknown", "x", true, Q3S) == 1);
+        CHECK(st(0, "Meta Quest 3", "Oculus", true, P2) == 0);
+        CHECK(detected_streamed(0, "Meta Quest 3", "Oculus", true, Q3, false) == 0);
+        Config sc;
+        CHECK(!sc.streamingOptimal && !sc.vdxrDepth && !apply_detected_streaming(sc, -1) && !apply_detected_streaming(sc, 0));
+        CHECK(apply_detected_streaming(sc, 1) && sc.streamingOptimal && sc.vdxrDepth && !apply_detected_streaming(sc, 1));
+        CHECK(apply_detected_streaming(sc, 0) && !sc.streamingOptimal && sc.vdxrDepth);
+        // Automatic streaming settings: on by default (an older file too); streamed by name: Streaming optimal, and on
+        // VDXR the depth; wired: nothing; chosen by hand: the choice is kept, and saved
+        Config ac;
+        const StreamNamed wired{}, link{true, false}, vdxr{true, true};
+        CHECK(ac.streamingAuto && from_saved({{"vr.streamingOptimal", "0"}}).streamingAuto);
+        CHECK(!streaming_optimal(ac, wired) && !vdxr_depth(ac, wired));
+        CHECK(streaming_optimal(ac, link) && !vdxr_depth(ac, link));
+        CHECK(streaming_optimal(ac, vdxr) && vdxr_depth(ac, vdxr) && !ac.streamingOptimal && !ac.vdxrDepth);
+        CHECK(!streaming_optimal(ac) && !vdxr_depth(ac));
+        choose_streaming(ac, false, true);
+        CHECK(!streaming_optimal(ac, vdxr) && !vdxr_depth(ac, vdxr));
+        CHECK(!from_saved(to_kv(ac)).streamingAuto && from_saved(to_kv(ac)).vdxrDepth);
+        choose_streaming(ac, true, false);
+        CHECK(streaming_optimal(ac, vdxr) && !vdxr_depth(ac, vdxr));
+        choose_streaming(ac, true, true);
+        CHECK(streaming_optimal(ac, vdxr) && vdxr_depth(ac, vdxr));
     }
     // detached arms (vr.detachedArms): on by default, so also in a file from before it (no key); saved and read
     // back either way; an unreadable value keeps what was there
@@ -4197,6 +4316,24 @@ static void test_sailing_views() {
         CHECK(!sailing_eligible(s));
         ViewCycle v{ViewMode::FreeRoam};
         CHECK(v.update(sailing_eligible(s)) && v.mode == ViewMode::ThirdPerson);
+        // conducting on the boat (2026-11-29): its event and its song list (a menu) keep the boat's view, and offer none
+        s = ok;
+        s.conducting = true;
+        s.playCamera = false;
+        s.menu = true;
+        for (ViewMode m : {ViewMode::Neck, ViewMode::FreeRoam}) {
+            ViewCycle k{m};
+            CHECK(!k.update(boat_view_kept(s), s.riding) && k.mode == m);
+        }
+        ViewCycle third{ViewMode::ThirdPerson}, first{ViewMode::FirstPerson};
+        CHECK(!third.update(boat_view_kept(s), s.riding) && third.mode == ViewMode::ThirdPerson);
+        CHECK(!first.update(boat_view_kept(s), s.riding) && first.mode == ViewMode::FirstPerson);
+        CHECK(!sailing_eligible(s) && !boat_controls(s) && !boat_hop(s));
+        s.conducting = false;
+        CHECK(!boat_view_kept(s));
+        s.conducting = true;
+        s.shipMode = 13;  // (a warp)
+        CHECK(!boat_view_kept(s));
         s = ok;
         s.menu = true;  // 5. a menu
         CHECK(!sailing_eligible(s) && !std::strcmp(sail_blocker(s), "a menu"));
@@ -4766,14 +4903,12 @@ static void test_frame_synthesis() {
     // settings: off by default; saved and read back
     vr::Config d;
     CHECK(d.frameSynthesis == Mode::Off);  // (off by default on PC VR and the Steam Frame; Auto on a Quest, run time only)
-    CHECK(!d.headSmoothing);  // (Head movement smoothing: off by default until tested in a headset)
-    {  // (2026-11-14: Head movement smoothing an option again, saved and read back; movement smoothing removed from the
-       // settings: never saved, an old value in a settings file ignored, it stays off)
-        vr::Config w; w.headSmoothing = true; w.movementSmoothing = true; vr::Config hr;
-        for (const auto& kv : vr::to_kv(w)) vr::from_kv(hr, kv.first, kv.second);
-        vr::from_kv(hr, "vr.movementSmoothing", "1");
-        CHECK(hr.headSmoothing);
-        CHECK(!hr.movementSmoothing);
+    {  // (2026-12-03: Head movement smoothing, the turn's near-field hold and movement smoothing removed; an old value in a
+       // settings file is ignored)
+        vr::Config hr;
+        CHECK(!vr::from_kv(hr, "vr.headSmoothing", "1"));
+        CHECK(!vr::from_kv(hr, "vr.movementSmoothing", "1"));
+        CHECK(!vr::from_kv(hr, "vr.turnNearHold", "1"));
     }
     for (Mode m : {Mode::Off, Mode::On, Mode::Auto}) {
         vr::Config w; w.frameSynthesis = m;
@@ -6948,6 +7083,7 @@ static void test_god_hands() {
 }
 
 int main() {
+    test_upward_latch();
     test_swing_voice_peak();
     test_runtime_slow();
     test_true_size();

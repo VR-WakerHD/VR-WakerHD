@@ -36,8 +36,8 @@ bool enabled() {
 }
 // (also while a display list records: the game records its weather draws into display lists and replays them; the
 // markers are recorded with them and replayed in their order, as OP_GAMEPAD_BACKDROP's are)
-Scope::Scope() : on(enabled()) {
-    if (on) gx2::emit(gx2::OP_WEATHER_QUADS, {1u});
+Scope::Scope(uint32_t owner) : on(enabled()) {
+    if (on) gx2::emit(gx2::OP_WEATHER_QUADS, {1u, owner});  // (the owner: gx2_core's per-function log, weather_stats)
 }
 Scope::~Scope() {
     if (on) gx2::emit(gx2::OP_WEATHER_QUADS, {0u});
@@ -49,7 +49,7 @@ Scope::~Scope() {
 #define WEATHER_QUAD_HOOK(addr)                    \
     extern "C" void f_##addr##_orig(Cpu* c);       \
     extern "C" void hook_##addr(Cpu* c) {          \
-        weather_quads::Scope scope;                \
+        weather_quads::Scope scope(0x##addr##u);   \
         f_##addr##_orig(c);                        \
     }
 WEATHER_QUAD_HOOK(0257E9DC)  // dKankyo_sun_Packet::render
@@ -63,7 +63,7 @@ WEATHER_QUAD_HOOK(02580B98)  // dKankyo_snow_Packet::renderParticles
 extern "C" void f_02581060_orig(Cpu* c);
 bool interp_vr_star_set_color(Cpu* c, uint32_t packet, uint32_t colorIndex);
 extern "C" void hook_02581060(Cpu* c) {
-    weather_quads::Scope scope;
+    weather_quads::Scope scope(0x02581060u);
     if (interp_vr_star_set_color(c, c->r[3], c->r[4])) return;
     f_02581060_orig(c);
 }

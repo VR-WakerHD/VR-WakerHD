@@ -417,6 +417,7 @@ constexpr int kPartPassEnd = int(AtlasEmit::Count);
 // (diagnostics, the scene split's log line) how the parts went into the renderer's stream: queued to the record worker
 // whole (published), or replayed here after draining it (exact); and the time the joins took, waiting and emitting
 uint64_t g_partPublished = 0, g_partExact = 0, g_partWaitNs = 0, g_partEmitNs = 0, g_partBusyDuringJoinNs = 0;
+uint64_t g_partBusyDuringJoinTotalNs = 0;  // (never reset: the split's live check, stereo_part_busy_during_join_total_ns)
 uint64_t g_partFrameWaitNs = 0;  // (the automatic tail, draw.cpp) this frame's waits at the joins
 uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -599,6 +600,7 @@ void stereo_part_join(AtlasEmit why) {
             g_partFrameWaitNs += waited;
             scene_tail_note_join(t0, t1);
             g_partBusyDuringJoinNs += scene_thread::busy_ns() - busyBefore;
+            g_partBusyDuringJoinTotalNs += scene_thread::busy_ns() - busyBefore;
         } catch (...) { partHolding = false; partJoining = false; attach_eye_stream(); throw; }
         if (stereoEye()) swap_pass();
         pass_state().rendering = false;
@@ -643,6 +645,7 @@ uint64_t stereo_part_take_frame_wait_ns() {
     g_partFrameWaitNs = 0;
     return ns;
 }
+uint64_t stereo_part_busy_during_join_total_ns() { return g_partBusyDuringJoinTotalNs; }
 double stereo_part_busy_during_join_ms() {
     const double ms = double(g_partBusyDuringJoinNs) / 1e6;
     g_partBusyDuringJoinNs = 0;

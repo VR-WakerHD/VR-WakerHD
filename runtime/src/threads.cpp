@@ -37,12 +37,15 @@
 #include "savestate.h"
 #include "state_metadata_validation.h"
 #include "scheduler_tick.h"
+#include "no_destroy.h"
 #include "rendezvous.h"
 #include "render_prof.h"
 #include "hle/os_time.h"
 #include "fixed_seed.h"
 #include "platform/perf_hint.h"
 #include "platform/thread_sampler.h"
+#include "guest_addr.h"
+#include "thread_chain.h"
 
 static void wake_timed_events();
 
@@ -187,8 +190,11 @@ struct CoreSched {
     HostThread* owner = nullptr;
     std::deque<HostThread*> ready;  // FIFO among equal priorities
 };
-static CoreSched g_sched[3];
-static threads::SchedulerTick g_tick;
+// never destroyed (no_destroy.h): the tick thread and guest threads waiting for a core may still wait on them at exit
+static NoDestroy<CoreSched[3]> g_sched_store;
+static CoreSched (&g_sched)[3] = g_sched_store.value;
+static NoDestroy<threads::SchedulerTick> g_tick_store;
+static threads::SchedulerTick& g_tick = g_tick_store.value;
 
 static HostThread* best_ready(CoreSched& k) {  // k.m held
     HostThread* b = nullptr;
@@ -440,8 +446,11 @@ static HostThread* host_thread(uint32_t t) {
 // whose outcome is decided only by HLE objects (re-checked after waking), or idle (service threads).
 // A parked thread that wakes while frozen stops at the gate before it consumes anything, so the HLE
 // objects and guest memory fully describe where it will continue.
-static std::mutex g_frz_m;
-static std::condition_variable g_frz_cv;
+// never destroyed (no_destroy.h): a thread may wait at the gate when the process exits
+static NoDestroy<std::mutex> g_frz_m_store;
+static std::mutex& g_frz_m = g_frz_m_store.value;
+static NoDestroy<std::condition_variable> g_frz_cv_store;
+static std::condition_variable& g_frz_cv = g_frz_cv_store.value;
 static bool g_frozen = false;
 static HostThread* g_frz_owner = nullptr;
 static threads::detail::FreezeOwnership g_freeze_ownership;
@@ -898,22 +907,50 @@ HLE(coreinit, OSMemoryBarrier) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 
 // ---------------------------------------------------------------- host objects
+// (2026-12-01, a Quest 3S player's log: libmain.so's busiest spot on the game thread, 8 to 15 % of it, was this map's
+// lookup, from the game's OSLockMutex / OSUnlockMutex: each took the table's one lock and hashed the address) each thread
+// keeps the objects it looked up last (64 slots by address): a hit takes neither the lock nor the map. Objects are never
+// deleted or replaced but by reset, which moves the table's generation on, so a slot of an older one is a miss
 template <typename T>
 struct ObjTable {
     std::mutex m;
     std::unordered_map<uint32_t, T*> map;  // objects are never deleted (waiters may hold them)
+    std::atomic<uint32_t> gen{0};          // (reset: the threads' cached slots no longer match)
     T* get(uint32_t addr) {
-        std::lock_guard<std::mutex> lk(m);
-        T*& p = map[addr];
-        if (!p) p = new T();
-        return p;
+        struct Slot { uint32_t addr = 0, gen = ~0u; T* p = nullptr; };
+        thread_local Slot cache[64];
+        Slot& slot = cache[(addr >> 2) & 63];
+        const uint32_t g = gen.load(std::memory_order_acquire);
+        if (slot.p && slot.addr == addr && slot.gen == g) return slot.p;
+        T* found;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            T*& p = map[addr];
+            if (!p) p = new T();
+            found = p;
+        }
+        slot = {addr, g, found};
+        return found;
     }
     void reset(uint32_t addr) {
         std::lock_guard<std::mutex> lk(m);
         T*& p = map[addr];
         delete p;
         p = new T();
+        gen.fetch_add(1, std::memory_order_acq_rel);
     }
+};
+
+// (2026-12-01) a thread about to park on an object's condition variable, counted on it while it waits: whoever changes the
+// object's state reads the count under the object's lock and wakes only when it is not 0 (a wake with no one waiting was
+// a futex call each time on Android). Counted under the lock before park_wait's first look at the state, so a waiter is
+// either counted when the state changes or sees the change itself
+struct ParkCount {
+    std::atomic<int>& n;
+    explicit ParkCount(std::atomic<int>& c) : n(c) { n.fetch_add(1, std::memory_order_relaxed); }
+    ~ParkCount() { n.fetch_sub(1, std::memory_order_relaxed); }
+    ParkCount(const ParkCount&) = delete;
+    ParkCount& operator=(const ParkCount&) = delete;
 };
 
 // OSMutex: recursive, owned by a thread
@@ -922,15 +959,26 @@ struct HMutex {
     std::condition_variable cv;
     const void* owner = nullptr;
     int count = 0;
+    // (2026-12-01) threads waiting to lock it: the unlock wakes one only when there is one (each unlock's notify_one was a
+    // futex call on Android, with no one waiting nearly always). Counted under m before the waiter's first look at the
+    // owner, read under m after the unlock clears it: either the waiter is counted then, or it sees the owner gone
+    std::atomic<int> waiters{0};
 };
-static ObjTable<HMutex> g_mutexes;
+// never destroyed (no_destroy.h, as the scheduler's statics): guest and service threads still look objects up and
+// park on them while the process exits; each thread's cached slots (ObjTable::get) point at objects that live on,
+// and a miss then must not reach a destroyed map
+static NoDestroy<ObjTable<HMutex>> g_mutexes_store;
+static ObjTable<HMutex>& g_mutexes = g_mutexes_store.value;
 
 static void mutex_lock(uint32_t addr) {
     HMutex* mx = g_mutexes.get(addr);
     const void* self = t_self ? (const void*)t_self : (const void*)&t_cpu;
     std::unique_lock<std::mutex> lk(mx->m);
     if (mx->owner == self) { mx->count++; return; }
-    park_wait(lk, mx->cv, [&] { return mx->owner == nullptr; }, W_MUTEX, addr);
+    if (mx->owner) {
+        const ParkCount parked(mx->waiters);
+        park_wait(lk, mx->cv, [&] { return mx->owner == nullptr; }, W_MUTEX, addr);
+    }
     mx->owner = self;
     mx->count = 1;
 }
@@ -946,13 +994,15 @@ static bool mutex_trylock(uint32_t addr) {
 }
 static void mutex_unlock(uint32_t addr) {
     HMutex* mx = g_mutexes.get(addr);
+    bool wake;
     {
         std::lock_guard<std::mutex> lk(mx->m);
         if (--mx->count > 0) return;
         mx->owner = nullptr;
         mx->count = 0;
+        wake = mx->waiters.load(std::memory_order_relaxed) > 0;
     }
-    mx->cv.notify_one();
+    if (wake) mx->cv.notify_one();
 }
 
 // Init functions reinitialize the host object in place: replacing it would strand threads already
@@ -993,8 +1043,10 @@ struct HEvent {
     bool signaled = false;
     bool auto_reset = false;
     std::deque<HostThread*> waiters;
+    std::atomic<int> parked{0};  // (ParkCount: every thread waiting, guest or not)
 };
-static ObjTable<HEvent> g_events;
+static NoDestroy<ObjTable<HEvent>> g_events_store;
+static ObjTable<HEvent>& g_events = g_events_store.value;
 static void wake_timed_events() {
     std::lock_guard<std::mutex> table(g_events.m);
     for (auto& [address, event] : g_events.map) {
@@ -1012,12 +1064,14 @@ static bool event_wait(uint32_t addr, const std::chrono::steady_clock::time_poin
         return true;
     }
     if (!t) {  // not a guest thread
+        const ParkCount parked(ev->parked);
         bool ok = park_wait(lk, ev->cv, [&] { return ev->signaled; }, W_EVENT, addr, deadline, simulation_deadline);
         if (ok && ev->auto_reset) ev->signaled = false;
         return ok;
     }
     t->woken = false;
     ev->waiters.push_back(t);
+    const ParkCount parked(ev->parked);
     if (park_wait(lk, ev->cv, [&] { return t->woken; }, W_EVENT, addr, deadline, simulation_deadline)) return true;
     for (auto it = ev->waiters.begin(); it != ev->waiters.end(); ++it)  // timed out
         if (*it == t) { ev->waiters.erase(it); break; }
@@ -1039,6 +1093,7 @@ HLE(coreinit, OSInitEvent) {
 HLE(coreinit, OSSignalEvent) {
     if (g_trace_msg) LOG("[evt] signal %08X lr=%08X thread=%08X", arg(c, 0), c->lr, threads::current_thread());
     HEvent* ev = g_events.get(arg(c, 0));
+    bool wake;
     {
         std::lock_guard<std::mutex> lk(ev->m);
         if (ev->auto_reset && !ev->waiters.empty()) {
@@ -1049,8 +1104,9 @@ HLE(coreinit, OSSignalEvent) {
             for (HostThread* w : ev->waiters) w->woken = true;
             ev->waiters.clear();
         }
+        wake = ev->parked.load(std::memory_order_relaxed) > 0;
     }
-    ev->cv.notify_all();
+    if (wake) ev->cv.notify_all();
 }
 HLE(coreinit, OSResetEvent) {
     if (g_trace_msg) LOG("[evt] reset %08X lr=%08X", arg(c, 0), c->lr);
@@ -1074,8 +1130,10 @@ struct HQueue {
     std::condition_variable cv;
     std::deque<std::array<uint32_t, 4>> msgs;
     uint32_t capacity = 0;
+    std::atomic<int> parked{0};  // (ParkCount: senders waiting on a full queue, receivers on an empty one)
 };
-static ObjTable<HQueue> g_queues;
+static NoDestroy<ObjTable<HQueue>> g_queues_store;
+static ObjTable<HQueue>& g_queues = g_queues_store.value;
 
 HLE(coreinit, OSInitMessageQueue) {
     uint32_t q = arg(c, 0);
@@ -1094,6 +1152,7 @@ HLE(coreinit, OSSendMessage) {
     uint32_t m = arg(c, 1), flags = arg(c, 2);
     std::array<uint32_t, 4> msg{ld32(m), ld32(m + 4), ld32(m + 8), ld32(m + 12)};
     if (g_trace_msg) LOG("[msg] send q=%08X msg=%08X %08X flags=%X lr=%08X", arg(c, 0), msg[0], msg[1], flags, c->lr);
+    bool wake;
     {
         std::unique_lock<std::mutex> lk(q->m);
         const bool profiled = mainprof::on(c);
@@ -1101,6 +1160,7 @@ HLE(coreinit, OSSendMessage) {
         if (q->msgs.size() >= q->capacity) {
             if (!(flags & 1)) { ret(c, 0); return; }
             const auto full_since = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const ParkCount parked(q->parked);
             park_wait(lk, q->cv, [&] { return q->msgs.size() < q->capacity; }, W_MSG_SEND, arg(c, 0));
             if (profiled) {
                 mainprof::bump(mainprof::g_send_full);
@@ -1109,8 +1169,9 @@ HLE(coreinit, OSSendMessage) {
             }
         }
         if (flags & 2) q->msgs.push_front(msg); else q->msgs.push_back(msg);  // OS_MESSAGE_FLAG_HIGH_PRIORITY
+        wake = q->parked.load(std::memory_order_relaxed) > 0;
     }
-    q->cv.notify_all();
+    if (wake) q->cv.notify_all();
     ret(c, 1);
 }
 HLE(coreinit, OSReceiveMessage) {
@@ -1118,16 +1179,19 @@ HLE(coreinit, OSReceiveMessage) {
     uint32_t m = arg(c, 1), flags = arg(c, 2);
     std::array<uint32_t, 4> msg;
     if (g_trace_msg) LOG("[msg] recv q=%08X flags=%X lr=%08X thread=%08X", arg(c, 0), flags, c->lr, threads::current_thread());
+    bool wake;
     {
         std::unique_lock<std::mutex> lk(q->m);
         if (q->msgs.empty()) {
             if (!(flags & 1)) { ret(c, 0); return; }
+            const ParkCount parked(q->parked);
             park_wait(lk, q->cv, [&] { return !q->msgs.empty(); }, W_MSG_RECV, arg(c, 0));
         }
         msg = q->msgs.front();
         q->msgs.pop_front();
+        wake = q->parked.load(std::memory_order_relaxed) > 0;
     }
-    q->cv.notify_all();
+    if (wake) q->cv.notify_all();
     for (int i = 0; i < 4; i++) st32(m + 4 * i, msg[i]);
     ret(c, 1);
 }
@@ -1139,8 +1203,10 @@ struct HSleep {
     std::condition_variable cv;
     std::vector<HostThread*> waiters;
     uint64_t gen = 0;  // for sleepers that are not guest threads
+    std::atomic<int> parked{0};  // (ParkCount: every sleeper, guest or not)
 };
-static ObjTable<HSleep> g_sleepq;
+static NoDestroy<ObjTable<HSleep>> g_sleepq_store;
+static ObjTable<HSleep>& g_sleepq = g_sleepq_store.value;
 HLE(coreinit, OSInitThreadQueue) { g_sleepq.get(arg(c, 0)); }  // sleepers (if any) keep waiting for a wakeup
 HLE(coreinit, OSSleepThread) {
     HSleep* q = g_sleepq.get(arg(c, 0));
@@ -1148,22 +1214,26 @@ HLE(coreinit, OSSleepThread) {
     HostThread* t = t_self;
     if (!t) {
         uint64_t g = q->gen;
+        const ParkCount parked(q->parked);
         park_wait(lk, q->cv, [&] { return q->gen != g; }, W_SLEEPQ, arg(c, 0));
         return;
     }
     t->woken = false;
     q->waiters.push_back(t);
+    const ParkCount parked(q->parked);
     park_wait(lk, q->cv, [&] { return t->woken; }, W_SLEEPQ, arg(c, 0));
 }
 void os_wakeup_thread_queue(uint32_t queue) {
     HSleep* q = g_sleepq.get(queue);
+    bool wake;
     {
         std::lock_guard<std::mutex> lk(q->m);
         q->gen++;
         for (HostThread* t : q->waiters) t->woken = true;
         q->waiters.clear();
+        wake = q->parked.load(std::memory_order_relaxed) > 0;
     }
-    q->cv.notify_all();
+    if (wake) q->cv.notify_all();
 }
 
 // OSRendezvous: one arrival flag per core (rendezvous.h). A waiter marks the core it runs on (the
@@ -1176,7 +1246,8 @@ struct HRendezvous {
     std::condition_variable cv;
     threads::RendezvousCores cores;
 };
-static ObjTable<HRendezvous> g_rdv;
+static NoDestroy<ObjTable<HRendezvous>> g_rdv_store;
+static ObjTable<HRendezvous>& g_rdv = g_rdv_store.value;
 static const bool g_trace_rdv = getenv("WWHD_TRACE_RDV") != nullptr;
 HLE(coreinit, OSInitRendezvous) {
     HRendezvous* r = g_rdv.get(arg(c, 0));
@@ -1226,10 +1297,16 @@ struct Alarm {
     uint32_t callback;
     uint64_t serial;
 };
-static std::mutex g_alarm_mutex;
-static std::condition_variable g_alarm_cv;
-static std::multimap<uint64_t, Alarm> g_alarm_queue;
-static std::unordered_map<uint32_t, uint64_t> g_alarm_serial;  // alarm -> active serial (0 = cancelled)
+// never destroyed (no_destroy.h): the detached alarm thread waits on g_alarm_cv (with no timeout while no alarm is set)
+// and reads the queue until the process ends
+static NoDestroy<std::mutex> g_alarm_mutex_store;
+static std::mutex& g_alarm_mutex = g_alarm_mutex_store.value;
+static NoDestroy<std::condition_variable> g_alarm_cv_store;
+static std::condition_variable& g_alarm_cv = g_alarm_cv_store.value;
+static NoDestroy<std::multimap<uint64_t, Alarm>> g_alarm_queue_store;
+static std::multimap<uint64_t, Alarm>& g_alarm_queue = g_alarm_queue_store.value;
+static NoDestroy<std::unordered_map<uint32_t, uint64_t>> g_alarm_serial_store;
+static std::unordered_map<uint32_t, uint64_t>& g_alarm_serial = g_alarm_serial_store.value;  // alarm -> active serial (0 = cancelled)
 static uint64_t g_next_serial = 1;
 static bool g_alarm_thread_started = false;
 
@@ -1579,19 +1656,36 @@ struct ThreadRec {
     Cpu cpu;
 };
 
+// Equivalent continuations (thread_chain.h): pairs of return addresses after two calls of the same
+// callee in one function whose following code is the same up to dead scratch registers.
+// - sead::Thread::run (0275FFCC): every sead worker thread (JpegEncodeMgrThread, ...) waits for its
+//   next message in MessageQueue::pop (02760374), called once before the message loop (returns to
+//   0275FFEC: lwz r10,0x78(r31); cmplw r3,r10; bne 0275FFFC; b 0276002C) and once at its end (returns to
+//   02760020: lwz r0,0x78(r31); cmplw r3,r0; bne 0275FFFC; fall through to 0276002C). Both compare the
+//   message with mQuitMessage and branch to the same two places, which write r0 before reading it and
+//   never read r10. A thread waits in the first pop until its first message (for JpegEncodeMgrThread:
+//   until a picto is taken or the pictograph list decodes one) and in the loop pop ever after, so
+//   without this pair a full state saved before the first message could not be loaded after it, or
+//   the other way round, although both resume the same way.
+bool equivalent_return(uint32_t a, uint32_t b) {
+    static const std::array<std::array<uint32_t, 2>, 1> pairs = [] {
+        std::array<std::array<uint32_t, 2>, 1> v{};
+        // only when the whole function keeps its layout in this build
+        const uint32_t lo = GC_OPTIONAL(0x0275FFCC), hi = GC_OPTIONAL(0x0276003C);
+        if (lo && hi && hi - lo == 0x70) v[0] = {GC(0x0275FFEC), GC(0x02760020)};
+        return v;
+    }();
+    for (auto& p : pairs)
+        if (p[0] && p[1] && ((a == p[0] && b == p[1]) || (a == p[1] && b == p[0]))) return true;
+    return false;
+}
+
 // guest call chain of a parked thread: stack pointer, return address and the back chain of saved
-// return addresses must be identical, so its host call stack is the same as the saved one
-bool same_chain(const Cpu& cur, const Cpu& saved) {
-    if (cur.r[1] != saved.r[1] || cur.lr != saved.lr) return false;
-    uint32_t a = cur.r[1];
-    for (int i = 0; i < 512; i++) {
-        uint32_t na = ld32(a), nb = ss::snap_ld32(a);
-        if (na != nb) return false;
-        if (!na || na <= a || na - a > 0x100000) break;
-        if (ld32(na + 4) != ss::snap_ld32(na + 4)) return false;
-        a = na;
-    }
-    return true;
+// return addresses must be identical (or equivalent continuations), so its host call stack is the same
+// as the saved one
+thread_chain::Diff same_chain(const Cpu& cur, const Cpu& saved) {
+    return thread_chain::compare(cur.r[1], cur.lr, saved.r[1], saved.lr, [](uint32_t a) { return ld32(a); },
+                                 [](uint32_t a) { return ss::snap_ld32(a); }, equivalent_return);
 }
 
 uint32_t owner_guest(const void* o, bool& ok) {
@@ -1767,10 +1861,8 @@ bool threads_ss_check(ss::Reader r, std::string& why) {
             why = buf;
             return false;
         }
-        if (!same_chain(t->cpu, s.cpu)) {
-            snprintf(buf, sizeof buf, "thread %s is at a different place (lr %08X sp %08X, saved lr %08X sp %08X)",
-                     threads::thread_name(t).c_str(), t->cpu.lr, t->cpu.r[1], s.cpu.lr, s.cpu.r[1]);
-            why = buf;
+        if (const auto d = same_chain(t->cpu, s.cpu); !d.same()) {
+            why = thread_chain::describe(threads::thread_name(t), d);
             return false;
         }
     }

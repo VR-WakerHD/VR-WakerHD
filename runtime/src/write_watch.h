@@ -90,9 +90,11 @@ void probe_mark();
 bool probe_take(int64_t& ns, uint32_t& addr);
 // statistics for the renderers' periodic report: write faults and pages protected since the last call
 void take_stats(uint64_t& faults, uint64_t& protectedPages);
-// hints since the last call: calls and bytes covered
+// hints since the last call: calls and bytes covered (counted from the first call on; WWHD_WWATCH_HINT_STATS=1: always)
 void take_hint_stats(uint64_t& calls, uint64_t& bytes);
 // pages arm() failed to protect so far (they are reported as written on every check instead)
 uint64_t protect_failures();
+// totals since the start (never reset): write faults, protecting calls (mprotect / VirtualProtect) and pages protected
+void totals(uint64_t& faults, uint64_t& protectCalls, uint64_t& protectedPages);
 
 }  // namespace wwatch

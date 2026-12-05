@@ -20,7 +20,7 @@ controller buzzes. Once per reach: the hand leaves the shoulder before it works 
 
 **Choosing by hand** (`vr.itemWheelHand`, the default since 2026-11-22):
 
-1. **Open** it with **the sword hand's trigger:** while Link holds nothing (no sword, item or carried pot out), **hold
+1. **Open** it with **the sword hand's trigger:** while Link holds nothing or only the sword (no other weapon, item or carried pot out; with the sword out, its swings are off while the hand chooses, and the item taken out puts the sword away), **hold
    the trigger**. (With `vr.shoulderItemWheel=1`, also by reaching over the shield hand's shoulder and holding its
    grip, as before 2026-11-22.)
 

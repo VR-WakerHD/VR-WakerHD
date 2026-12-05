@@ -1,0 +1,3 @@
+# Conducting on the boat in VR first person: Link faces your way, not the boat's side (runtime/src/hooks_tact.cpp)
+@023E2DFC  # the Wind Waker's wait on the boat: his facing (r11: the boat's less 90 degrees), before it is kept
+@0243ACCC  # the song's play on the boat: the same (r6)

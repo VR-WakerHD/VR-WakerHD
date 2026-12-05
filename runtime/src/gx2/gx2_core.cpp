@@ -7,11 +7,13 @@
 #include "platform/core_groups.h"
 #include "gfx/display_modes.h"
 #include "../game_clock.h"
+#include "../no_destroy.h"
 #include "vsync_pacing.h"
 #include "../mods/fast_forward.h"
 #include "../mods/mod_actor_shadow_proof.h"
 #include "../per_thread.h"
 #include "../write_watch.h"
+#include "../host_rings.h"  // (the joined runs' rings: never cached or armed by the buffer cache)
 #include "../interp.h"
 #include "../platform/host.h"
 #ifdef __APPLE__
@@ -38,6 +40,14 @@
 #include <string>
 #include <vector>
 #include <vector>
+
+// (weather quads, below) register writes set aside while a weather or particle run is held: the Quest (Android) only
+// for now, 2026-12-02 (the owner: Quest only until what it needs to do is known)
+#if defined(__ANDROID__) && defined(WWHD_HAS_VULKAN)
+#define WWHD_WEATHER_DEFER 1
+#else
+#define WWHD_WEATHER_DEFER 0
+#endif
 
 #include "gx2.h"
 #include "gx2_cmd.h"
@@ -80,6 +90,20 @@ static uint32* g_shadow = nullptr;  // register copy of the active GX2ContextSta
 static std::unordered_map<uint32, std::vector<uint32>> g_contexts;
 static std::recursive_mutex g_exec_mutex;
 static RegisterBlocks<kNumRegs> g_register_blocks;
+// (render thread; replay_machine.h span_blocks) the blocks written during a drawing thread's span, and whether a bulk
+// change (a context load, a save state's load) happened in it
+static bool g_spanOn = false, g_spanFull = false;
+static uint32 g_spanGen = 1;
+static uint32 g_spanMark[(kNumRegs + 255) / 256] = {};
+static std::vector<uint32> g_spanBlocks;
+static inline __attribute__((always_inline)) void touch_regs(uint32 first, uint32 n) {
+    g_register_blocks.touch(first, n);
+    if (g_spanOn && n && first < kNumRegs) [[unlikely]] {
+        const uint32 last = std::min<uint32>(first + n - 1, kNumRegs - 1);
+        for (uint32 b = first / 256; b <= last / 256; ++b)
+            if (g_spanMark[b] != g_spanGen) g_spanMark[b] = g_spanGen, g_spanBlocks.push_back(b);
+    }
+}
 
 uint32* regs() { return g_regs; }
 
@@ -109,6 +133,7 @@ uint32_t g_dirty_groups = 0;
 static uint32_t g_groups_since_draw = 0;  // (the index-run diagnostics: the groups changed since the last draw)
 static bool g_statRegsOn = false;          // (and the registers changed since the last draw, while they are on)
 static uint32_t g_statRegList[128], g_statRegN = 0;
+static uint32_t g_statRegOld[128], g_statRegNew[128];  // (each change's value before and after it, in order)
 static ChangeLog g_change_log;  // (replay_machine.h)
 // a replay machine fed every register change the render thread makes (replay_machine.h): the verifier
 // (WWHD_GX2_REPLAY_VERIFY=1) or the sun atlas's thread's
@@ -169,7 +194,7 @@ static inline void note_state_change(uint32 reg, uint8 cls, uint32 old, uint32 v
     g_dirty_groups |= 1u << g;
     g_groups_since_draw |= 1u << g;
     if (g_statRegsOn) [[unlikely]]
-        if (g_statRegN < 128) g_statRegList[g_statRegN++] = reg;
+        if (g_statRegN < 128) g_statRegOld[g_statRegN] = old, g_statRegNew[g_statRegN] = value, g_statRegList[g_statRegN++] = reg;
     const bool ends = !((kSgContinuedMask >> g) & 1);
     g_full_state_version += ends;
     if (ends) g_change_log.add(reg, old, value, (cls & kRcGroup) == kSgStencilRefMask ? 0xFFFFFF00u : ~0u, g);
@@ -228,7 +253,7 @@ static void apply_regs(uint32 first, const uint32* v, uint32 n);
 static inline __attribute__((always_inline)) void apply_regs_impl(uint32 first, const uint32* v, uint32 n) {
     if (first >= kNumRegs || n > kNumRegs - first) return;
     ensure_reg_tables();
-    g_register_blocks.touch(first, n);
+    touch_regs(first, n);
     // ALU constants (uniform registers, most of the register traffic): continued state (one dirty
     // group), shader-irrelevant, a buffer/constant word for the draw classifier; nothing else to
     // decide per word. (Not with WWHD_VK_STATS, which counts these batches too.)
@@ -311,6 +336,28 @@ void ReplayMachine::load() {
     dirty_ = ~0u;
     log_.reset();
 }
+void ReplayMachine::load_blocks_from_render(const uint32_t* blocks, uint32_t count) {
+    constexpr uint32 kBlock = 256;
+    auto copy = [&](uint32 b) {
+        const uint32 first = b * kBlock;
+        if (first < kNumRegs) memcpy(regs_.data() + first, g_regs + first, std::min<uint32>(kBlock, kNumRegs - first) * 4);
+    };
+    for (uint32 i = 0; i < count; ++i) copy(blocks[i]);
+    copy(uint32(REGADDR::VGT_PRIMITIVE_TYPE) / kBlock);
+    ++shaderGen_;
+    ++fullVersion_;
+    dirty_ = ~0u;
+    log_.reset();
+}
+uint32_t ReplayMachine::differences_from_render(uint32_t* first) const {
+    uint32_t n = 0;
+    for (uint32 i = 0; i < kNumRegs; ++i)
+        if (regs_[i] != g_regs[i] && i != uint32(REGADDR::VGT_PRIMITIVE_TYPE)) {
+            if (!n && first) *first = i;
+            ++n;
+        }
+    return n;
+}
 void ReplayMachine::attach() { threadCounters() = &counters_; }
 const uint32_t* render_regs() { return g_regs; }
 void ReplayMachine::detach() { threadCounters() = &g_machineCounters; }
@@ -318,6 +365,23 @@ void ReplayMachine::note_full_state_change() {
     dirty_ |= 1u << kSgOther;
     ++fullVersion_;
     log_.reset();
+}
+void span_tracking_begin() {
+    g_spanOn = true;
+    g_spanFull = false;
+    g_spanBlocks.clear();
+    if (++g_spanGen == 0) {  // (wrapped: every mark is stale again)
+        std::fill(std::begin(g_spanMark), std::end(g_spanMark), 0u);
+        g_spanGen = 1;
+    }
+}
+bool span_blocks(const uint32_t*& blocks, uint32_t& count, uint32_t& blockWords) {
+    g_spanOn = false;
+    if (g_spanFull) return false;
+    blocks = g_spanBlocks.data();
+    count = uint32_t(g_spanBlocks.size());
+    blockWords = 256;
+    return true;
 }
 void ReplayMachine::load_regs(const uint32_t* regs) {
     ensure_reg_tables();
@@ -597,9 +661,16 @@ static void set_active_snapshot(submitted::Snapshot* s) {  // render thread
 // Like the real GPU, command execution runs asynchronously to the game: GX2 calls append to a
 // queue that a render thread turns into Metal work. WWHD_NO_RENDER_THREAD=1 executes inline.
 static const bool g_render_thread = getenv("WWHD_NO_RENDER_THREAD") == nullptr;
-static std::mutex g_q_mutex;
-static std::condition_variable g_q_cv, g_q_done_cv;
-static std::vector<uint32> g_q_pending, g_q_work;
+// never destroyed (no_destroy.h): the detached render thread waits on g_q_cv (with no timeout while idle) and uses the
+// queue until the process ends, also when it leaves through std::exit (the game's exit(), its main thread returning)
+static NoDestroy<std::mutex> g_q_mutex_store;
+static std::mutex& g_q_mutex = g_q_mutex_store.value;
+static NoDestroy<std::condition_variable> g_q_cv_store, g_q_done_cv_store;
+static std::condition_variable& g_q_cv = g_q_cv_store.value;
+static std::condition_variable& g_q_done_cv = g_q_done_cv_store.value;
+static NoDestroy<std::vector<uint32>> g_q_pending_store, g_q_work_store;
+static std::vector<uint32>& g_q_pending = g_q_pending_store.value;
+static std::vector<uint32>& g_q_work = g_q_work_store.value;
 static bool g_q_waiting = false;
 static uint64_t g_fence_issued = 0, g_fence_done = 0;
 // g_fence_done as an atomic, for the frame overlap's wait in a write fault's signal handler (no lock there)
@@ -919,9 +990,15 @@ static bool overlap_on() {
         // the render thread 5 to 17 ms a pass at the frame's end, the two threads taking turns (each about 25 ms of work
         // a frame, frames 38 to 52 ms). Its guard on a write fault: overlap_fault_guard. =0 turns it off
         if (!e && quest_theater::device() && !quest_theater::steam_frame()) v = byDefault = true;
+#elif defined(WWHD_VR)
+        // (2026-12-04) on by default in PC VR for one build (22331853), off again the same day at the owner's word: in
+        // windows holding 85+ fps the frames submitted after their display time went from 0.05-0.19 % (overlap off,
+        // 15:22 and 16:01 logs) to 0.68-0.72 % (on, 16:13 and 16:29), the runtime's frame smoothing switching on and off
+        // with them (jitter and ghosting in the headset), and the camera's prediction stayed one frame ahead in every
+        // frame while the game ran a frame ahead in 50-70 % of them. Off unless WWHD_GX2_DRAWDONE_OVERLAP=1
 #endif
         LOG("[gx2] frame overlap at the frame-end GX2DrawDone: %s",
-            v ? (byDefault ? "on (a Quest's default: the game goes on while the render thread finishes; "
+            v ? (byDefault ? "on by default (the game goes on while the render thread finishes; "
                              "WWHD_GX2_DRAWDONE_OVERLAP=0 turns it off)"
                            : "on (the game goes on while the render thread finishes)")
               : "off (WWHD_GX2_DRAWDONE_OVERLAP=1 turns it on)");
@@ -1109,9 +1186,12 @@ static inline __attribute__((always_inline)) bool same_regs(const uint32* p, uin
     if (const uint32* s = g_shadow ? &g_shadow[first] : nullptr)
         for (uint32 i = 0; i < count; ++i)
             if (s[i] != v[i]) return false;
-    g_register_blocks.touch(first, count);  // (as apply_regs_impl: the block is restored with a context from now on)
+    touch_regs(first, count);  // (as apply_regs_impl: the block is restored with a context from now on)
     return true;
 }
+#if WWHD_WEATHER_DEFER
+static bool weather_intercept(Op op, const uint32* p, uint32 n);
+#endif
 void execute(const uint32* words, uint32 count) {
     uint32 i = 0;
     while (i < count) {
@@ -1122,6 +1202,10 @@ void execute(const uint32* words, uint32 count) {
             LOG("[gx2] corrupt display list command %08X", hdr);
             return;
         }
+#if WWHD_WEATHER_DEFER
+        // (before same_regs: a write set aside is judged against the registers the run was drawn with)
+        if (weather_intercept(op, &words[i + 1], n)) [[unlikely]] { i += 1 + n; continue; }
+#endif
         if (op != OP_SET_REGS || !g_skipSame || !same_regs(&words[i + 1], n)) execute_one(op, &words[i + 1], n);
         i += 1 + n;
     }
@@ -1138,6 +1222,7 @@ static void set_context(uint32 ctx) {
         return;
     }
     g_shadow = it->second.data();
+    g_spanFull = true;  // (a context load rewrites blocks in bulk: a span with one loads the whole file at its end)
     // Draw writes primitive type without updating the context shadow.
     g_register_blocks.touch(uint32(REGADDR::VGT_PRIMITIVE_TYPE), 1);
     ensure_reg_tables();
@@ -1585,6 +1670,9 @@ struct RunStat {
     uint32 prim = 0, indexType = 0;
     uint64_t indexed = 0, elements = 0, sameArgs = 0, vsAddrsOnly = 0, vsBlocks = 0, otherBlocks = 0;
     std::unordered_map<uint32, uint64_t> regs;  // the registers changed between two of them, how often
+    // (2026-12-04: which values, for the state registers below the resources, 0xE000: group C's alpha test) each such
+    // register's changes as before -> after, how often (at most 8 different ones kept per register)
+    std::unordered_map<uint32, std::vector<std::pair<uint64_t, uint64_t>>> values;
 };
 uint64_t program_signature(uint32 pgm) {  // (SQ_PGM_START_*: the address >> 8)
     const uint8_t* b = (const uint8_t*)mem::ptr(pgm << 8);
@@ -1643,6 +1731,17 @@ void run_stats_log() {
         for (size_t r = 0; r < regs.size() && r < 16; ++r)
             snprintf(buf, sizeof buf, "%s%04X %.0f%%", r ? ", " : "", regs[r].second, 100.0 * regs[r].first / after), list += buf;
         if (!list.empty()) LOG("[gx2]     registers changed: %s", list.c_str());
+        for (size_t r = 0; r < regs.size() && r < 16; ++r) {
+            const auto it = st.values.find(regs[r].second);
+            if (it == st.values.end()) continue;
+            auto changes = it->second;
+            std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::string vals;
+            for (const auto& [change, count] : changes)
+                snprintf(buf, sizeof buf, "%s%08X -> %08X %.0f%%", vals.empty() ? "" : ", ", uint32(change >> 32),
+                         uint32(change), 100.0 * count / after), vals += buf;
+            LOG("[gx2]       %04X values (before -> after): %s", regs[r].second, vals.c_str());
+        }
     }
     g_runStats.clear();
     g_statDraws = 0;
@@ -1676,6 +1775,15 @@ void run_stats_note(Op op, const uint32* p, uint32 n, bool joined) {
                 if (std::find(seen, seen + ns, reg) != seen + ns) continue;
                 seen[ns++] = reg;
                 ++st.regs[reg];
+            }
+            for (uint32 r = 0; r < g_statRegN; ++r) {  // (the values: every change, in order)
+                const uint32 reg = g_statRegList[r];
+                if (reg >= 0xE000) continue;
+                const uint64_t change = uint64_t(g_statRegOld[r]) << 32 | g_statRegNew[r];
+                auto& list = st.values[reg];
+                auto it = std::find_if(list.begin(), list.end(), [&](const auto& e) { return e.first == change; });
+                if (it != list.end()) ++it->second;
+                else if (list.size() < 8) list.push_back({change, 1});
             }
         }
         st.vsBlocks += contents;
@@ -1802,6 +1910,61 @@ static bool vr_hands_draw() {
     static const bool skip = [] { const char* e = getenv("WWHD_VR_HANDS_SKIP"); return e && *e == '1'; }();
     return skip;
 }
+// ---- group B left out in VR (2026-12-04, the owner: "turn off B"): the owner's PC run with WWHD_VK_INDEX_RUN_STATS=1
+// (25 windows) had three shader pairs drawing small 10-index triangle strips with 32-bit indices, each draw with its own
+// vertex buffer and fetch shader (105, 35 and 35 draws a frame in every gameplay window, wherever Link was, draw distance
+// 1.0 or 0.4 alike), none joined. Not identified by name. Known by their programs' code (program_signature, the same
+// wherever they are loaded), never by address. Only those draws (a triangle strip, 32-bit indices) are hashed, and only
+// when the shader pair changes. VR sessions only; on by default on a Quest 3 or 3S only (WWHD_VR_HIDE_GROUP_B=0/1 overrides). Log every 10 s while any are left out
+static std::atomic<uint64_t> g_groupBHidden{0};
+static bool vr_hide_group_b(Op op, const uint32* p) {
+#ifdef WWHD_VR
+    // (the owner: "B off should only be a quest 3 default not for any other system": on by default on a Quest 3 or
+    // Quest 3S only, its model read once; WWHD_VR_HIDE_GROUP_B=1 elsewhere, =0 on one)
+    static const bool on = [] {
+        if (const char* e = getenv("WWHD_VR_HIDE_GROUP_B"); e && *e) return *e != '0';
+#ifdef __ANDROID__
+        char model[PROP_VALUE_MAX]{};
+        __system_property_get("ro.product.model", model);
+        const bool quest3 = !strncmp(model, "Quest 3", 7) || !strncmp(model, "Meta Quest 3", 12);
+#else
+        const bool quest3 = false;
+#endif
+        LOG("[vr] group B (small 10-index strips): %s", quest3 ? "left out (a Quest 3 / 3S default; WWHD_VR_HIDE_GROUP_B=0 draws them)"
+                                                           : "drawn (WWHD_VR_HIDE_GROUP_B=1 leaves them out)");
+        return quest3;
+    }();
+    if (!on || op != OP_DRAW_INDEXED || p[0] != 6 || (p[2] != 9 && p[2] != 1) || !vr::active()) return false;
+    static uint32 lastVs = 0, lastPs = 0;
+    static bool lastHide = false;
+    const uint32 vs = g_regs[mmSQ_PGM_START_VS], ps = g_regs[mmSQ_PGM_START_PS];
+    if (vs != lastVs || ps != lastPs) {
+        lastVs = vs, lastPs = ps;
+        const uint64_t v = program_signature(vs), f = program_signature(ps);
+        lastHide = (v == 0x1D005D571F159582ull && (f == 0x1E510ACAAEC239FFull || f == 0x09AC59B5DD5140ADull)) ||
+                   (v == 0xF2030860ACEBB0B5ull && f == 0x96B50C52A0370FEAull);
+    }
+    if (!lastHide) return false;
+    g_groupBHidden.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    (void)op, (void)p;
+    return false;
+#endif
+}
+static void vr_hide_group_b_log() {  // (at the swap)
+    static auto since = std::chrono::steady_clock::now();
+    static uint64_t frames = 0;
+    ++frames;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds(10)) return;
+    const uint64_t n = g_groupBHidden.exchange(0, std::memory_order_relaxed);
+    if (n)
+        LOG("[vr] group B (10 s): %.0f draws a frame left out (small 10-index strips, three shader pairs; "
+            "WWHD_VR_HIDE_GROUP_B=0 draws them)", double(n) / double(std::max<uint64_t>(frames, 1)));
+    frames = 0;
+    since = now;
+}
 // ---- weather quads (VR fork, weather_quads.cpp; docs/VR_PERFORMANCE.md, "Weather quads"): between OP_WEATHER_QUADS
 // 1 and 0 (the weather packets' draw functions), consecutive draws with the same arguments (a small indexed strip or
 // triangle list, one instance, base vertex 0) join a run while the only registers written between them are attribute
@@ -1818,20 +1981,82 @@ constexpr uint32 kAttrBuf0 = mmSQ_VTX_ATTRIBUTE_BLOCK_START;  // its 7 words: ad
 constexpr uint32 kWeatherMax = 256;                           // pieces in a run
 constexpr uint32 kWeatherRingBytes = 4u << 20;                // the copied vertices' ring (many frames' worth)
 constexpr uint32 kWeatherPieceMax = 4096;                     // a piece's vertex buffer, bytes
+constexpr uint32 kMeshPieceMax = 65536;                       // (a mesh run's: group A, mesh_run_draw)
+constexpr uint32 kMeshRingBytes = 16u << 20;                  // (a mesh run's vertices' own ring: ~1 MiB a frame)
 int g_weatherDepth = 0;                                       // inside OP_WEATHER_QUADS brackets (nested: counted)
+// (2026-12-03) a pixel-shader uniform block's address may differ from quad to quad too: the game's particles give each
+// quad its own colour block (PS block 2, register E25E: ~966 of ~978 particle draws a frame ended a run there, the
+// owner's PS VR2 log in rain). Each quad's addresses are kept (WeatherRun::ps); the joined draw reads each quad's own
+// block by its piece number (gfx/draw_batch.h Pieces), or the quads are drawn one by one with their own blocks
+constexpr uint32 kPsBlock0 = mmSQ_PS_UNIFORM_BLOCK_START;     // 16 blocks of 7 words: address, size - 1, ...
+// (and the vertex shader's: each particle's own vertex block 4, E7FC, the next register to end their runs, 526 a frame,
+// once E25E no longer did: the owner's next log)
+constexpr uint32 kVsBlock0 = mmSQ_VTX_UNIFORM_BLOCK_START;
+constexpr uint32 kWeatherUniformRingBytes = 4u << 20;         // the per-piece blocks' ring (many frames' worth)
+inline bool weather_ps_addr(uint32 reg) {
+    return (reg >= kPsBlock0 && reg < kPsBlock0 + 16 * 7 && (reg - kPsBlock0) % 7 == 0) ||
+           (reg >= kVsBlock0 && reg < kVsBlock0 + 16 * 7 && (reg - kVsBlock0) % 7 == 0);
+}
+// a register a held run lets change between its quads: attribute buffer 0's address, the fetch shader's, a pixel- or
+// vertex-shader uniform block's address
+inline bool weather_free_reg(uint32 reg) { return reg == kAttrBuf0 || reg == mmSQ_PGM_START_FS || weather_ps_addr(reg); }
 struct WeatherRun {
     bool on = false;
     uint32 args[6] = {};
     uint32 pieces = 0, size = 0, stride = 0, fs = 0, fsBytes = 0;
     uint32 addrs[kWeatherMax] = {};
+    uint32 ps[kWeatherMax][16] = {};  // each quad's pixel-shader uniform block addresses
+    uint32 vs[kWeatherMax][16] = {};  // and vertex-shader ones
+    // (2026-12-04, group A: mesh_run_draw) a mesh run: each piece its own index range (count, address) and base vertex;
+    // a weather or box run's are all its arguments'
+    bool mesh = false;
+    uint32 counts[kWeatherMax] = {}, idx[kWeatherMax] = {}, bases[kWeatherMax] = {};
 };
 WeatherRun g_wrun;
 uint64_t g_wRuns = 0, g_wPieces = 0, g_wSingles = 0, g_wFallbacks = 0, g_wFrame0 = 0;
+uint64_t g_wBlockRuns = 0, g_wBlockRefused = 0;  // (joined runs with per-quad blocks; such runs the renderer drew quad by quad)
 // (why a draw in the brackets did not join: logged every 600 frames, also when nothing joined)
 uint64_t g_wMarkers = 0, g_wDraws = 0, g_wNotIndexed = 0, g_wPrim = 0, g_wCount = 0, g_wBase = 0, g_wInstances = 0,
          g_wBuffer = 0, g_wFetch = 0, g_wArgs = 0, g_wSize = 0, g_wFetchDiffers = 0, g_wFull = 0, g_wEndWrite = 0,
          g_wEndOp = 0;
 uint32 g_wEndReg = 0;  // the last register a write ended a run with
+// (2026-12-02, a PS VR2 player's Earth Temple: 515 draws a frame in one bracket, none joined, "ended by a write" with
+// only the last register named) per bracketed function (OP_WEATHER_QUADS' second word, weather_quads.cpp; 0: the
+// game's particles) its draws, runs joined and runs a write ended; and every register a write ended a run with, its
+// count and the last values (before, written). Logged with the weather lines every 600 frames; the render thread's own
+uint32 g_wOwner = 0;  // the outermost bracket's function
+struct WeatherOwner { uint32 owner = 0; uint64_t draws = 0, joined = 0, endWrites = 0; };
+WeatherOwner g_wOwners[12];
+struct WeatherEndReg { uint32 reg = 0; uint64_t n = 0; uint32 before = 0, written = 0; };
+WeatherEndReg g_wEndRegs[16];
+WeatherOwner& weather_owner() {
+    for (auto& o : g_wOwners)
+        if (o.owner == g_wOwner && (o.draws || o.joined || o.endWrites)) return o;
+    for (auto& o : g_wOwners)
+        if (!o.draws && !o.joined && !o.endWrites) return o.owner = g_wOwner, o;
+    return g_wOwners[11];
+}
+void weather_note_end_reg(uint32 reg, uint32 before, uint32 written) {
+    ++weather_owner().endWrites;
+    for (auto& r : g_wEndRegs)
+        if (r.n && r.reg == reg) return void(++r.n), void(r.before = before), void(r.written = written);
+    for (auto& r : g_wEndRegs)
+        if (!r.n) return void(r = {reg, 1, before, written});
+}
+const char* weather_owner_name(uint32 a) {
+    switch (a) {
+    case 0: return "the game's particles";
+    case 1: return "group D's boxes (box_run_draw, outside the brackets)";
+    case 2: return "group A's meshes (mesh_run_draw, outside the brackets)";
+    case 0x0257E9DC: return "sun"; case 0x0257EF00: return "sun lens flare";
+    case 0x0257F804: return "rain splashes"; case 0x0257FB4C: return "rain streaks";
+    case 0x02580870: return "snow splashes"; case 0x02580B98: return "snow";
+    case 0x02581060: return "stars"; case 0x025817B0: return "poison mist";
+    case 0x02581C34: return "floating sparkles (housi)"; case 0x025820F4: return "cloud shadows";
+    case 0x02582650: return "waves"; case 0x02575B6C: return "sky clouds (drawVrkumo)";
+    default: return "?";
+    }
+}
 std::atomic<uint64_t> g_particleStat{0};  // (the game's particles bracketed: particle_bracket, counted on the game's thread)
 // a fetch shader's length in bytes as the renderer reads it (vk::get_fetch_shader: the host's decoded form, the compact
 // form, or SQ_PGM_SIZE_FS); 0 when it cannot be read
@@ -1849,35 +2074,40 @@ uint32 fetch_shader_bytes(uint32 address) {
     const uint32 size = g_regs[mmSQ_PGM_START_FS + 1] << 3;
     return size && size <= 0x1000 && uint64_t(address) + size <= 0x100000000ull ? size : 0;
 }
-bool weather_shape(Op op, const uint32* p, uint32 n) {
+bool weather_shape(Op op, const uint32* p, uint32 n, bool mesh = false) {
     if (op != OP_DRAW_INDEXED || n != 6 || !index_type_known(p[2])) return ++g_wNotIndexed, false;
     if (!(p[0] == kPrimTriangleStrip || p[0] == kPrimTriangles)) return ++g_wPrim, false;
-    if (p[1] < 3 || p[1] > 64) return ++g_wCount, false;
-    if (p[4] != 0) return ++g_wBase, false;
+    if (p[1] < 3 || p[1] > (mesh ? 4096u : 64u)) return ++g_wCount, false;
+    if (p[4] != 0 && !mesh) return ++g_wBase, false;
     if (p[5] != 1) return ++g_wInstances, false;
     const uint32 addr = g_regs[kAttrBuf0], size = g_regs[kAttrBuf0 + 1] + 1, stride = (g_regs[kAttrBuf0 + 2] >> 11) & 0xFFFF;
-    if (!(addr && size && size <= kWeatherPieceMax && stride && stride <= size)) return ++g_wBuffer, false;
+    if (!(addr && size && size <= (mesh ? kMeshPieceMax : kWeatherPieceMax) && stride && stride <= size))
+        return ++g_wBuffer, false;
     return true;
 }
 // another piece of the held run: the same arguments, buffer size and stride, the same fetch shader's bytes
 bool weather_continues(const uint32* p) {
     const WeatherRun& w = g_wrun;
     if (w.pieces >= kWeatherMax) return ++g_wFull, false;
-    if (memcmp(p, w.args, sizeof w.args)) return ++g_wArgs, false;
+    // (a mesh run: the same primitive, index type and instances; each piece its own index range and base vertex)
+    if (w.mesh ? (p[0] != w.args[0] || p[2] != w.args[2] || p[5] != w.args[5]) : memcmp(p, w.args, sizeof w.args) != 0)
+        return ++g_wArgs, false;
     if (g_regs[kAttrBuf0 + 1] + 1 != w.size || ((g_regs[kAttrBuf0 + 2] >> 11) & 0xFFFF) != w.stride) return ++g_wSize, false;
     const uint32 fs = g_regs[mmSQ_PGM_START_FS] << 8;
     if (fs == w.fs) return true;
     if (fetch_shader_bytes(fs) == w.fsBytes && !memcmp(mem::ptr(fs), mem::ptr(w.fs), w.fsBytes)) return true;
     return ++g_wFetchDiffers, false;
 }
-// a register write while a run is held: only attribute buffer 0's address and the fetch shader's address may change
+// a register write while a run is held: only attribute buffer 0's address, the fetch shader's address and the pixel
+// shader's uniform blocks' addresses may change (weather_free_reg)
 bool weather_write_continues(const uint32* p, uint32 n) {
     if (!n) return true;
     const uint32 first = p[0], count = n - 1;
     if (first >= kNumRegs || count > kNumRegs - first) return false;
     for (uint32 i = 0; i < count; ++i) {
         const uint32 reg = first + i;
-        if (g_regs[reg] != p[1 + i] && reg != kAttrBuf0 && reg != mmSQ_PGM_START_FS) return g_wEndReg = reg, false;
+        if (g_regs[reg] != p[1 + i] && !weather_free_reg(reg))
+            return weather_note_end_reg(reg, g_regs[reg], p[1 + i]), g_wEndReg = reg, false;
     }
     return true;
 }
@@ -1888,10 +2118,12 @@ void weather_stats() {
     const uint64_t frame = render::frame_count();
     if (frame < g_wFrame0 + 600) return;
     if (g_wFrame0) {
-        LOG("[gx2] weather quads per frame: %.1f runs drawn as one draw each (%.1f quads in them), %.1f drawn alone, "
-            "%.1f runs drawn piece by piece (too large, or a restart index); brackets %.1f, draws in them %.1f (the "
-            "game's particles among them: %.1f)",
-            g_wRuns / 600.0, g_wPieces / 600.0, g_wSingles / 600.0, g_wFallbacks / 600.0, g_wMarkers / 600.0, g_wDraws / 600.0,
+        LOG("[gx2] weather quads per frame: %.1f runs drawn as one draw each (%.1f quads in them; %.1f of the runs with "
+            "each quad's own pixel-shader blocks), %.1f drawn alone, %.1f runs drawn piece by piece (too large, or a "
+            "restart index; %.1f of them the renderer's: its piece variants being made or refused); brackets %.1f, draws "
+            "in them %.1f (the game's particles among them: %.1f)",
+            g_wRuns / 600.0, g_wPieces / 600.0, g_wBlockRuns / 600.0, g_wSingles / 600.0, g_wFallbacks / 600.0,
+            g_wBlockRefused / 600.0, g_wMarkers / 600.0, g_wDraws / 600.0,
             g_particleStat.exchange(0, std::memory_order_relaxed) / 600.0);
         LOG("[gx2]   not joined: shape (op/index type %.1f, primitive %.1f, count %.1f, base vertex %.1f, instances %.1f, "
             "vertex buffer %.1f); after a run's draw: arguments %.1f, buffer size/stride %.1f, fetch shader bytes %.1f, "
@@ -1899,8 +2131,27 @@ void weather_stats() {
             g_wNotIndexed / 600.0, g_wPrim / 600.0, g_wCount / 600.0, g_wBase / 600.0, g_wInstances / 600.0, g_wBuffer / 600.0,
             g_wArgs / 600.0, g_wSize / 600.0, g_wFetchDiffers / 600.0, g_wFull / 600.0, g_wEndWrite / 600.0, g_wEndReg,
             g_wEndOp / 600.0);
+        std::string by;
+        char b[200];
+        for (const auto& o : g_wOwners)
+            if (o.draws || o.endWrites) {
+                std::snprintf(b, sizeof b, "; %08X %s: %.1f draws, %.1f quads in runs drawn as one, %.1f runs a write ended",
+                              o.owner, weather_owner_name(o.owner), o.draws / 600.0, o.joined / 600.0, o.endWrites / 600.0);
+                by += b;
+            }
+        std::string regs;
+        for (const auto& r : g_wEndRegs)
+            if (r.n) {
+                std::snprintf(b, sizeof b, "; %04X %.1f (last %08X -> %08X)", r.reg, r.n / 600.0, r.before, r.written);
+                regs += b;
+            }
+        if (!by.empty())
+            LOG("[gx2]   weather brackets by function, per frame%s; registers that ended runs, per frame%s", by.c_str(),
+                regs.empty() ? "; none" : regs.c_str());
     }
-    g_wRuns = g_wPieces = g_wSingles = g_wFallbacks = 0;
+    for (auto& o : g_wOwners) o = {};
+    for (auto& r : g_wEndRegs) r = {};
+    g_wRuns = g_wPieces = g_wSingles = g_wFallbacks = g_wBlockRuns = g_wBlockRefused = 0;
     g_wMarkers = g_wDraws = g_wNotIndexed = g_wPrim = g_wCount = g_wBase = g_wInstances = g_wBuffer = g_wFetch = g_wArgs =
         g_wSize = g_wFetchDiffers = g_wFull = g_wEndWrite = g_wEndOp = 0;
     g_wFrame0 = frame;
@@ -1910,79 +2161,206 @@ static void weather_flush() {
     if (!g_wrun.on) return;
     g_wrun.on = false;
     WeatherRun& w = g_wrun;
-    // (the registers now may already hold the next draw's buffer and fetch shader: put back after this run)
-    const uint32 savedAddr = g_regs[kAttrBuf0], savedSize = g_regs[kAttrBuf0 + 1], savedFs = g_regs[mmSQ_PGM_START_FS];
+    // the pixel- and vertex-shader blocks whose address differs between the quads
+    uint32 psMask = 0, vsMask = 0;
+    for (uint32 k = 1; k < w.pieces; ++k)
+        for (uint32 i = 0; i < 16; ++i) {
+            if (w.ps[k][i] != w.ps[0][i]) psMask |= 1u << i;
+            if (w.vs[k][i] != w.vs[0][i]) vsMask |= 1u << i;
+        }
+    // each stage's per-quad blocks: its registers' base, the blocks, each quad's addresses
+    struct Stage { uint32 base, mask; uint32 (*addrs)[16]; };
+    const Stage stages[2] = {{kPsBlock0, psMask, w.ps}, {kVsBlock0, vsMask, w.vs}};
+    // (the registers now may already hold the next draw's buffer, fetch shader and blocks: put back after this run)
     struct Restore {
-        uint32 a, s, f;
-        ~Restore() { weather_set_reg(kAttrBuf0, a), weather_set_reg(kAttrBuf0 + 1, s), weather_set_reg(mmSQ_PGM_START_FS, f); }
-    } restore{savedAddr, savedSize, savedFs};
+        uint32 a = 0, s = 0, f = 0, mask[2] = {}, addr[2][16] = {}, size[2][16] = {};
+        ~Restore() {
+            weather_set_reg(kAttrBuf0, a), weather_set_reg(kAttrBuf0 + 1, s), weather_set_reg(mmSQ_PGM_START_FS, f);
+            for (uint32 st = 0; st < 2; ++st)
+                for (uint32 i = 0; i < 16; ++i)
+                    if (mask[st] >> i & 1) {
+                        const uint32 base = st ? kVsBlock0 : kPsBlock0;
+                        weather_set_reg(base + i * 7, addr[st][i]), weather_set_reg(base + i * 7 + 1, size[st][i]);
+                    }
+        }
+    } restore;
+    restore.a = g_regs[kAttrBuf0], restore.s = g_regs[kAttrBuf0 + 1], restore.f = g_regs[mmSQ_PGM_START_FS];
+    for (uint32 st = 0; st < 2; ++st) {
+        restore.mask[st] = stages[st].mask;
+        for (uint32 i = 0; i < 16; ++i)
+            if (stages[st].mask >> i & 1)
+                restore.addr[st][i] = g_regs[stages[st].base + i * 7], restore.size[st][i] = g_regs[stages[st].base + i * 7 + 1];
+    }
     weather_set_reg(mmSQ_PGM_START_FS, w.fs >> 8);
     auto draw_one = [&](uint32 k) {
         weather_set_reg(kAttrBuf0, w.addrs[k]);
         weather_set_reg(kAttrBuf0 + 1, w.size - 1);
-        held_draw(OP_DRAW_INDEXED, w.args, 1);
+        for (uint32 st = 0; st < 2; ++st)
+            for (uint32 i = 0; i < 16; ++i)
+                if (stages[st].mask >> i & 1)
+                    weather_set_reg(stages[st].base + i * 7, stages[st].addrs[k][i]),
+                        weather_set_reg(stages[st].base + i * 7 + 1, restore.size[st][i]);
+        uint32 one[6];
+        memcpy(one, w.args, sizeof one);
+        one[1] = w.counts[k], one[3] = w.idx[k], one[4] = w.bases[k];
+        held_draw(OP_DRAW_INDEXED, one, 1);
         g_dirty_groups = 0;
     };
     g_last.valid = false;
     if (w.pieces == 1) { draw_one(0); ++g_wSingles; weather_stats(); return; }
-    // the pieces' vertices, one after another (each padded to a whole number of vertices)
-    static uint32 ring = 0, at = 0;
-    const uint32 pad = (w.size + w.stride - 1) / w.stride * w.stride, bytes = pad * w.pieces;
-    if (!ring) ring = mem::host_alloc(kWeatherRingBytes, 0x100);
-    if (!ring || bytes > kWeatherRingBytes / 8) {
+    // the per-quad blocks: each quad's at its piece's place, `stride` apart (the block's size rounded to 16), the
+    // renderer's pieces at most per draw (gfx/draw_batch.h pieces_capacity)
+    draw_batch::Pieces pieces;
+    uint32 largest = 0;
+    for (uint32 st = 0; st < 2; ++st)
+        for (uint32 i = 0; i < 16; ++i)
+            if (stages[st].mask >> i & 1) {
+                const uint32 size = restore.size[st][i] + 1;
+                uint32& stride = st ? pieces.vsStride[i] : pieces.stride[i];
+                stride = size <= 0x10000 ? (size + 15) & ~15u : 0;
+                largest = std::max(largest, stride ? stride : 0x10000u);
+            }
+    const bool perQuad = psMask || vsMask;
+    pieces.blocks = psMask;
+    pieces.vsBlocks = vsMask;
+    pieces.capacity = perQuad ? draw_batch::pieces_capacity(largest) : 0;
+    // (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md step 1) the per-piece areas sized for this run, not always for the
+    // most a draw may hold: a power of two of the run's pieces, 8 at least (one variant per size class, made once). Sea
+    // room 33: 105-138 runs a frame of ~5 pieces each, every per-piece block an area of up to 256 pieces (16 KiB) copied
+    // whole at each draw (the render thread's memcpy 0.27 -> 1.02 ms a pass in the particle spikes). Exact: each piece
+    // reads only its own place (ww_piece < the run's pieces). WWHD_VK_PIECE_AREA_FULL=1: the full area as before
+    static const bool fullArea = [] { const char* e = getenv("WWHD_VK_PIECE_AREA_FULL"); return e && *e == '1'; }();
+    if (perQuad && !fullArea && pieces.capacity >= 8) {
+        uint32 cls = 8;
+        while (cls < w.pieces && cls < pieces.capacity) cls <<= 1;
+        pieces.capacity = std::min(cls, pieces.capacity);
+    }
+    if (perQuad && pieces.capacity < 2) {  // (a block too large for two pieces: quad by quad, as before)
         for (uint32 k = 0; k < w.pieces; ++k) draw_one(k);
         ++g_wFallbacks;
         weather_stats();
         return;
     }
-    const uint32 step = (bytes + 0xFF) & ~0xFFu;
-    if (at + step > kWeatherRingBytes) at = 0;
-    const uint32 dst = ring + at;
-    at += step;
-    for (uint32 k = 0; k < w.pieces; ++k) {
-        uint8_t* out = (uint8_t*)mem::ptr(dst + k * pad);
-        memcpy(out, mem::ptr(w.addrs[k]), w.size);
-        if (pad > w.size) memset(out + w.size, 0, pad - w.size);
+    const uint32 pad = (w.size + w.stride - 1) / w.stride * w.stride;
+    static uint32 wring = 0, wat = 0, mring = 0, mat = 0;
+    const uint32 ringBytes = w.mesh ? kMeshRingBytes : kWeatherRingBytes;
+    uint32& ring = w.mesh ? mring : wring;
+    uint32& at = w.mesh ? mat : wat;
+    if (!ring) { ring = mem::host_alloc(ringBytes, 0x100); host_rings::add(ring, ringBytes); }
+    uint32 chunk = perQuad ? pieces.capacity : w.pieces;
+    if (w.mesh) chunk = std::max(1u, std::min(chunk, std::min(kIndexRunMax, ringBytes / 8 / std::max(pad, 1u))));
+    for (uint32 first = 0; first < w.pieces; first += chunk) {
+        const uint32 n = std::min(chunk, w.pieces - first);
+        if (n == 1) { draw_one(first); ++g_wSingles; continue; }
+        auto one_by_one = [&] {
+            for (uint32 k = first; k < first + n; ++k) draw_one(k);
+            ++g_wFallbacks;
+        };
+        // the pieces' vertices, one after another (each padded to a whole number of vertices)
+        const uint32 bytes = pad * n;
+        if (!ring || bytes > ringBytes / 8) { one_by_one(); continue; }
+        const uint32 step = (bytes + 0xFF) & ~0xFFu;
+        if (at + step > ringBytes) at = 0;
+        const uint32 dst = ring + at;
+        at += step;
+        for (uint32 k = 0; k < n; ++k) {
+            uint8_t* out = (uint8_t*)mem::ptr(dst + k * pad);
+            memcpy(out, mem::ptr(w.addrs[first + k]), w.size);
+            if (pad > w.size) memset(out + w.size, 0, pad - w.size);
+        }
+        // the indices: the draw-run gather, each piece's base vertex where its copy starts
+        IndexRun& r = g_irun;
+        r.on = false;
+        r.op = OP_DRAW_INDEXED, r.n = 6;
+        memcpy(r.args, w.args, sizeof w.args);
+        r.pieces = r.total = 0;
+        r.contiguous = false, r.oneBase = false;
+        for (uint32 k = 0; k < n; ++k) {
+            r.counts[k] = w.counts[first + k], r.addrs[k] = w.idx[first + k];
+            r.bases[k] = k * (pad / w.stride) + w.bases[first + k];
+            r.total += w.counts[first + k];
+            ++r.pieces;
+        }
+        uint32 minBase = r.bases[0];  // (gather_indices rebases from the smallest base: the draw's base vertex)
+        for (uint32 k = 1; k < n; ++k) minBase = std::min(minBase, r.bases[k]);
+        uint32 type = 0, count = 0;
+        const uint32 indices = gather_indices(type, count);
+        r.pieces = r.total = 0;
+        if (!indices) { one_by_one(); continue; }
+        // the per-quad blocks' pieces, each block's own place in the uniform ring (capacity strides: the size its
+        // registers give the renderer, as the variant's array declares)
+        if (perQuad) {
+            static uint32 uring = 0, uat = 0;
+            if (!uring) { uring = mem::host_alloc(kWeatherUniformRingBytes, 0x100); host_rings::add(uring, kWeatherUniformRingBytes); }
+            uint32 need = 0;
+            for (uint32 st = 0; st < 2; ++st)
+                for (uint32 i = 0; i < 16; ++i)
+                    if (stages[st].mask >> i & 1) need += (pieces.capacity * (st ? pieces.vsStride[i] : pieces.stride[i]) + 0xFF) & ~0xFFu;
+            if (!uring || need > kWeatherUniformRingBytes / 8) { one_by_one(); continue; }
+            if (uat + need > kWeatherUniformRingBytes) uat = 0;
+            static const bool submittedOn = submitted_uniforms_enabled();
+            for (uint32 st = 0; st < 2; ++st)
+                for (uint32 i = 0; i < 16; ++i) {
+                    if (!(stages[st].mask >> i & 1)) continue;
+                    const uint32 stride = st ? pieces.vsStride[i] : pieces.stride[i], size = restore.size[st][i] + 1;
+                    const uint32 area = pieces.capacity * stride, udst = uring + uat;
+                    uat += (area + 0xFF) & ~0xFFu;
+                    uint8_t* out = (uint8_t*)mem::ptr(udst);
+                    for (uint32 k = 0; k < n; ++k) {
+                        const uint32 addr = stages[st].addrs[first + k][i];
+                        const uint8_t* submitted = addr && submittedOn ? submitted_uniform_block(addr, size) : nullptr;
+                        const uint8_t* src = submitted ? submitted : addr ? (const uint8_t*)mem::ptr(addr) : nullptr;
+                        if (src) memcpy(out + k * stride, src, size);
+                        else memset(out + k * stride, 0, size);
+                        if (stride > size) memset(out + k * stride + size, 0, stride - size);
+                    }
+                    // (the slots past this run's n are never read: each piece reads its own, ww_piece < n; zeroing
+                    // them cost a 16 KiB fill a run, ~2 MiB a frame in a particle-heavy scene, 2026-12-04)
+                    weather_set_reg(stages[st].base + i * 7, udst);
+                    weather_set_reg(stages[st].base + i * 7 + 1, area - 1);
+                }
+        }
+        weather_set_reg(kAttrBuf0, dst);
+        weather_set_reg(kAttrBuf0 + 1, bytes - 1);
+        uint32 a[6];
+        memcpy(a, w.args, sizeof a);
+        a[1] = count, a[2] = type, a[3] = indices, a[4] = minBase;
+        if (perQuad) {
+            pieces.count = n;
+            pieces.verticesPerPiece = pad / w.stride;
+            draw_batch::pieces() = &pieces;
+            draw_batch::consumed() = false;
+            held_draw(OP_DRAW_INDEXED, a, 1);
+            draw_batch::pieces() = nullptr;
+            g_dirty_groups = 0;
+            if (!draw_batch::consumed()) {  // (the renderer drew nothing: quad by quad with their own blocks)
+                ++g_wBlockRefused;
+                one_by_one();
+                continue;
+            }
+            ++g_wBlockRuns;
+        } else {
+            held_draw(OP_DRAW_INDEXED, a, 1);
+            g_dirty_groups = 0;
+        }
+        ++g_wRuns;
+        g_wPieces += n;
+        weather_owner().joined += n;
     }
-    // the indices: the draw-run gather, each piece's base vertex where its copy starts
-    IndexRun& r = g_irun;
-    r.on = false;
-    r.op = OP_DRAW_INDEXED, r.n = 6;
-    memcpy(r.args, w.args, sizeof w.args);
-    r.pieces = r.total = 0;
-    r.contiguous = false, r.oneBase = false;
-    for (uint32 k = 0; k < w.pieces; ++k) {
-        r.counts[k] = w.args[1], r.addrs[k] = w.args[3], r.bases[k] = k * (pad / w.stride);
-        r.total += w.args[1];
-        ++r.pieces;
-    }
-    uint32 type = 0, count = 0;
-    const uint32 indices = gather_indices(type, count);
-    r.pieces = r.total = 0;
-    if (!indices) {
-        for (uint32 k = 0; k < w.pieces; ++k) draw_one(k);
-        ++g_wFallbacks;
-        weather_stats();
-        return;
-    }
-    weather_set_reg(kAttrBuf0, dst);
-    weather_set_reg(kAttrBuf0 + 1, bytes - 1);
-    uint32 a[6];
-    memcpy(a, w.args, sizeof a);
-    a[1] = count, a[2] = type, a[3] = indices, a[4] = 0;
-    held_draw(OP_DRAW_INDEXED, a, 1);
-    g_dirty_groups = 0;
-    ++g_wRuns;
-    g_wPieces += w.pieces;
     weather_stats();
 }
 // a draw inside the weather brackets: joins the held weather run, or starts one (true), or is not a weather quad
-static bool weather_draw(Op op, const uint32* p, uint32 n) {
-    if (!g_weatherDepth || g_observer) return false;
+// box: group D (box_run_draw); mesh: group A (mesh_run_draw), outside the brackets
+static bool weather_draw(Op op, const uint32* p, uint32 n, bool box = false, bool mesh = false) {
+    if ((!g_weatherDepth && !box && !mesh) || g_observer) return false;
+    if (!g_weatherDepth && (box || mesh)) g_wOwner = mesh ? 2 : 1;  // (weather_owner_name)
     ++g_wDraws;
-    if (!weather_shape(op, p, n)) { weather_flush(); return false; }
+    ++weather_owner().draws;
+    if (!weather_shape(op, p, n, mesh)) { weather_flush(); return false; }
     WeatherRun& w = g_wrun;
-    if (w.on && weather_continues(p)) {
+    if (w.on && w.mesh == mesh && weather_continues(p)) {
+        for (uint32 i = 0; i < 16; ++i) w.ps[w.pieces][i] = g_regs[kPsBlock0 + i * 7], w.vs[w.pieces][i] = g_regs[kVsBlock0 + i * 7];
+        w.counts[w.pieces] = p[1], w.idx[w.pieces] = p[3], w.bases[w.pieces] = p[4];
         w.addrs[w.pieces++] = g_regs[kAttrBuf0];
         return true;
     }
@@ -1997,9 +2375,168 @@ static bool weather_draw(Op op, const uint32* p, uint32 n) {
     w.size = g_regs[kAttrBuf0 + 1] + 1, w.stride = (g_regs[kAttrBuf0 + 2] >> 11) & 0xFFFF;
     w.fs = fs, w.fsBytes = fsBytes;
     w.pieces = 0;
+    w.mesh = mesh;
+    for (uint32 i = 0; i < 16; ++i) w.ps[0][i] = g_regs[kPsBlock0 + i * 7], w.vs[0][i] = g_regs[kVsBlock0 + i * 7];
+    w.counts[0] = p[1], w.idx[0] = p[3], w.bases[0] = p[4];
     w.addrs[w.pieces++] = g_regs[kAttrBuf0];
     return true;
 }
+// ---- group D joined (2026-12-04, the owner: "combine C and D into 1 draw"): the owner's PC run with
+// WWHD_VK_INDEX_RUN_STATS=1 had one shader pair (code EB506631C85D4084 / 7DC187AC0E4A1D19) drawing the same 36-index
+// triangle list (32-bit indices) 30 to 34 times a frame, every draw the same as the last but for its vertex-shader
+// blocks' addresses (E7E7, E7EE, E7FC) and its pixel-shader blocks' (E25E, E265): none joined (the same-state runs
+// allow only vertex-shader block addresses). Those are exactly the changes the weather quads' runs allow (weather_free_reg),
+// and their joined draw gives each piece its own blocks (draw_batch::Pieces, the renderer's piece variants). So those
+// draws go through weather_draw outside the brackets too: the same shape checks, the same fallback (piece by piece with
+// their own blocks when the renderer refuses). Known by the programs' code, only for that shape; the hash only when the
+// shader pair changes. WWHD_VK_BOX_RUNS=0 draws them one by one as before. Log: the weather line's owner "group D's boxes"
+static bool box_run_draw(Op op, const uint32* p) {
+    static const bool on = [] { const char* e = getenv("WWHD_VK_BOX_RUNS"); return !(e && *e == '0'); }();
+    if (!on || op != OP_DRAW_INDEXED || p[0] != kPrimTriangles || p[1] != 36 || (p[2] != 9 && p[2] != 1)) return false;
+    static uint32 lastVs = 0, lastPs = 0;
+    static bool lastBox = false;
+    const uint32 vs = g_regs[mmSQ_PGM_START_VS], ps = g_regs[mmSQ_PGM_START_PS];
+    if (vs != lastVs || ps != lastPs) {
+        lastVs = vs, lastPs = ps;
+        lastBox = program_signature(vs) == 0xEB506631C85D4084ull && program_signature(ps) == 0x7DC187AC0E4A1D19ull;
+    }
+    return lastBox;
+}
+// ---- group A joined (2026-12-04, the owner: "do A"): the owner's PC run with WWHD_VK_INDEX_RUN_STATS=1 had three
+// shader pairs (code 8AF2789E881D33FF / F97949E475ED0D3D, F5D51D70B7CDC83B / 06952BF443255AA5, 32CFE182E178A79A /
+// A7F4928F4F10ECCC) drawing triangle lists of 146 to 214 16-bit indices, about 300 draws a frame on average (up to ~590),
+// none joined: every draw a different mesh (the same draw as the last 0 %), changing only attribute buffer 0's address
+// (E8C0), the fetch shader's (A225) and vertex-shader block 1's (E7E7). The weather runs allow those changes; a mesh run
+// (WeatherRun::mesh) also lets each piece have its own index range and base vertex: each piece's vertex buffer is copied
+// into a ring of its own one after another, the indices gathered with each piece's base where its copy starts
+// (gather_indices), each piece's blocks its own (draw_batch::Pieces), the same fallback. Larger pieces than a quad's
+// (kMeshPieceMax, chunks within an eighth of the ring). Known by the programs' code, only triangle lists of 100 to 400
+// indices; the hash only when the shader pair changes. WWHD_VK_MESH_RUNS=0 draws them one by one as before. Log: the
+// weather line's owner "group A's meshes"
+static bool mesh_run_draw(Op op, const uint32* p) {
+    static const bool on = [] { const char* e = getenv("WWHD_VK_MESH_RUNS"); return !(e && *e == '0'); }();
+    if (!on || op != OP_DRAW_INDEXED || p[0] != kPrimTriangles || p[1] < 100 || p[1] > 400 || p[5] != 1) return false;
+    static uint32 lastVs = 0, lastPs = 0;
+    static bool lastMesh = false;
+    const uint32 vs = g_regs[mmSQ_PGM_START_VS], ps = g_regs[mmSQ_PGM_START_PS];
+    if (vs != lastVs || ps != lastPs) {
+        lastVs = vs, lastPs = ps;
+        const uint64_t v = program_signature(vs), f = program_signature(ps);
+        lastMesh = (v == 0x8AF2789E881D33FFull && f == 0xF97949E475ED0D3Dull) ||
+                   (v == 0xF5D51D70B7CDC83Bull && f == 0x06952BF443255AA5ull) ||
+                   (v == 0x32CFE182E178A79Aull && f == 0xA7F4928F4F10ECCCull);
+    }
+    return lastMesh;
+}
+#if WWHD_WEATHER_DEFER
+// ---- weather quads: register writes set aside while a run is held (2026-12-02, Quest only for now)
+// A Quest 3S player's log: ~185 weather and particle quads a frame drawn one by one (~3 ms of the render thread), all
+// but none of their runs ended by a register write, the last one named the depth control (A200); the game's particle
+// code (0282D680 and its siblings) builds a whole render state and applies it again around its draws. A write that
+// changes a register the run does not allow ended the run at once, even when the registers are back to the run's
+// values by its next quad. Now such a write, and every write after it, is set aside (not applied) while the run is
+// held. At the next draw: when every register the set-aside writes name, other than attribute buffer 0's address and
+// the fetch shader's (the ones a run allows), ends where it is now, in the registers and the context's shadow, the
+// writes change nothing for that draw: only the allowed registers' last values are applied, and the quad goes on to
+// join the run as before (weather_draw). Otherwise, and at any other op (the bracket's end, a swap, a clear...), the
+// run is drawn first with the registers it was held with (as before), then the set-aside writes are applied in their
+// order. A full buffer does the same. Off with the draw observer or the replay check (weather_draw does not run)
+namespace {
+struct WeatherPending {
+    static constexpr uint32 kWords = 512, kOps = 64;
+    uint32 words[kWords];
+    uint32 at[kOps], len[kOps];
+    uint32 ops = 0, used = 0;
+};
+WeatherPending g_wpend;
+uint64_t g_wUndone = 0;  // (writes set aside and found undone at the next quad: kept for the stats line's reader)
+// a write the held run allows: it changes nothing, or only attribute buffer 0's address or the fetch shader's address
+bool weather_write_allowed(const uint32* p, uint32 n) {
+    if (!n) return true;
+    const uint32 first = p[0], count = n - 1;
+    if (first >= kNumRegs || count > kNumRegs - first) return false;
+    for (uint32 i = 0; i < count; ++i) {
+        const uint32 reg = first + i;
+        if (g_regs[reg] != p[1 + i] && !weather_free_reg(reg)) return false;
+    }
+    return true;
+}
+bool weather_defer(const uint32* p, uint32 n) {
+    WeatherPending& w = g_wpend;
+    if (n < 2 || p[0] >= kNumRegs || n - 1 > kNumRegs - p[0] || w.ops >= w.kOps || w.used + n > w.kWords) return false;
+    memcpy(&w.words[w.used], p, n * 4);
+    w.at[w.ops] = w.used, w.len[w.ops] = n;
+    ++w.ops, w.used += n;
+    return true;
+}
+// the first register the set-aside writes leave at another value than now (in the registers or the shadow), or
+// kNumRegs: none (only the allowed ones change); lastOut: the value they leave it at
+uint32 weather_pending_changes_of(const WeatherPending& w, uint32& lastOut) {
+    for (uint32 k = 0; k < w.ops; ++k) {
+        const uint32* p = &w.words[w.at[k]];
+        for (uint32 i = 0; i + 1 < w.len[k]; ++i) {
+            const uint32 reg = p[0] + i;
+            if (weather_free_reg(reg)) continue;
+            // the last value the set-aside writes give reg
+            uint32 last = p[1 + i];
+            for (uint32 j = k + 1; j < w.ops; ++j) {
+                const uint32* q = &w.words[w.at[j]];
+                if (reg >= q[0] && reg < q[0] + w.len[j] - 1) last = q[1 + reg - q[0]];
+            }
+            if (last != g_regs[reg] || (g_shadow && last != g_shadow[reg])) return lastOut = last, reg;
+        }
+    }
+    return kNumRegs;
+}
+void weather_resolve(Op op) {
+    WeatherPending w = g_wpend;  // (a copy: the writes applied below come back through execute_one)
+    g_wpend.ops = g_wpend.used = 0;
+    uint32 changedTo = 0;
+    const uint32 changed = weather_pending_changes_of(w, changedTo);
+    if ((op == OP_DRAW_INDEXED || op == OP_DRAW) && changed == kNumRegs && g_wrun.on) {
+        // undone by this quad: only attribute buffer 0's and the fetch shader's last values are applied (the blocks
+        // written still marked, as same_regs marks a write it drops)
+        ++g_wUndone;
+        for (uint32 k = 0; k < w.ops; ++k) touch_regs(w.words[w.at[k]], w.len[k] - 1);
+        uint32 freeRegs[34] = {kAttrBuf0, uint32(mmSQ_PGM_START_FS)};
+        for (uint32 i = 0; i < 16; ++i) freeRegs[2 + i] = kPsBlock0 + i * 7, freeRegs[18 + i] = kVsBlock0 + i * 7;
+        for (const uint32 reg : freeRegs) {
+            bool written = false;
+            uint32 last = 0;
+            for (uint32 k = 0; k < w.ops; ++k) {
+                const uint32* q = &w.words[w.at[k]];
+                if (reg >= q[0] && reg < q[0] + w.len[k] - 1) written = true, last = q[1 + reg - q[0]];
+            }
+            if (written) {
+                const uint32 one[2] = {reg, last};
+                execute_one(OP_SET_REGS, one, 2);
+            }
+        }
+        return;
+    }
+    // the run drawn with the registers it was held with, then the writes in their order (as without this)
+    if (g_wrun.on) {
+        ++g_wEndWrite;
+        if (changed < kNumRegs) weather_note_end_reg(changed, g_regs[changed], changedTo), g_wEndReg = changed;
+        weather_flush();
+    }
+    for (uint32 k = 0; k < w.ops; ++k) execute_one(OP_SET_REGS, &w.words[w.at[k]], w.len[k]);
+}
+}  // namespace
+// before an op (execute and execute_one): true when it was set aside
+static bool weather_intercept(Op op, const uint32* p, uint32 n) {
+    if (!g_wpend.ops && !g_wrun.on) [[likely]] return false;
+    if (g_observer || g_replayVerify) return false;
+    if (g_wpend.ops) {
+        if (op == OP_SET_REGS && weather_defer(p, n)) return true;
+        if (op == OP_NOP || op == OP_DEBUG_CONTEXT || op == OP_DRAW_CENSUS) return false;  // (they read no register)
+        weather_resolve(op);
+        return false;
+    }
+    if (op != OP_SET_REGS || weather_write_allowed(p, n)) return false;
+    return weather_defer(p, n);
+}
+#endif
 // ---- GamePad draws unseen: in VR with the GamePad screen's panel hidden and no GamePad window on the desktop
 // (gfx::display_vr_gamepad_is_unseen), the draws into the colour buffer the game last copied to the GamePad
 // (OP_COPY_TO_SCAN, target 4) are left out: about 150 a frame at three times the GamePad's size that nobody sees. Its
@@ -2039,6 +2576,8 @@ void note_scan_source(uint32 colorBuffer, uint32 target) {
 static void held_or_draw(Op op, const uint32* p, uint32 n) {
     if (unseen_gamepad_draw()) return;
     if (g_weatherDepth && weather_draw(op, p, n)) [[unlikely]] return;  // (weather quads, above)
+    if (!g_weatherDepth && box_run_draw(op, p) && weather_draw(op, p, n, true)) [[unlikely]] return;  // (group D, above)
+    if (!g_weatherDepth && mesh_run_draw(op, p) && weather_draw(op, p, n, false, true)) [[unlikely]] return;  // (group A)
     if (g_irun.on) {
         if (index_run_continues(op, p, n)) {
             if (index_run_stats_on()) [[unlikely]] run_stats_note(op, p, n, true);
@@ -2063,7 +2602,7 @@ static void held_or_draw(Op op, const uint32* p, uint32 n) {
 }
 // before an op: ends the held run unless the op continues it (a draw is decided in held_or_draw)
 static inline void held_before(Op op, const uint32* p, uint32 n) {
-    if (g_wrun.on) [[unlikely]] {  // (weather quads: only their buffer's and fetch shader's addresses may change)
+    if (g_wrun.on) [[unlikely]] {  // (weather quads: only their buffer's, fetch shader's and PS blocks' addresses may change)
         switch (op) {
         case OP_NOP: case OP_DEBUG_CONTEXT: case OP_DRAW_CENSUS: case OP_DRAW: case OP_DRAW_INDEXED: break;  // (a draw: weather_draw decides)
         case OP_SET_REGS: if (!weather_write_continues(p, n)) ++g_wEndWrite, weather_flush(); break;
@@ -2121,6 +2660,9 @@ static bool g_layoutPhotographSet = false;
 static const double g_slowOpMs = getenv("WWHD_LOG_SLOW_OPS") ? atof(getenv("WWHD_LOG_SLOW_OPS")) : 0;
 static void execute_one_timed(Op op, const uint32* p, uint32 n);
 static void execute_one(Op op, const uint32* p, uint32 n) {
+#if WWHD_WEATHER_DEFER
+    if (weather_intercept(op, p, n)) [[unlikely]] return;
+#endif
     if (op == OP_SET_REGS && g_skipSame && same_regs(p, n)) return;
     if (g_slowOpMs > 0 && op != OP_SET_REGS && op != OP_CALL) [[unlikely]] {
         const uint32 vs = g_regs[mmSQ_PGM_START_VS] << 8, ps = g_regs[mmSQ_PGM_START_PS] << 8;
@@ -2166,6 +2708,7 @@ static void execute_one_timed(Op op, const uint32* p, uint32 n) {
     rprof::op_end(kind, started);
     if (op == OP_SWAP) {
         test_skip_log();
+        vr_hide_group_b_log();
         if (g_heldStats) held_stats_log();
         reg_stats_swap();
         rprof::frame_end(n >= 2 && p[1]);  // applies a change of the profiling setting
@@ -2276,11 +2819,13 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
     case OP_DRAW:
         draw_census::draw(g_weatherDepth > 0);
         if (vr_hands_draw()) break;
+        if (vr_hide_group_b(op, p)) break;
         if (!test_skip_batchable()) held_or_draw(op, p, n);
         break;
     case OP_DRAW_INDEXED:
         draw_census::draw(g_weatherDepth > 0);
         if (vr_hands_draw()) break;
+        if (vr_hide_group_b(op, p)) break;
         if (!test_skip_batchable()) held_or_draw(op, p, n);
         break;
     case OP_CLEAR_COLOR: {
@@ -2466,7 +3011,10 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
         break;
     }
     case OP_WEATHER_QUADS:  // (weather quads, weather_quads.cpp: the run held is drawn by held_before)
-        if (n && p[0]) ++g_weatherDepth, ++g_wMarkers;
+        if (n && p[0]) {
+            if (!g_weatherDepth) g_wOwner = n > 1 ? p[1] : 0;
+            ++g_weatherDepth, ++g_wMarkers;
+        }
         else if (g_weatherDepth) --g_weatherDepth;
         weather_stats();
         break;
@@ -3559,6 +4107,7 @@ void gx2_ss_load(ss::Reader& r) {
     g_change_log.reset();
     g_register_blocks = {};
     g_register_blocks.include(g_regs);
+    g_spanFull = true;  // (a save state's registers: a span with one loads the whole file at its end)
     if (g_observer) g_observer->load();  // (a replay machine goes on from the loaded registers)
     if (g_forward) g_forward->resync(g_regs);
     g_contexts.clear();

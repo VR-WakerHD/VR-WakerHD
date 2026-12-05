@@ -139,6 +139,18 @@ together.
 **Not checked:** a ledge in the game (the scripted run was stopped before Link reached one), and everything in the
 headset: sliding, turning the head while hanging, corners, climbing up, letting go and falling.
 
+## The stick on walls, ladders, ledges and boxes: from the way Link faces (2026-12-01)
+
+The owner: climbing with the head turned to the left or right, Link stopped; the same pushing and pulling boxes. The
+left stick's direction went to the game from the head's heading (`controlled_angle_hook`), and these actions read it
+against the way he faces the wall or the box: with the head a quarter turned, up the stick was a side push. Now, as on a
+rope (2026-11-14), the stick is taken from his model's facing (shape_angle.y) while he hangs from a ledge (0x2B .. 0x31),
+waits at, pushes or pulls a box (0x32 .. 0x34: `procPushPullWait_init` 023ECF74, `procPushMove_init` 0243D06C,
+`procPullMove_init` 0243D118), is on a ladder (0x38 .. 0x3C) or a vine wall (0x3D .. 0x40: `procClimbUpStart_init`
+02418530, `procClimbDownStart_init` 023F7AB0, `procClimbMoveUpDown_init` 02418008, `procClimbMoveSide_init` 0242924C).
+Up the stick is up the wall or into the box, wherever you look. Log: `[vr] movement: action 0xN (...): the stick from the
+way Link faces`. `WWHD_VR_WALL_STICK=0`: the head's heading as before. Third person is unchanged (the game's camera).
+
 ## The body follows the arms (with Detached Arms)
 
 With Detached Arms (`vr.detachedArms`), the arms may leave Link's shoulders to reach the controllers. While he stands,

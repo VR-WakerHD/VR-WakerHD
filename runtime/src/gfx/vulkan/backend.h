@@ -266,6 +266,13 @@ struct Renderer {
  // multiview (core Vulkan 1.1; docs/VR_MULTIVIEW.md): supported, and enabled (only with WWHD_VK_MULTIVIEW=1)
  bool multiviewSupported=false, multiview=false;
  VkDriverId driverID=VkDriverId(0);  // (VkPhysicalDeviceDriverProperties; 0: unknown) e.g. Mesa Turnip vs Qualcomm's
+ // (multiview_glsl.h ViewIndex, WWHD_VK_MULTIVIEW_VIEW_INDEX) how a multiview shader picks a view's half: 0 array,
+ // 1 nonuniform (the device's non-uniform indexing enabled for it), 2 select
+ int multiviewViewIndex=0;
+ // (multiview_glsl.h reads_at_computed_index) a draw whose shader reads a per-view uniform array at a computed index is
+ // drawn per eye, not in a multiview pass: Mesa Turnip by default (the Steam Frame's characters smeared, 2026-12-02);
+ // WWHD_VK_MULTIVIEW_COMPUTED=per-eye on any driver, =multiview never
+ bool multiviewComputedPerEye=false;
  bool multiviewIndexing=false;  // (stage M4) the arrays a multiview shader indexes by gl_ViewIndex can be
  uint32_t maxMultiviewViews=0;
  // (2026-11-11, foveation.cpp) VK_KHR_fragment_shading_rate by attachment, for the eye-sized two-eye passes: the map's

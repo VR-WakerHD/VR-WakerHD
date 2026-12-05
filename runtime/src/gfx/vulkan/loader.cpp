@@ -10,6 +10,12 @@
 #include <string>
 #include <atomic>
 #include <mutex>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #ifdef __ANDROID__
 #include "android_driver.h"
 #ifdef __ANDROID__
@@ -247,6 +253,71 @@ VKAPI_ATTR void VKAPI_CALL tracked_destroy_view(VkDevice d, VkImageView v, const
   rawDestroyImageView(d, v, a);
 }
 }  // namespace
+// (2026-12-03, a Quest 3S player's log: two threads of the GPU driver's shader compiler, libllvm-qgl.so, at a full core
+// each all session) every pipeline and shader module this process creates, counted by the calling thread's name with
+// the time spent in the calls, logged every 10 s (create_counts_log): whether our code feeds that compiler. Only the
+// creation calls themselves pay for it (a clock read and a name read each); no draw does
+namespace {
+PFN_vkCreateGraphicsPipelines g_rawGraphicsCounted = nullptr;
+PFN_vkCreateComputePipelines g_rawComputeCounted = nullptr;
+PFN_vkCreateShaderModule g_rawModuleCounted = nullptr;
+struct CreateCounts {
+  std::mutex mu;
+  std::unordered_map<std::string, std::array<uint64_t, 3>> byThread;  // graphics, compute, modules
+  uint64_t n[3] = {}, ns[3] = {};
+} g_createCounts;
+void count_create(int kind, uint32_t n, uint64_t ns) {
+  char name[32] = "?";
+#if defined(__linux__)
+  pthread_getname_np(pthread_self(), name, sizeof name);
+#endif
+  std::lock_guard<std::mutex> lock(g_createCounts.mu);
+  g_createCounts.byThread[name][size_t(kind)] += n;
+  g_createCounts.n[kind] += n;
+  g_createCounts.ns[kind] += ns;
+}
+uint64_t now_ns() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+VKAPI_ATTR VkResult VKAPI_CALL counted_graphics(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* i,
+                                                 const VkAllocationCallbacks* a, VkPipeline* p) {
+  const uint64_t t0 = now_ns();
+  const VkResult r = g_rawGraphicsCounted(d, c, n, i, a, p);
+  count_create(0, n, now_ns() - t0);
+  return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL counted_compute(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* i,
+                                                const VkAllocationCallbacks* a, VkPipeline* p) {
+  const uint64_t t0 = now_ns();
+  const VkResult r = g_rawComputeCounted(d, c, n, i, a, p);
+  count_create(1, n, now_ns() - t0);
+  return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL counted_module(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a,
+                                               VkShaderModule* m) {
+  const uint64_t t0 = now_ns();
+  const VkResult r = g_rawModuleCounted(d, i, a, m);
+  count_create(2, 1, now_ns() - t0);
+  return r;
+}
+}  // namespace
+void create_counts_log() {
+  std::lock_guard<std::mutex> lock(g_createCounts.mu);
+  std::string by;
+  for (const auto& [name, c] : g_createCounts.byThread) {
+    char b[128];
+    std::snprintf(b, sizeof b, "; %s %llu/%llu/%llu", name.c_str(), (unsigned long long)c[0], (unsigned long long)c[1],
+                  (unsigned long long)c[2]);
+    by += b;
+  }
+  log_msg("[vulkan creates] (10 s) %llu graphics pipelines (%.1f ms in the calls), %llu compute pipelines (%.1f ms), %llu shader "
+          "modules (%.1f ms); by thread (graphics/compute/modules)%s",
+          (unsigned long long)g_createCounts.n[0], double(g_createCounts.ns[0]) / 1e6, (unsigned long long)g_createCounts.n[1],
+          double(g_createCounts.ns[1]) / 1e6, (unsigned long long)g_createCounts.n[2], double(g_createCounts.ns[2]) / 1e6,
+          by.empty() ? ": none" : by.c_str());
+  g_createCounts.byThread.clear();
+  for (int k = 0; k < 3; ++k) g_createCounts.n[k] = g_createCounts.ns[k] = 0;
+}
 void load_device_functions(VkDevice device, bool khrDynamicRendering, bool renderPasses) {
 #define WWHD_VK_LOAD(name) \
   if (!(name = observe<&name>(reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))))) missing(#name);
@@ -265,6 +336,9 @@ void load_device_functions(VkDevice device, bool khrDynamicRendering, bool rende
     rawDestroyBuffer = vkDestroyBuffer, vkDestroyBuffer = tracked_destroy_buffer;
     rawDestroyImageView = vkDestroyImageView, vkDestroyImageView = tracked_destroy_view;
   }
+  g_rawGraphicsCounted = vkCreateGraphicsPipelines, vkCreateGraphicsPipelines = counted_graphics;
+  g_rawComputeCounted = vkCreateComputePipelines, vkCreateComputePipelines = counted_compute;
+  g_rawModuleCounted = vkCreateShaderModule, vkCreateShaderModule = counted_module;
   graphicsPipelines = vkCreateGraphicsPipelines;
   computePipelines = vkCreateComputePipelines;
   cacheData = vkGetPipelineCacheData;

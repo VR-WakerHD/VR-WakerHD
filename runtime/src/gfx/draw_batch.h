@@ -36,4 +36,34 @@ inline CanHold& can_hold() {
     return f;
 }
 
+// ---- piece-indexed runs (2026-12-03, docs/VR_PERFORMANCE.md "Weather quads"): a run of the weather's or the game's
+// particles' quads gx2 joined into one draw (gx2_core.cpp weather_flush: each quad's vertices one after another,
+// verticesPerPiece apart) whose pixel-shader uniform blocks differ from quad to quad (the particles' colour block, PS
+// block 2: ~966 of ~978 particle draws a frame drawn one by one, the owner's log). gx2 copies each per-piece block's
+// pieces one after another (each `stride` bytes, the register's size rounded to 16) into a scratch ring, `capacity`
+// strides, and points the block's registers at them; the renderer draws it with the shaders' piece variants
+// (vk::batch::rewrite_pieces_*) and sets consumed(), or leaves consumed() false without drawing, and gx2 draws the
+// quads one by one with their own blocks as before. Render thread only
+struct Pieces {
+    uint32_t count = 0;             // pieces (quads) in the draw
+    uint32_t verticesPerPiece = 0;  // each piece's vertices in the joined buffer
+    uint32_t blocks = 0;            // bit i: pixel-shader uniform block i is per piece
+    uint32_t stride[16] = {};       // each per-piece block's piece stride (bytes, a multiple of 16)
+    // (and the vertex shader's: the particles' own vertex block 4, E7FC, changes with each quad as their colour does)
+    uint32_t vsBlocks = 0;          // bit i: vertex-shader uniform block i is per piece
+    uint32_t vsStride[16] = {};
+    uint32_t capacity = 0;          // pieces each per-piece block's registers hold (its size: capacity * stride)
+};
+// the pieces a draw may hold for blocks of this largest stride: within 16 KiB (every device's smallest uniform range)
+inline uint32_t pieces_capacity(uint32_t largestStride) {
+    if (!largestStride) return 0;
+    const uint32_t n = 16384 / largestStride;
+    return n < 256 ? n : 256;
+}
+// the piece-indexed run the renderer's draw is for; null for an ordinary draw (consumed() as for a held run)
+inline const Pieces*& pieces() {
+    static thread_local const Pieces* p = nullptr;
+    return p;
+}
+
 }  // namespace draw_batch

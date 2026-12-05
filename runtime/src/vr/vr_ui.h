@@ -45,6 +45,12 @@ inline Area classify(const Link* chain, int count, bool telescope = false) {
     return hud ? Area::Hud : Area::Other;
 }
 
+// the pad read sets the layouts' offsets, but not while a conversation in first person does (vr_game.cpp
+// talk_text_anchor, every frame). That is asked of the conversation alone: a song's lesson (the Earth God's Lyric, the
+// Command Melody) is one while Link's conducting also counts as play, and with both setting them the notes and the
+// message dropped by vr.textHeight for a frame now and then (a player's video, 2026-11-29)
+inline bool pad_sets_layout_offsets(bool talkFirstPerson) { return !talkFirstPerson; }
+
 // the conditions the decisions depend on
 struct State {
     bool vr = false;      // a VR session runs

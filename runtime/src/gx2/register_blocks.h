@@ -16,6 +16,11 @@ public:
     // the blocks ever touched: restore changes registers only in these
     const std::vector<uint32_t>& touched_blocks() const { return blocks; }
     void touch(size_t first, size_t count) {
+        // (2026-12-04: 2.5 % of the render thread in a perf profile at sea, called for every register write) a write
+        // inside one block already touched, nearly all of them after the first frames, returns at once: the same result
+        if (count && first < Words && count <= Words - first && first / BlockWords == (first + count - 1) / BlockWords &&
+            touched[first / BlockWords]) [[likely]]
+            return;
         if (!count || first >= Words || count > Words - first) return;
         for (size_t b = first / BlockWords; b <= (first + count - 1) / BlockWords; ++b)
             if (!touched[b]) { touched[b] = true; blocks.push_back(uint32_t(b)); }

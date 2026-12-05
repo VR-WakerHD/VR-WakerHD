@@ -1436,6 +1436,24 @@ rig's `return` run currently stops at frame ~1,350 with a game assert (`d_com_in
 - Left as before: the quads whose blocks change every draw (sparkles, mist, sky clouds: about 240 to 300 a frame
   drawn alone).
 
+**Per-quad pixel blocks** (2026-12-03): the owner's PS VR2 log in rain and particles dropped to 45 fps twice (the
+automatic rate's cap) with ~978 of the game's particle draws a frame in the brackets, 966 a frame ending a run at
+`E25E` (pixel block 2: each particle's own colour block), the logic pass 8.6 ms. Now a pixel-shader uniform block's
+address may change between a run's quads too (`weather_free_reg`), and a vertex-shader block's (the next test:
+each particle's vertex block 4, `E7FC`, 526 a frame, ended the runs once `E25E` did not), each quad's addresses kept.
+A vertex block holding a camera projection is refused (each eye's copy is projected whole):
+- the joined draw goes to the renderer with `draw_batch::Pieces` (`gfx/draw_batch.h`): gx2 copies each per-quad
+  block's quads one after another into a 4 MiB uniform ring (each the register's size rounded to 16, room for
+  `pieces_capacity` quads: within 16 KiB, at most 256) and points the block's registers at it;
+- the renderer draws it with the shaders' piece variants (`batch_glsl.h` `rewrite_pieces_*`, compiled on a thread of
+  their own the first time): the vertex shader passes `gl_VertexIndex / vertices per quad` as a flat `ww_piece`, the
+  pixel shader reads `uf_blockPS<i>_in[ww_piece]`; a shader declaring more of the block than its size, or reading it
+  through the support block, is refused;
+- refused, or while the variants are made, `consumed()` stays false and gx2 draws the quads one by one with their own
+  blocks, as before. Not on the drawing threads (the scene's thread joins first), the atlas or the eye thread.
+  `WWHD_VK_PIECE_RUNS=0` turns it off.
+- `[gx2] weather quads per frame` counts the runs with per-quad blocks and those the renderer drew quad by quad.
+
 ## Continued draws: recent states and moved fetch shaders (issue #1, 2026-10-30)
 
 The continued-draw fast path (draw.cpp, `fastpath_config`) reused only the previous draw's resolved state, and any
@@ -1588,10 +1606,14 @@ port that measured them):
 - **Dynamic resolution:** `XR_META_recommended_layer_resolution`, asked once a frame for the projection layer
   (`openxr_session.cpp`, after the layer is built). The answer is logged, not followed: the eye pictures stay at the
   Headset resolution. Log: `[vr] dynamic resolution query: ...`, then `the system recommends WxH ...` when it changes.
-- **The trade:** `com.oculus.trade_cpu_for_gpu_amount` = 1 in `android/app/src/vr/AndroidManifest.xml`: the CPU's top
-  falls from 1.92 to 1.65 GHz (14 %). The render thread's ~13 ms a frame becomes ~15, far below the GPU's 40+; it
-  would matter only near 50 fps. To drop it: remove the line (a new build), level 5 stays through dynamic resolution.
-  logcat: `CreateClient: Value of tradeCpuForGpu is 1`.
+- **The trade:** `com.oculus.trade_cpu_for_gpu_amount` in `android/app/src/vr/AndroidManifest.xml`, fixed per build.
+  It was 1 from 2026-11-11 (the game GPU-bound): the CPU's top at 1.65 instead of 1.92 GHz. 0 since 2026-12-01: Quest
+  3S logs of 2026-11-26 and 27 had the render thread as the limit at sea, the GPU 17 to 74 % busy. The CPU gains up to
+  16 % of clock (at best 14 % less time); the GPU's top is level 5 with dynamic resolution, else level 4. Level 6 is
+  given up, so a GPU-bound scene can be slower. -1 since 2026-12-01 (later the same day): a Quest 3S log at Capped 30
+  (90 Hz, 24 to 28 fps) had the CPU at 33 to 40 ms a frame (`app/cpu_frametime`, all three of the app's cores 97 %
+  busy) and the GPU at 13 to 18 ms (40 to 55 % busy): CPU level 5 (2.05 GHz, about 7 % over level 4) and the GPU one
+  level less. Not measured in a headset. logcat: `CreateClient: Value of tradeCpuForGpu is -1`.
 - **The GPU's level asked for:** Sustained High once a session (`cpu_boost`, `[vr] GPU level: ...`), as AstroQuest
   does. The levels are ceilings: heat or Battery Saver lowers them.
 
@@ -1710,3 +1732,129 @@ thread at 25 to 48 us each.
   missed before). The game's clears stay (one before each cascade), so the map holds no caster and every lookup is lit:
   no sun shadows. Off by default on a Quest 3 and Quest 3S (the owner's choice: to measure the frame rate without it),
   on elsewhere. The upper bound it gives is what drawing each caster once for the three cascades could save.
+
+## Auto Mode: half the rate not held (2026-11-30)
+
+The owner's log (native Monado, 90 Hz, an RTX 5080 busy 14-16 %): Auto at 45 fps drew 32 to 38 in the Great Sea's octopus
+fight, the game at 13 to 24 steps/s, for 88 s; full rate had drawn 89 % of its in-between frames, and 80.5 fps in a like
+window later. Each refresh fill waits a refresh on the render thread, so a frame at 45 has the 11.1 ms it has at 90, and one
+over it takes three refreshes. The fills stay. `pacing::AutoHalf` (interp_pacing.h): at half, under 85 % of the half rate
+drawn over 90 steps, the full rate is drawn instead and kept below Auto's 90 %; if it draws no more than 1.1 times what half
+did, half again, not tried for 60 s, doubling to 5 minutes. A wired headset on a PC paced by its runtime only. Log:
+`half the rate is not held`, `half again`. Not yet tried in a headset.
+
+The draws there: the fight's `+0x5D80`, about 1,140, is the weather (0257CE00), already joined into about 250. The forest
+island's `+0x5D78`, 2,100 to 3,500, is the actors' list: which actors needs a run with `WWHD_DRAW_CALLERS=1`.
+
+## Disable shadow map: no caster walked into the cascades (2026-12-01)
+
+A Quest 3S log (Capped 30, 24 to 28 fps, CPU-bound): 3,000 to 4,300 draws a frame as the game issued them (3,248 in the
+actors' list `+0x5D78` in one window), about 860 drawn by the renderer (plus 941 joined into 10 instanced draws). With
+Disable shadow map on (the Quest's default) the renderer left the sun atlas's draws out (`skip_sun_atlas`), but the game
+still walked its draw lists into each of the three cascades: each caster's packets, materials and draws built on the
+game's thread and decoded on the render thread, then dropped. The owner: "if we arent using the shadow map why is it
+coming on the thread and trying to draw that wastes cpu usage".
+
+The cascade's draw (02737D54, hdLayerShadow's cascade packet, reached only through its packet's pointer, so through
+`ppc_dispatch`) is wrapped at start-up (`j3d_draw_guard::install_cascade_wrap`, after `dispatch::init`, before the
+game-code table is sealed). While it runs on a thread and the shadow map is off, that thread's draw list walks
+(J3DDrawBuffer drawHead / drawTail) are left out. The cascade's clears are not in the walks: the map stays empty and every
+lookup lit, as before. Shadows on: nothing changes. Log: `[vr] shadow map off (10 s): N draw list walks into the
+cascades left out (M cascades)`. `WWHD_VR_SHADOW_WALKS=1` walks them as before.
+
+The owner's PC run (Monado, Disable shadow map on): about 18,000 walks left out per 10 s over about 2,600 cascades
+(3 a frame, 7 walks each), the picture as before, 89.9 fps. Culling still counts an actor in a cascade as drawn
+(`interp.cpp`, the shadow cascades): those actors still draw into the scene. Its test goes through a callback the game
+keeps in a member-function pointer (written in about ten places), so it is left as it is.
+
+
+## The game's mutexes: a per-thread lookup, and no wake without a waiter (2026-12-01)
+
+The Quest 3S player's log of the shadow-caster build (a08d6fe): the game thread's busiest spot in libmain.so, 8 to 15 %
+of its samples in every window, was `std::unordered_map<uint32_t, HMutex*>`'s lookup (`threads.cpp` `ObjTable::get`),
+from the game's OSLockMutex / OSUnlockMutex (and the GHS C library's locks): each took the table's one lock and hashed
+the address, and each unlock signalled the mutex's condition variable whether or not a thread waited (a futex call on
+Android); the game thread spent 21 to 35 % of its samples in libc.so.
+
+- `ObjTable::get`: each thread keeps the objects it looked up last (64 slots by address); a hit takes neither the lock
+  nor the map. Objects are never deleted or replaced (OSInitMutex re-initializes in place; a save state's load sets
+  their fields), except by `reset`, which moves the table's generation on so older slots miss.
+- `HMutex::waiters`: counted under the mutex's lock before a waiter's first look at the owner, read under it after the
+  unlock clears the owner; the unlock wakes one only when there is a waiter. A waiter re-checks under the lock as before.
+
+Expected: most of the 8 to 15 % gone, and part of the libc time, on every platform. Not yet measured.
+
+The same for events, message queues and thread queues (later the same day, from a `perf` profile of the owner's PC run:
+the game thread's `pthread_cond_broadcast` from `condition_variable::notify_all`): OSSignalEvent, OSSendMessage,
+OSReceiveMessage and OSWakeupThread woke all waiters on every call. Each object now counts the threads parked on it
+(`ParkCount`, under its lock before `park_wait`'s first look at its state) and wakes only when there is one. The other
+wakes (init, timed waits, a save state's load) are as before.
+
+## Groups B and D, and the stats' register values (2026-12-04)
+
+The owner's PC run with `WWHD_VK_BATCH_STATS=1 WWHD_VK_INDEX_RUN_STATS=1` (25 windows, 1,200 to 7,300 draws a frame as
+the game issued them, most of them grass already joined into instanced draws) named what was left unjoined: group A
+(small meshes of 151 to 214 indices, one material, each with its own vertex buffer, index buffer and matrix block: ~270
+a frame, up to ~590), group B (10-index strips, ~170 a frame), group C (one 36-index box, its matrix block and alpha
+test changing between draws: ~96), group D (one 36-index box, its vertex- and pixel-shader blocks changing: ~30). None is
+identified by name. Draw distance 1.0 -> 0.4 (changed while paused, same spot) cut only the grass (held runs 2,239 ->
+1,600 -> 1,070 draws a frame, already instanced); the unjoined groups stayed the same (108, 105, 215 -> 219).
+
+- **Group B left out in VR** (the owner: "turn off B"; `gx2_core.cpp vr_hide_group_b`): the three shader pairs by their
+  programs' code (`program_signature`: 1D005D571F159582 with 1E510ACAAEC239FF or 09AC59B5DD5140AD, and F2030860ACEBB0B5
+  with 96B50C52A0370FEA), only triangle strips with 32-bit indices, the hash only when the shader pair changes.
+  On by default on a Quest 3 or Quest 3S only (the owner: "only a quest 3 default"; `ro.product.model` "Quest 3..."),
+  drawn everywhere else; `WWHD_VR_HIDE_GROUP_B=0/1` overrides. Log: `[vr] group B (10 s): N draws a frame left out`. Group B's first pixel shader
+  is group C's too (1E510ACAAEC239FF).
+- **Group D joined** (`gx2_core.cpp box_run_draw`): the pair EB506631C85D4084 / 7DC187AC0E4A1D19, 36-index triangle lists
+  with 32-bit indices, goes through the weather quads' runs outside their brackets: those runs allow exactly D's changes
+  (vertex- and pixel-shader block addresses) and give each piece its own blocks in the joined draw, with the same
+  fallback. `WWHD_VK_BOX_RUNS=0` draws them one by one. Log: the weather line's owner "group D's boxes". The renderer
+  refuses a run whose per-piece vertex block holds a camera projection (`pieces_accept`): the weather line's "runs drawn
+  piece by piece" would then count them.
+- **The stats' register values** (`WWHD_VK_INDEX_RUN_STATS=1`): for each listed pair, every state register below the
+  resources (0xE000) that changed between two of its draws, as `before -> after`, how often (8 different changes at
+  most): `[gx2]       A104 values (before -> after): ...`. For group C, whose alpha test function and reference change
+  between every two of its boxes: per box or two alternating passes decides how C can be joined.
+- **Group A joined** (`gx2_core.cpp mesh_run_draw`, `WeatherRun::mesh`): the pairs 8AF2789E881D33FF / F97949E475ED0D3D,
+  F5D51D70B7CDC83B / 06952BF443255AA5 and 32CFE182E178A79A / A7F4928F4F10ECCC, triangle lists of 100 to 400 indices, go
+  through the weather runs as mesh runs: each piece keeps its own index range and base vertex, its vertex buffer
+  (attribute buffer 0, up to 64 KiB) copied into a 16 MiB ring of its own, the indices gathered with each piece's base
+  where its copy starts and the joined draw's base vertex the smallest of them (also right for the weather and box runs,
+  whose first base is 0), chunks within an eighth of the ring. Only buffer 0 is copied: the stats list no other
+  attribute buffer's address changing between A's draws. `WWHD_VK_MESH_RUNS=0` draws them one by one. Log: the weather
+  line's owner "group A's meshes"; "runs drawn piece by piece ... the renderer's" counts refusals (a per-piece block
+  holding a camera projection, `pieces_accept`). Not yet measured.
+
+## The joined runs' rings never armed; scene thread spans load only the blocks they changed (2026-12-04)
+
+The owner's PC logs in sea room 33 (particle-heavy: 650 to 1,550 joined quads a frame), 86 -> 57-68 fps:
+
+- **Our own rings armed by the buffer cache.** The weather runs copy each piece's vertices and per-piece blocks into
+  rings in guest memory; the uniform ring (4 MiB, a 16 KiB area a run) wrapped every ~2 frames at ~124 runs a frame,
+  inside the first-sight rule's 8 frames, so its ranges were armed and our next copy into them faulted: write-watch
+  protecting calls 32 -> 90 a frame and faults 37 -> 110 over the session. `host_rings.h`: the weather, box and mesh
+  rings are registered when made and `cached_guest_range` copies a range in them uncached, never armed; the line's
+  "ranges of our own rings copied uncached". The unused slots of a run's area are no longer zeroed (never read: each
+  piece reads its own). Next run in the same scene: faults 2 to 23 a frame.
+- **Whole register file loads at each span's end.** With the drawing threads on, `switch_back` reloaded thread A with
+  the whole 256 KiB register file (`load_regs`) after each span: 67 spans a frame there, ~17 MiB of copies on the render
+  thread (`memcpy` 14.6 % of its samples, named with the binary's symbols) and again on A; the render thread 15.7 ms a
+  pass. Now gx2 marks the blocks written during a span (`touch_regs`, every register write's path) and A loads only those
+  (`load_blocks`); a context load or a save state's load during the span loads the whole file. **Off by default the same
+  night:** with `WWHD_VK_REG_BLOCKS_VERIFY=1` the owner's run found A's registers wrong after the block loads in every
+  window (1 to 450 per 10 s; the context loads' alone had 0): a write during a span goes unmarked, A drew with stale
+  registers, and everything ghosted from that build on. With the cut-short spans stopped (below) whole-file loads are
+  0.00 a frame there, so the copy no longer costs anything. `WWHD_VK_SPAN_BLOCKS=1` turns it on (to find the unmarked write). Its other named hot spots there: `gx2::apply_small_regs` 6.2 %, `gx2::execute` 3.5 %,
+  `stereo::has_camera_projection` 1.5 %, `RegisterBlocks::touch` 1.5 %.
+- "Graphics queue taken" (3.7-4.3 ms at the median in those windows) is the end-frame thread waiting for the GPU to
+  finish the eye images (`vr_vulkan.cpp` end): the render thread was busy the whole frame, so the GPU got the frame at
+  its end. A result, not a cause.
+- **Spans cut into pieces** (the larger part, by accounting): in the same drop windows the second drawing thread ran
+  53-71 spans a frame of 2-3 draws each (106-160 draws), against 0.6-1.3 spans of ~25 in the good windows; the render
+  thread waited 4.0-5.0 ms a frame at their joins (1.5-1.7 good) and the joins at the "eye 1" site rose to 77-109 a
+  frame. Each joined particle run is drawn on the render thread, so it ends the part, and `g_bUsed` was cleared at each
+  part's end (`finish`), so every part past the run's middle opened a span. The join waits' rise (2.5-3.5 ms) plus the
+  copies' (1.2-1.4 ms) make the render thread's ~4.7 ms a pass. Now a span the part's end cuts before `kMinBDraws` (64)
+  draws stops spans for the rest of that frame (the design's one span a frame); `WWHD_VK_SPAN_CUT_STOP=0` as before. Log:
+  the waits line's "spans cut short by a part's end".

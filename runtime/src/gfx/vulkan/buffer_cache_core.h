@@ -51,6 +51,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -171,6 +172,7 @@ struct Entry {
   uint32_t memo[3] = {};
   std::vector<uint8_t> shadow;  // CPU copy of the uploaded bytes (verify mode: Cache::keepShadow)
   bool hinted = false;          // a dynamic range's region, validated by hints alone (Cache::hintedDynamic)
+  bool firstSight = false;      // copied on its first use, not armed: armed only if used again in a later step
   uint64_t copyStep = 0;        // the game step its hinted copy was made in (Cache::stepScoped)
 };
 
@@ -181,9 +183,84 @@ struct Stats {
   uint64_t verifyChecks = 0, verifyMismatches = 0, verifyRaced = 0;
   uint64_t evictions = 0, epochDrops = 0;
   uint64_t hintedHits = 0, hintedUploads = 0;  // (hintedDynamic)
+  uint64_t firstSight = 0, firstSightKept = 0;  // new ranges copied unarmed; of them used again in a later step (armed)
 };
 
 enum Status { kHit, kMiss, kBypass };
+
+// The cache's entries by key (2026-12-02, a Quest 3S player's profile: the std::unordered_map's try_emplace was 4 % of
+// the render thread, its bucket from a division by a prime and a list of nodes, each new entry its own allocation). Entries
+// live in a deque (their addresses stay put: lookup hands out Entry pointers valid until end_frame), found through an
+// open-addressed table of slot numbers, a power of two in size (a mask, no division), linear probing. Removed only in
+// end_frame and clear: a removed slot leaves a tombstone, and the table is rebuilt when the tombstones and live slots
+// fill three quarters of it
+class EntryMap {
+ public:
+  // the entry for key, made (value-initialized) when there is none; second: made now
+  std::pair<Entry*, bool> try_emplace(const Key& key) {
+    if ((live_ + tombs_ + 1) * 4 > table_.size() * 3) rebuild(std::max<size_t>(64, live_ * 2 + 2));
+    const size_t mask = table_.size() - 1;
+    size_t i = KeyHash{}(key) & mask, tomb = SIZE_MAX;
+    for (;; i = (i + 1) & mask) {
+      const uint32_t s = table_[i];
+      if (s == kEmpty) break;
+      if (s == kTomb) { if (tomb == SIZE_MAX) tomb = i; continue; }
+      if (slots_[s - 1].key == key) return {&slots_[s - 1].entry, false};
+    }
+    uint32_t slot;
+    if (!free_.empty()) {
+      slot = free_.back();
+      free_.pop_back();
+      slots_[slot] = Slot{key, Entry{}, true};
+    } else {
+      slot = uint32_t(slots_.size());
+      slots_.push_back(Slot{key, Entry{}, true});
+    }
+    if (tomb != SIZE_MAX) { i = tomb; --tombs_; }
+    table_[i] = slot + 1;
+    ++live_;
+    return {&slots_[slot].entry, true};
+  }
+  template <class F> void for_each(F&& f) {
+    for (Slot& s : slots_) if (s.used) f(s.key, s.entry);
+  }
+  // removes the entries pred(key, entry) is true for, after calling it on each entry (as for_each)
+  template <class P> void erase_if(P&& pred) {
+    const size_t mask = table_.size() - 1;
+    for (uint32_t n = 0; n < slots_.size(); ++n) {
+      Slot& s = slots_[n];
+      if (!s.used || !pred(s.key, s.entry)) continue;
+      for (size_t i = KeyHash{}(s.key) & mask;; i = (i + 1) & mask)
+        if (table_[i] == n + 1) { table_[i] = kTomb; break; }
+      s.used = false;
+      s.entry = Entry{};
+      free_.push_back(n);
+      --live_, ++tombs_;
+    }
+  }
+  void clear() { slots_.clear(); free_.clear(); table_.assign(table_.size(), kEmpty); live_ = tombs_ = 0; }
+  size_t size() const { return live_; }
+
+ private:
+  struct Slot { Key key; Entry entry; bool used = false; };
+  static constexpr uint32_t kEmpty = 0, kTomb = UINT32_MAX;
+  void rebuild(size_t want) {
+    size_t cap = 64;
+    while (cap < want * 2) cap *= 2;
+    table_.assign(cap, kEmpty);
+    tombs_ = 0;
+    const size_t mask = cap - 1;
+    for (uint32_t n = 0; n < slots_.size(); ++n) {
+      if (!slots_[n].used) continue;
+      size_t i = KeyHash{}(slots_[n].key) & mask;
+      while (table_[i] != kEmpty) i = (i + 1) & mask;
+      table_[i] = n + 1;
+    }
+  }
+  std::deque<Slot> slots_;
+  std::vector<uint32_t> free_, table_;
+  size_t live_ = 0, tombs_ = 0;
+};
 
 class Cache {
  public:
@@ -196,6 +273,16 @@ class Cache {
   static constexpr uint32_t kChurnLimit = 3, kChurnFrames = 4;
   static constexpr uint64_t kFirstBackoff = 64, kMaxBackoff = 2048;
   static constexpr uint64_t kIdleFrames = 1800;  // evicted after this many frames without use
+  // (2026-12-04, the owner's log at a busy island: draws 780 -> 2,500 a frame, the render thread 9.4 -> 24 ms a pass, 13-18 %
+  // of it in mprotect and 20-35 % in memcpy, the game thread waiting 8.8 ms a pass for it, the GPU 31 % busy. Every range
+  // seen for the first time was armed (write-protected, one mprotect, and a write fault when the game wrote it again):
+  // the actors' per-draw uniform blocks and vertex data the game puts at new addresses every frame were armed, faulted
+  // and never reused, about a thousand a frame there; the churn rule (note_write) keeps its history per address, so it
+  // never learned them) a new range is copied once for its step, unprotected, as a dynamic range's hinted copy is
+  // (hintedDynamic with stepScoped); only a range used again in a later step is armed and cached. A range seen once is
+  // dropped after kFirstSightFrames without use
+  static constexpr uint64_t kFirstSightFrames = 8;
+  static constexpr uint64_t kFirstSightSweep = 4096;  // ranges seen once and kept that start a sweep early
   static constexpr uint64_t kAlign = 256;        // minUniformBufferOffsetAlignment is at most 256
 
   explicit Cache(Backing& backing) : backing_(backing) {}
@@ -213,8 +300,8 @@ class Cache {
   Status lookup(const Key& key, uint32_t size, Entry*& e) {
     ++stats.lookups;
     const uint32_t epoch = epoch_.load(std::memory_order_acquire);
-    auto [it, inserted] = map_.try_emplace(key);
-    e = &it->second;
+    auto [entry, inserted] = map_.try_emplace(key);
+    e = entry;
     Entry& x = *e;
     x.lastUse = frame_;
     if (x.hinted) {
@@ -227,10 +314,22 @@ class Cache {
       }
       x.hinted = false;
       drop_region(x);
+      if (x.firstSight) {  // (used again after its first step: a lasting range, armed and cached below)
+        x.firstSight = false;
+        x.dynamicUntil = 0;
+        ++stats.firstSightKept;
+        --firstLive_;
+      }
     }
     if (inserted) {
       ++stats.newEntries;
       x.addr = key.addr;
+      if (hintedDynamic && stepScoped && step_ > 0) {
+        x.firstSight = true;
+        x.dynamicUntil = frame_ + kFirstSightFrames;  // (the hinted copy below, valid for its step)
+        ++stats.firstSight;
+        ++firstLive_;
+      }
     } else if (x.region.valid()) {
       if (x.epoch != epoch) {
         ++stats.epochDrops;
@@ -243,7 +342,10 @@ class Cache {
         if (note_write(x) && onDynamic) onDynamic(key, x, hintOnly);
         drop_region(x);
       } else {
-        ++stats.grows;  // a longer request: not a write
+        // a longer request: not a write, but a range asked for longer again and again was armed again each time and never
+        // became dynamic (2026-12-04): it counts toward the churn as a write does
+        ++stats.grows;
+        if (note_write(x) && onDynamic) onDynamic(key, x, false);
         drop_region(x);
       }
     }
@@ -327,22 +429,23 @@ class Cache {
   // recently used ones down to 3/4 of the budget). Invalidates Entry pointers.
   void end_frame(uint64_t budgetBytes) {
     const bool over = resident_ > budgetBytes || pressure_;
-    if (!over && frame_ - lastSweep_ < 64) return;
+    if (!over && frame_ - lastSweep_ < 64 && firstLive_ < kFirstSightSweep) return;  // (many seen once: swept sooner)
     lastSweep_ = frame_;
     pressure_ = false;
-    for (auto it = map_.begin(); it != map_.end();) {
-      Entry& x = it->second;
-      if (x.lastUse + kIdleFrames < frame_ && frame_ >= x.dynamicUntil) {
-        if (x.region.valid()) ++stats.evictions;
-        drop_region(x);
-        it = map_.erase(it);
-      } else ++it;
-    }
+    map_.erase_if([&](const Key&, Entry& x) {
+      const bool onceOnly = x.firstSight && x.lastUse + kFirstSightFrames < frame_;  // (seen once: not kept)
+      if (!onceOnly && !(x.lastUse + kIdleFrames < frame_ && frame_ >= x.dynamicUntil)) return false;
+      if (x.firstSight) --firstLive_;
+      if (x.region.valid()) ++stats.evictions;
+      drop_region(x);
+      return true;
+    });
     const uint64_t target = budgetBytes / 4 * 3;
     if (resident_ <= target && !over) return;
     std::vector<std::pair<uint64_t, Entry*>> lru;
-    for (auto& [k, x] : map_)
+    map_.for_each([&](const Key&, Entry& x) {
       if (x.region.valid() && x.lastUse < frame_) lru.push_back({x.lastUse, &x});
+    });
     std::sort(lru.begin(), lru.end(), [](auto& a, auto& b) { return a.first < b.first; });
     for (auto& [use, x] : lru) {
       if (resident_ <= target) break;
@@ -352,8 +455,9 @@ class Cache {
   }
 
   void clear() {
-    for (auto& [k, x] : map_) drop_region(x);
+    map_.for_each([&](const Key&, Entry& x) { drop_region(x); });
     map_.clear();
+    firstLive_ = 0;
   }
 
   uint64_t resident_bytes() const { return resident_; }
@@ -394,9 +498,10 @@ class Cache {
   }
 
   Backing& backing_;
-  std::unordered_map<Key, Entry, KeyHash> map_;
+  EntryMap map_;
   std::atomic<uint32_t> epoch_{0};
   uint64_t frame_ = 0, lastSweep_ = 0, resident_ = 0;
+  uint64_t firstLive_ = 0;  // entries seen once and kept (firstSight)
   uint64_t step_ = 0;  // (set_step)
   bool pressure_ = false;
 };

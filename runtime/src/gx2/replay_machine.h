@@ -113,6 +113,12 @@ public:
     ReplayMachine();
     // the GX2 machine's registers as they are now (render thread); every counter bumped, every group dirty
     void load();
+    // (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md) load() for a machine that was the render thread's copy when its
+    // forwarding stopped: only the blocks written since (gx2::span_blocks) and VGT_PRIMITIVE_TYPE's block (each draw
+    // writes it in place, unmarked), with load()'s full-state change. Render thread, the machine's thread idle
+    void load_blocks_from_render(const uint32_t* blocks, uint32_t count);
+    // (diagnostics) registers that differ from the render thread's, VGT_PRIMITIVE_TYPE left out; the first in *first
+    uint32_t differences_from_render(uint32_t* first) const;
     // a register write, as apply_regs applies it
     void apply(uint32_t first, const uint32_t* values, uint32_t count);
     // the whole register file replaced (a context load, or anything else that changed it): as set_context counts it
@@ -162,6 +168,12 @@ void set_register_forward(RegisterObserver* observer);
 // (render thread) the GX2 machine's registers as they are now (docs/VR_SCENE_THREADS.md, stage S6: a running draw
 // thread's reload, queued as a load_regs job)
 const uint32_t* render_regs();
+// (render thread; 2026-12-04, docs/VR_PERFORMANCE.md "Scene thread spans: the registers they change") the register
+// blocks written since span_tracking_begin: at a span's end the first drawing thread loads only those, not the whole
+// 256 KiB file (67 whole-file loads a frame, ~17 MiB of copies on the render thread, in the owner's particle-heavy
+// scene). False: a bulk change since (a context load, a save state's load): load the whole file
+void span_tracking_begin();
+bool span_blocks(const uint32_t*& blocks, uint32_t& count, uint32_t& blockWords);
 
 // (diagnostics, WWHD_GX2_REPLAY_VERIFY=1) writes checked and mismatches found since the start
 struct ReplayVerifyStats { uint64_t writes = 0, mismatches = 0; };

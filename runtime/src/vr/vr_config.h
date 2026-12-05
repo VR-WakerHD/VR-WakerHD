@@ -5,6 +5,7 @@
 // (hostui::get / hostui::set, the form motion.h uses for "gyro.*"). Every value is validated and clamped;
 // an unknown key or an unreadable value keeps the default, so a damaged settings file never stops the game.
 #pragma once
+#include <atomic>
 #include <initializer_list>
 #include <algorithm>
 #include <cctype>
@@ -132,9 +133,10 @@ inline int supported_refresh_rate(float hz) {
 // 36: frame synthesis Off by default on a Quest 3 and Quest 3S (On before; not used at 30 fps);
 // 37: the Cyclos Hands' defaults the owner's settings (grab distance, selection forgiveness, throw, slap and thrust);
 // 38: frame synthesis Auto by default on a Quest 3 and Quest 3S (Off before);
+// 39: the blade's and hands' push defaults the owner's (strength 100, softness 0.9, slide 3; 2026-12-04);
 // 32: the item wheel by hand
 // 0.35 m ahead of the eyes (0.5 before: "they need to reach too far")
-constexpr int kSettingsFormat = 38;
+constexpr int kSettingsFormat = 39;
 
 // The defaults are the settings the project's VR port was tuned with in the headset (PS VR2, SteamVR; 2026-10-25)
 // Headset resolution's quick choices (the VR menus' buttons beside the slider; 2026-11-09: 0.70 between the 0.65
@@ -195,7 +197,11 @@ struct Config {
     // reprojection move the picture with head translation and depth when a frame is late or the network stalls. Not
     // while text, menus, the GamePad screen or the item wheel are shown (their quads went behind the scene in VDXR's
     // composition, 2026-11-03). Other runtimes: vr.frameSynthesis as before. Applies at the next start
-    bool vdxrDepth = false;  // (off by default: the user's choice, 2026-11-05)
+    bool vdxrDepth = false;  // (off by default: the user's choice, 2026-11-05; Detect Headset turns it on for a streamed headset, 2026-12-01)
+    // Automatic streaming settings (docs/VR_STREAMING.md, 2026-12-01, the owner's): a headset streamed to a PC, known by
+    // name at the start, gets Streaming optimal for the session, and on VDXR Depth for Virtual Desktop; the two settings
+    // above are not written. Changing either by hand turns this off (choose_streaming)
+    bool streamingAuto = true;
     // the spin attack's and the Hurricane Spin's speed (docs/VR_CONTROLS.md, "Spin speed"): their animations' rate and
     // the Hurricane Spin's turn each step scaled together, so his model, his sword and the view's turn stay in step;
     // 1 the game's own (2026-11-04)
@@ -238,24 +244,9 @@ struct Config {
     // drops); never at a real 90. Off: his hands turn with the world (as before). On by default in every build (user,
     // 2026-11-13: "always on by default"; its cost on a standalone headset still to be measured, step 6)
     bool handsLayer = true;
-    // Head movement smoothing (vr.headSmoothing, 2026-11-13, asked for, its own setting next to Smooth Camera while
-    // Turning in the launcher's Comfort section and F1 > VR (under Streaming optimal until 2026-11-14); any
-    // headset, wired or streamed): at a frame rate under the headset's (45 fps at 90 Hz, 36 at 72), the refreshes between
-    // the game's frames get the last frame warped on the GPU by the eyes' movement since it was drawn, by its depth, so
-    // near things (the arms, the sword, close walls) no longer step as you look around; the runtime still turns it to the
-    // head. Not while the stick turns or the view moves (turn smoothing as set). Nothing at a real 90. Off by default
-    // until tested in a headset
-    // (2026-11-14: removed from the settings with movement smoothing, then back the same day as an option, asked for: in
-    // F1 > VR and the launcher, saved; off by default. Movement smoothing stays removed)
-    bool headSmoothing = false;
-    // movement smoothing (change 3, stage 2; asked for, 2026-11-12): as turn smoothing, for the view's movement (Link
-    // running, carried, sliding): the frames shown again moved on by how far the view has moved since they were drawn,
-    // with each eye's depth sent (XR_KHR_composition_layer_depth, enabled for it where the runtime offers it) so the
-    // runtime moves near things more than far ones. Not while Link rides the boat (the deck moves with the view). Applies
-    // at the next start (the depth is chosen when VR starts). Off by default after its first headset run at 45 and 30 fps
-    // (2026-11-12: "the world is ghosting"): the depth it turns on, never checked in a headset, changes the runtime's
-    // reprojection of every frame
-    bool movementSmoothing = false;
+    // (2026-12-03, the owner after trying them at 30 fps: "Head movement smoothing, Hold the body while turning, Movement
+    // smoothing, all make things worse remove them") removed: vr.headSmoothing, vr.turnNearHold, vr.movementSmoothing
+    // (an old value in a settings file is ignored)
     // the drawn sword moved in the sword-hand controller's grip space (metres: +x right, +z towards you, along the fist)
     // from the game's grip mirrored onto the hand: its handle had sat a little out of the fist (reported in the
     // headset). Right-handed play only (vr.leftHanded off), where the game's grip is mirrored
@@ -347,6 +338,43 @@ struct Config {
     // TPVR's physical sword: while the sword hand swings (swingStartSpeed), the blade cuts and hits along its tracked
     // path without the game's attack animation; full swings still play the game's attack
     bool physicalSword = true;
+    // (2026-12-03, asked for: "create a toggle in sword settings VR to turn off upward swings") the physical sword's
+    // upward swings (the blade moving more up than across or forward): off, they do not cut
+    bool swordUpwardSwings = true;
+    // (2026-12-03, asked for again) an upward swing cuts only this fast (m/s at the blade's measuring point, the swing's
+    // peak so far) with the edge leading: the blade turned from edge-on to its motion by at most swordEdgeDegrees.
+    // Otherwise it does not cut (the blade's push still moves what it touches)
+    float swordUpwardHitSpeed = 7.0f;
+    float swordEdgeDegrees = 45.0f;
+    // (2026-12-03, asked for: "when the player presses the blade against an enemy, the enemy must physically move out of
+    // its way"; vr_blade_push.h) the blade pushes the bodies it is inside of, every step, whether it hits or not: by the
+    // game's own push (the actor moves in its next execute and checks walls itself), its weight taking its share
+    bool swordPush = true;
+    // the player's strength in the push (2026-12-03, the owner: the enemies' weights stay the game's, our push is made
+    // stronger) (50 since 2026-12-03: the owner, "i think push strenght of 50 works"; 0 to 100). Since 2026-12-04
+    // (vr_blade_push.h): strength / 50 times the player's press force (50 at 50: a light enemy follows the blade, the
+    // heaviest class holds until about 60) and the sword arm's mass in a strike
+    // (100, softness 0.9 and slide 3 since 2026-12-04: the owner's own settings made the defaults, "make my current
+    // settings for pushing (sword and hand) the defaults")
+    float swordPushStrength = 100.0f;
+    // (2026-12-03, asked for: "i want to feel a small vibration when i push") the sword hand's vibration while the blade
+    // pushes an enemy (0 off .. 1; stronger with a harder push)
+    float swordPushHaptic = 0.2f;
+    float swordPushSoftness = 0.9f;  // the blade sinks in more before the enemy follows (0: each kind's own, 0.9: very soft)
+    // (2026-12-04, the owner's spec "Audit and Fix Physical Sword Pushing"; vr_blade_push.h) the push's physics: the
+    // ground's friction on a pushed enemy's slide (m/s^2: higher stops it sooner and needs a harder press to start it),
+    // the share of an upward strike's speed that lifts a grounded enemy (0: none; it always comes back down to the floor),
+    // and the sword arm's effective mass in a strike (times a light enemy's: a swing's impulse)
+    float swordPushSlide = 3.0f;
+    float swordPushLift = 1.0f;
+    float swordPushImpact = 1.5f;
+    bool swordPushDebug = false;     // the deepest contact and its push drawn on the second beam
+    // (2026-12-04, the owner: "lets allow links hands to allow physically push things like the sword does, we can use the
+    // same force metrics there") Link's hands push as the blade does (vr_blade_push.h: the same contact, force, floor
+    // and immovable rules, the same settings), and press push blocks the game's way
+    bool handPush = true;
+    // (2026-12-03) the blade pressed into an enemy: a swing starting there cuts only this fast (m/s), else it pushes
+    float swordPressCutSpeed = 6.0f;
     // (docs/VR_SWORD_COMBAT_PLAN.md) sword hits' haptics by the blade's speed where it struck (vr_sword_motion.h); off:
     // one pulse of hapticStrength for every hit, as before
     bool swordImpactHaptics = true;
@@ -355,7 +383,9 @@ struct Config {
     // The game's attack animations still start from the hand's swing (vr_sword_motion.h blade_arm)
     // (4.5 since 2026-11-20 with swordSwingDistance: a light flick reached 3 m/s and Link yelled, reported in the
     // headset; BladeSwing, vr_sword_motion.h)
-    float physicalSwordSpeed = 4.5f;
+    // (6.0 since 2026-12-03, the owner's log: small slow wrist flicks peaked at 4.5-5.9 m/s over 0.30-0.33 m and hit,
+    // deliberate swings at 6.3-11.9; "small slow wrist flicks were registering as hits")
+    float physicalSwordSpeed = 6.0f;
     // metres the blade's measuring point (three quarters to its tip) must travel at that speed before a swing counts
     // (its hits armed, Link's voice): a real swing, not a light movement of the hand. With vr.swordPlayerOnly
     float swordSwingDistance = 0.30f;
@@ -408,6 +438,9 @@ struct Config {
     // conversations in first person (docs/VR_CUTSCENE_TEXT.md, "Conversations in first person"): the view stays at
     // Link's eyes (not the game's camera), and the text box stays in the world where you looked when it began
     bool firstPersonTalk = true;
+    // its text box follows your head, as every other text does (the default, the owner's, 2026-11-29); off: it stays in the
+    // world where you looked when the conversation began
+    bool talkTextFollow = true;
     // the telescope's eyepiece (the game's mask, its zoom gauge and stick prompts) drawn at this share of its full size,
     // centred, as the Picto Box's viewfinder; the eye picture around it is black (docs/VR_TELESCOPE.md). (Until
     // 2026-11-14 a share of the size that covers the eye, 0.85: the gauge and prompts were outside the lenses' view)
@@ -639,6 +672,15 @@ inline const FloatKey kFloats[] = {
     {"vr.physicalSwordSpeed", &Config::physicalSwordSpeed, 0.0f, 15.0f},
     {"vr.swordSwingDistance", &Config::swordSwingDistance, 0.05f, 1.0f},
     {"vr.swordVoiceSpeed", &Config::swordVoiceSpeed, 0.0f, 20.0f},
+    {"vr.swordPushStrength", &Config::swordPushStrength, 0.0f, 100.0f},
+    {"vr.swordPushHaptic", &Config::swordPushHaptic, 0.0f, 1.0f},
+    {"vr.swordPressCutSpeed", &Config::swordPressCutSpeed, 2.0f, 15.0f},
+    {"vr.swordUpwardHitSpeed", &Config::swordUpwardHitSpeed, 2.0f, 15.0f},
+    {"vr.swordEdgeDegrees", &Config::swordEdgeDegrees, 10.0f, 80.0f},
+    {"vr.swordPushSoftness", &Config::swordPushSoftness, 0.0f, 0.9f},
+    {"vr.swordPushSlide", &Config::swordPushSlide, 0.5f, 15.0f},
+    {"vr.swordPushLift", &Config::swordPushLift, 0.0f, 2.0f},
+    {"vr.swordPushImpact", &Config::swordPushImpact, 0.2f, 5.0f},
     {"vr.menuZoomOut", &Config::menuZoomOut, 1.0f, 4.0f},
     {"vr.cutsceneZoomOut", &Config::cutsceneZoomOut, 1.0f, 3.0f},
     {"vr.textZoomOut", &Config::textZoomOut, 1.0f, 3.0f},
@@ -725,11 +767,12 @@ inline const BoolKey kBools[] = {
     {"vr.hideArms", &Config::hideArms}, {"vr.shieldFreeRotation", &Config::shieldFreeRotation},
     {"vr.shadowsOnLink", &Config::shadowsOnLink},
     {"vr.turnSmoothing", &Config::turnSmoothing}, {"vr.handsLayer", &Config::handsLayer},
-    {"vr.trackedSword", &Config::trackedSword}, {"vr.firstPersonTalk", &Config::firstPersonTalk}, {"vr.autoFrameRate", &Config::autoFrameRate},
+    {"vr.trackedSword", &Config::trackedSword}, {"vr.firstPersonTalk", &Config::firstPersonTalk}, {"vr.talkTextFollow", &Config::talkTextFollow}, {"vr.autoFrameRate", &Config::autoFrameRate},
     {"vr.physicalSword", &Config::physicalSword}, {"vr.itemWheel", &Config::itemWheel},
     {"vr.itemWheelHand", &Config::itemWheelHand}, {"vr.shoulderItemWheel", &Config::shoulderItemWheel},
     {"vr.swordImpactHaptics", &Config::swordImpactHaptics}, {"vr.swordDebug", &Config::swordDebug},
-    {"vr.swordPlayerOnly", &Config::swordPlayerOnly},
+    {"vr.swordPlayerOnly", &Config::swordPlayerOnly}, {"vr.swordUpwardSwings", &Config::swordUpwardSwings},
+    {"vr.swordPush", &Config::swordPush}, {"vr.swordPushDebug", &Config::swordPushDebug}, {"vr.handPush", &Config::handPush},
     {"vr.armIK", &Config::armIK}, {"vr.matchLinkBody", &Config::matchLinkBody},
     {"vr.detachedArms", &Config::detachedArms}, {"vr.aimLaser", &Config::aimLaser},
     {"vr.desktopGamePad", &Config::desktopGamePad}, {"vr.armHearts", &Config::armHearts},
@@ -738,9 +781,9 @@ inline const BoolKey kBools[] = {
     {"vr.roomScale", &Config::roomScale},
     {"vr.spinCamera", &Config::spinCamera},
     {"vr.streamingOptimal", &Config::streamingOptimal},
+    {"vr.streamingAuto", &Config::streamingAuto},
     {"vr.headset.override", &Config::headsetOverride},
     {"vr.vdxrDepth", &Config::vdxrDepth},
-    {"vr.headSmoothing", &Config::headSmoothing},
     {"vr.screenBlur", &Config::screenBlur}, {"vr.bloom", &Config::bloom}, {"vr.heatHaze", &Config::heatHaze},
     {"vr.depthOfField", &Config::depthOfField},
     {"vr.ambientOcclusion", &Config::ambientOcclusion},
@@ -992,6 +1035,70 @@ inline DetectedRefresh apply_detected_refresh(Config& c, float current, const st
                 "does not let the game choose another: the settings are unchanged (set the rate in the runtime's own "
                 "settings).";
     return d;
+}
+
+// Detect Headset, the streaming half (2026-12-01, the owner: Streaming optimal and Depth for Virtual Desktop on for a
+// Quest 3, a Quest 3S or any other headset streamed to a PC). Streamed (1), not (0), not known (-1): `probe` is the game's
+// probe's word (-1: it did not answer); the names and the override count too, so a rate that could not be read or an
+// override not saved yet still gets the streaming settings. The names' rules are the session's (openxr_session.cpp,
+// streamed_), plus the Steam Frame, which on a PC is always streamed. Standalone builds stream nothing
+inline int detected_streamed(int probe, const std::string& systemName, const std::string& runtimeName, bool overrideOn,
+                             HeadsetModel overrideModel, bool pcBuild = kPcVrBuild) {
+    if (!pcBuild) return probe;
+    auto lower = [](std::string s) {
+        for (char& c : s) c = char(std::tolower((unsigned char)c));
+        return s;
+    };
+    const std::string n = lower(systemName), rt = lower(runtimeName);
+    const auto has = [](const std::string& s, const char* w) { return s.find(w) != std::string::npos; };
+    for (const char* w : {"playstation_vr2", "psvr2", "lighthouse", "index", "vive", "holographic",
+                          "windows mixed reality", "pimax", "bigscreen"})
+        if (has(n, w)) return probe;  // (a wired headset, whatever the override says)
+    const ChosenHeadset chosen = choose_headset(identify_headset(systemName, runtimeName, false), overrideOn, overrideModel);
+    bool quest = has(n, "quest") || (has(n, "steamvr") && has(n, "oculus"));
+    if (chosen.overridden) quest = headset_profile(chosen.model).questFixes;
+    if (quest || chosen.model == HeadsetModel::SteamFrame || has(n, "pico") || has(rt, "pico") ||
+        has(rt, "virtualdesktop") || has(rt, "alvr"))
+        return 1;
+    return probe;
+}
+// Its settings: streamed, Streaming optimal and Depth for Virtual Desktop on (the depth is sent on VDXR only); wired,
+// Streaming optimal off (the depth is then unused, and left); not known, unchanged. true when something changed
+inline bool apply_detected_streaming(Config& c, int streamed) {
+    if (streamed < 0) return false;
+    const bool optimal = c.streamingOptimal, depth = c.vdxrDepth;
+    c.streamingOptimal = streamed == 1;
+    if (streamed == 1) c.vdxrDepth = true;
+    return c.streamingOptimal != optimal || c.vdxrDepth != depth;
+}
+
+// Automatic streaming settings: what the session found at its start by name (openxr_session.cpp): a streamed headset,
+// and Virtual Desktop's own runtime. A headset found streamed later by its display times does not count (its rate would
+// change in the middle of play)
+struct StreamNamed {
+    bool streamed = false, vdxr = false;
+};
+inline std::atomic<int>& stream_named_bits() {
+    static std::atomic<int> bits{0};
+    return bits;
+}
+inline void set_stream_named(StreamNamed n) { stream_named_bits().store((n.streamed ? 1 : 0) | (n.vdxr ? 2 : 0), std::memory_order_relaxed); }
+inline StreamNamed stream_named() {
+    const int b = stream_named_bits().load(std::memory_order_relaxed);
+    return {(b & 1) != 0, (b & 2) != 0};
+}
+// the settings in effect: Streaming optimal, and Depth for Virtual Desktop (with Streaming optimal, on VDXR only)
+inline bool streaming_optimal(const Config& c, StreamNamed n = stream_named()) {
+    return c.streamingOptimal || (c.streamingAuto && n.streamed);
+}
+inline bool vdxr_depth(const Config& c, StreamNamed n = stream_named()) {
+    return (c.streamingOptimal && c.vdxrDepth) || (c.streamingAuto && n.streamed && n.vdxr);
+}
+// chosen by hand: both settings as shown, and no longer automatic
+inline void choose_streaming(Config& c, bool optimal, bool depth) {
+    c.streamingOptimal = optimal;
+    c.vdxrDepth = depth;
+    c.streamingAuto = false;
 }
 
 // the handheld GamePad's settings, gathered and checked (vr_handheld.h)
@@ -1252,6 +1359,19 @@ inline void migrate_config(Config& c, int savedFormat) {
         take(c.godHandsSlapSpeed, d.godHandsSlapSpeed, {1.2f, 0.75f});
         take(c.godHandsThrustSpeed, d.godHandsThrustSpeed, {1.6f, 1.1f});
         take(c.godHandsThrustForward, d.godHandsThrustForward, {0.8f});
+    }
+    // format 39 (2026-12-04, the owner: "i want all users to get that out of the box experience"): the push settings still
+    // at an earlier default take the owner's (strength 50, and 2.5 of its 0.1-5 scale the day before; softness 0; slide 5);
+    // another value chosen stays
+    if (savedFormat < 39) {
+        const Config d;
+        auto take = [](float& v, float now, std::initializer_list<float> before) {
+            for (float b : before)
+                if (v == b) { v = now; return; }
+        };
+        take(c.swordPushStrength, d.swordPushStrength, {50.0f, 2.5f});
+        take(c.swordPushSoftness, d.swordPushSoftness, {0.0f});
+        take(c.swordPushSlide, d.swordPushSlide, {5.0f});
     }
 }
 

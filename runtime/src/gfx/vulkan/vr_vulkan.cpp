@@ -2,7 +2,9 @@
 // Copyright (C) 2026 VR-WakerHD (https://github.com/VR-WakerHD/). VR mode by VR-WakerHD:
 // credit required, see LICENSE-VR.md.
 // The Vulkan renderer's side of VR mode: see vr_vulkan.h.
+#include <ctime>
 #include "vr_vulkan.h"
+#include "loader.h"
 #include "platform/core_groups.h"
 
 #include "deferred_dispatch.h"
@@ -51,6 +53,7 @@
 #include "vr_handheld_draw.h"
 #include "vr_god_hands_draw.h"
 #include "vr_laser_draw.h"
+#include "vr_window_layers.h"
 #include "draw_threads.h"
 #include "vr_sgsr2.h"
 #include "vr_fsr1.h"
@@ -90,6 +93,10 @@ bool skip_window_tv() { return false; }
 void record_eyes(VkCommandBuffer) {}
 void frame_end() {}
 bool eyes_pending() { return false; }
+void note_eyes_first(bool) {}
+bool eyes_first_wanted() { return false; }
+bool end_before_window() { return false; }
+bool runtime_shares_queue() { return false; }
 int64_t headset_frame_due() { return 0; }
 void headset_frame() {}
 void planned_repeats() {}
@@ -104,6 +111,13 @@ bool g_xrInstance = false;  // the Vulkan instance came from the runtime
 VkInstance g_instance = VK_NULL_HANDLE;
 VkPhysicalDevice g_physical = VK_NULL_HANDLE;
 bool g_frame = false, g_shouldRender = false, g_recorded = false;
+// (2026-12-03, a PS VR2 player on Windows: the item wheel and the telescope's view missing from the VR View) this
+// frame's views drawn into the desktop window: set as a headset frame begins (one the runtime wants drawn), kept until
+// the next one begins. Not g_frame: since e94da08c (2026-12-01, WWHD_VR_END_FIRST) the frame ends before the window is
+// composed, and handheld_into_window, which checked g_frame, then drew nothing into the window: the UI layer (the
+// telescope's view, text boxes, the menu screen), the GamePad panel, the item wheel, the handheld GamePad, the Cyclos
+// Hands and the rays were in the headset only again
+bool g_windowFrame = false;
 uint32_t g_frameViews = 0;
 bool g_handsRecorded = false;  // (docs/VR_HANDS_LAYER_PLAN.md step 3) this frame's hands-layer images written
 // (2026-11-14, the Tower of the Gods run: blinking, rainbow hands) both eyes' halves written: the layer may be shown. An
@@ -466,9 +480,18 @@ void note_rate_switch(double hz, std::chrono::steady_clock::time_point now) {
         }
     }
 }
+// (2026-12-02) the game at a fixed low rate: Capped 45 or Steady 30, or Capped 90 at its even half (interp::vr_capped_half,
+// 45 at 90 Hz). Only the fills knew the even half: Turn smoothing's time correction, its span and steady hands kept
+// Capped 90's rules there, so a stick turn stepped back or stood still for a refresh (a PS VR2 player's logs: 104 to
+// 176 frames uneven in 10 s at the even half, none at Capped 45)
+bool fixed_low_rate(vr::FrameRate mode) {
+    return mode == vr::FrameRate::Half || mode == vr::FrameRate::Original ||
+           (mode == vr::FrameRate::Full && interp::vr_capped_half());
+}
 int low_rate_repeats(double hz, int fps) {
     const vr::FrameRate mode = vr::config().frameRate;
-    if (mode == vr::FrameRate::Half || mode == vr::FrameRate::Original)
+    // (and Capped at the full rate while it is at its even half, interp::vr_capped_half: filled as at Capped 45)
+    if (fixed_low_rate(mode))
         return hz > 0 && fps > 0 ? std::clamp(int(std::lround(hz / double(fps))) - 1, 0, 3) : 0;
     if (mode == vr::FrameRate::Auto && hz > 0 && g_gameFrameInterval > 0)
         return std::clamp(int(std::lround(g_gameFrameInterval * hz * 1e-9)) - 1, 0, 3);
@@ -502,6 +525,25 @@ struct FrameTimes {
         for (auto* v : {&interval, &wait, &cpu, &display, &game, &acquire, &queue, &submit, &release, &join}) v->clear();
     }
 } g_times;
+// (2026-12-01, the owner's audit: "find what is holding up frame delivery") every 10 s with the frame times:
+// - the real frames that came a refresh late, each with what it moved on and where its time went (the first 12);
+// - the refresh fills' own calls (show_again: the wait for the last frame's end, its xrWaitFrame, its xrEndFrame),
+//   which no other line timed;
+// - the frames whose eyes went to the GPU ahead of the desktop window's image (backend.cpp present), and the others
+struct LateFrame { float refreshes, steps, work, wait, join, ahead; int fps; bool half; };
+struct Delivery {
+    std::vector<LateFrame> late;  // (the first 12 of the 10 s)
+    uint64_t lateN = 0, plannedGaps = 0, notPlay = 0;  // late frames; gaps the game planned (its content moved as far: not counted)
+    uint64_t fills = 0;
+    double fillJoin = 0, fillJoinMax = 0, fillWait = 0, fillWaitMax = 0, fillEnd = 0, fillEndMax = 0;
+    uint64_t eyesFirst = 0, eyesWithWindow = 0, endedFirst = 0;
+    // the desktop window's work on the render thread between the eyes sent and the frame's end (its composition and
+    // present: the only time the headset's frame still waits for the window), ms
+    std::chrono::steady_clock::time_point eyesSentAt{};
+    double windowMs = 0, windowMax = 0;
+    uint64_t windowN = 0;
+    float frameJoin = 0;  // (end_thread::wait) this frame's wait for the last one's end, ms
+} g_delivery;
 float percentile(std::vector<float>& v, float p) {
     if (v.empty()) return 0;
     const size_t k = std::min(v.size() - 1, size_t(p * float(v.size() - 1) + 0.5f));
@@ -1006,8 +1048,9 @@ void wait() {
         if (g_timed) q = g_queueMs, r = g_releaseMs, s = g_submitMs, timed = true, g_timed = false;
     }
     if (timed) push_times(q, r, s);
-    if (waited && g_times.join.size() < 4096)
-        g_times.join.push_back(float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
+    const float joinMs = waited ? float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()) : 0.0f;
+    g_delivery.frameJoin = joinMs;
+    if (waited && g_times.join.size() < 4096) g_times.join.push_back(joinMs);
 }
 }  // namespace end_thread
 
@@ -1052,23 +1095,52 @@ void lock_to_headset() {
 // headset at the same point of its refresh every time, and if that point is near its deadline the timing's small
 // variations put some of them on the refresh after (a frame shown for 3 refreshes, the next for 1: judder). A few of
 // those within 2 s move the game's frames half a refresh later, once: away from the deadline
-void note_display(XrTime shown, XrTime last) {
+// (2026-12-01) true: a real frame a refresh late, noted for the planner. `gameSteps`: the game time the frame moved on
+// (logic steps, -1 not known); a gap the game itself planned (its content moved as far: an in-between frame left out,
+// half the rate) is not a miss. Counted by the predicted display times alone, the planner's own gaps counted, and the
+// hold they started left misses of its own (the audit): the hold never ended
+bool g_plannedGap = false;
+// (2026-12-02, a PS VR2 player's logs: Capped 90 went to its even half 3 to 5 times a session, each right after a shader
+// or pipeline made, a save state loaded, the menu or an event starting, for 5, 10, then 20 s) a late frame of no normal
+// play is not counted toward Capped's even half: the game stood still in it (its steps 0 or not known: a load, a pause),
+// or within 1 s of a frame repeated while a shader or pipeline is made (headset_frame) or of the VR menu open
+std::atomic<int64_t> g_noPlayUntil{0};  // steady clock ns
+int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void note_no_play() {
+    const int64_t until = steady_now_ns() + 1'000'000'000;
+    int64_t cur = g_noPlayUntil.load(std::memory_order_relaxed);
+    while (cur < until && !g_noPlayUntil.compare_exchange_weak(cur, until, std::memory_order_relaxed)) {}
+}
+bool note_display(XrTime shown, XrTime last, double gameSteps = -1) {
+    g_plannedGap = false;
     // not on a streamed headset (docs/VR_STREAMING.md): its display times move with the network, so frames looked late
     // that were not, and each move was a hitch of its own (a Quest through VDXR on Wi-Fi: judder when looking around,
     // several moves a session, display times up to 155 ms apart). Its runtime paces the frames it gets
     // (only with Streaming optimal: off, every frame-rate mode keeps the wired headset's rules, this one too; asked for,
     // 2026-11-05)
-    if (xs().streamed() && vr::config().streamingOptimal) return;
+    if (xs().streamed() && vr::streaming_optimal(vr::config())) return false;
     // (docs/VR_RUNTIME_PACING_PLAN.md) paced by the runtime the grid follows its releases and cannot drift onto the
     // deadline; a frame shown a refresh late is a real miss, for the frame planner (interp::note_vr_missed_refresh)
     const double hz = xs().refresh_rate();
     const int fps = interp::mode() == 1 ? interp::output_fps() : 30;
-    if (hz <= 0 || fps <= 0 || !last || shown <= last) return;
+    if (hz <= 0 || fps <= 0 || !last || shown <= last) return false;
     if (runtime_paced()) {
         const double perFrame = std::max(1.0, std::round(hz / double(fps)));
         const double steps = double(shown - last) / (1e9 / hz);
-        if (!xs().streamed() && steps > perFrame + 0.5 && steps < 4.0 * perFrame) interp::note_vr_missed_refresh();
-        return;
+        // (the refreshes its content moved: 30 logic steps a second)
+        const double planned = gameSteps > 0 ? std::max(perFrame, std::round(gameSteps * hz / 30.0)) : perFrame;
+        if (xs().streamed() || steps <= perFrame + 0.5 || steps >= 4.0 * perFrame) return false;
+        if (steps <= planned + 0.5) {
+            g_plannedGap = true;
+            return false;
+        }
+        const bool play = gameSteps > 0 && !vr::game::menu_open() &&
+                          steady_now_ns() >= g_noPlayUntil.load(std::memory_order_relaxed);
+        if (!play) ++g_delivery.notPlay;
+        interp::note_vr_missed_refresh(play);
+        return true;
     }
     const double refresh = 1e9 / hz, expected = 1e9 / double(fps);
     // only while the game keeps its rate, a whole number of refreshes a frame: at 90 fps the game drew 60 (frames 1 and
@@ -1077,21 +1149,22 @@ void note_display(XrTime shown, XrTime last) {
     const double perFrame = expected / refresh;
     if (std::fabs(perFrame - std::round(perFrame)) > 0.05 || !(g_gameFrameInterval > 0) ||
         std::fabs(g_gameFrameInterval - expected) > 0.05 * expected)
-        return;
+        return false;
     const double off = std::fabs(double(shown - last) - expected);
-    if (off < 0.4 * refresh || off > 3.0 * refresh) return;  // (on time; or a stall, not the deadline)
+    if (off < 0.4 * refresh || off > 3.0 * refresh) return false; // (on time; or a stall, not the deadline)
     auto& t = g_times;
     const auto now = std::chrono::steady_clock::now();
     if (now - t.slipSince > std::chrono::seconds(2)) {
         t.slipSince = now;
         t.slips = 0;
     }
-    if (++t.slips < 3 || now - t.lastDelay < std::chrono::seconds(5)) return;
+    if (++t.slips < 3 || now - t.lastDelay < std::chrono::seconds(5)) return false;
     t.slips = 0;
     t.lastDelay = now;
     gx2::delay_vsync_grid(int64_t(refresh / 2));
     static int logged = 0;
     if (logged++ < 20) LOG("[vr] frames near the headset's deadline: moved half a refresh later (%.2f ms)", refresh / 2e6);
+    return false;
 }
 
 // the refresh rate chosen (vr.refreshRate) asked of the headset where the runtime lets the game choose: at the session's
@@ -1413,6 +1486,45 @@ void log_stats() {
                     shown ? busyNs * 1e-6 / double(shown) : 0.0,
                     xs().streamed() ? " (a streamed headset: its video encoder shares the GPU)" : "");
         }
+        // (g_delivery) what held frames up
+        {
+            auto& d = g_delivery;
+            std::string list;
+            for (const auto& l : d.late) {
+                char b[96];
+                std::snprintf(b, sizeof b, " %.1f/%.2f/%.1f/%.1f/%.1f/%.1f%s", double(l.refreshes), double(l.steps), double(l.work),
+                              double(l.wait), double(l.join), double(l.ahead), l.half ? "h" : "");
+                list += b;
+            }
+            LOG("[vr] late frames (10 s): %llu a refresh late (%llu of no normal play: a shader made, a load, the menu; "
+                "not toward Capped's even half), %llu gaps the game planned (not misses); Capped's even half %s "
+                "(%llu times this session)%s%s",
+                (unsigned long long)d.lateN, (unsigned long long)d.notPlay, (unsigned long long)d.plannedGaps,
+                interp::vr_capped_half() ? "on" : "off",
+                (unsigned long long)interp::vr_capped_half_times(),
+                list.empty() ? "" : "; the first (refreshes moved / game steps moved / render work ms / xrWaitFrame ms / "
+                                    "wait for the last frame's end ms / to its display ms, h at the even half):",
+                list.c_str());
+            create_counts_log();  // (loader.cpp: the pipelines and shader modules created in these 10 s, by thread)
+            if (d.fills) {
+                const double n = double(d.fills);
+                LOG("[vr] refresh fills (10 s): %llu; each waited for the last frame's end %.2f ms (%.2f at most), "
+                    "xrWaitFrame %.2f ms (%.2f), xrEndFrame %.2f ms (%.2f)",
+                    (unsigned long long)d.fills, d.fillJoin / n, d.fillJoinMax, d.fillWait / n, d.fillWaitMax,
+                    d.fillEnd / n, d.fillEndMax);
+            }
+            if (d.eyesFirst || d.eyesWithWindow)
+                LOG("[vr] eye copies (10 s): %llu frames sent to the GPU ahead of the desktop window's image, %llu with it "
+                    "(WWHD_VR_EYES_FIRST=0); the window's composition after them, before the frame's end: %.3f ms a frame "
+                    "(%.3f at most)", (unsigned long long)d.eyesFirst, (unsigned long long)d.eyesWithWindow,
+                    d.windowN ? d.windowMs / double(d.windowN) : 0.0, d.windowMax);
+            if (d.endedFirst)
+                LOG("[vr] frame ends (10 s): %llu ended before the desktop window's image "
+                    "(WWHD_VR_END_FIRST=0)", (unsigned long long)d.endedFirst);
+            const float join = d.frameJoin;
+            d = Delivery{};
+            d.frameJoin = join;
+        }
         // the VR work on the game thread, per frame shown (vr.h GameWork)
         uint64_t work[int(vr::GameWork::Count)];
         vr::take_game_work(work);
@@ -1641,6 +1753,23 @@ void device_ready() {
 // the next xrWaitFrame (OpenVR's Submit, then WaitGetPoses). Overlapped, its xrEndFrame grew to two refreshes (p99
 // 22 ms), one run locked at 30 fps, 1287 and 630 frames dropped; the one clean window had no overlap. The Snowrunner VR
 // mod keeps the same order. WWHD_VR_WAIT_OVERLAP=1 on (another runtime, a test)
+// (2026-12-03) the refresh fills after the next frame's draws (fills_after_draw, planned_repeats): run at the start of the
+// next frame_begin, before its xrWaitFrame
+bool g_fillsDeferred = false;
+uint64_t g_keptAliveSeq = 0, g_fillsDeferredAt = 0;  // (headset_frame's frames: one since, the refreshes were filled)
+void planned_repeats_now();
+bool late_fills_on();
+bool show_again(bool motion, int step);
+// (2026-12-03) the last real frame's predicted display time, and the frames held to their slot (hold_to_slot)
+int64_t g_lastRealDisplay = 0;
+uint64_t g_slotHolds = 0, g_slotHoldFills = 0;
+// (2026-12-03, tracking for the next Quest log; a few additions a frame and the render thread's own CPU clock, a vDSO
+// read) the gaps between real frames' display times in refreshes (1..6, 6: six or more), and for frames later than their
+// slot and frames on it, the render thread's wall time and CPU time since the last real frame: CPU near wall, it was
+// busy; far below, it waited (for a core, or for the game's commands: the [perf] lines split those)
+uint64_t g_gapHist[7] = {};
+double g_lateWallMs = 0, g_lateCpuMs = 0, g_onWallMs = 0, g_onCpuMs = 0;
+uint64_t g_lateN = 0, g_onN = 0;
 bool wait_overlap_wanted() {
     static const bool v = [] {
         const char* e = std::getenv("WWHD_VR_WAIT_OVERLAP");
@@ -1658,6 +1787,13 @@ struct OverlapStats {
 } g_overlap;
 
 void frame_begin() {
+    // the last frame's refresh fills, put off until this frame was drawn (planned_repeats): each with its own wait for
+    // the last frame's end, its xrWaitFrame and its xrEndFrame here on the render thread, as before, before this frame's
+    // own xrWaitFrame. Not when headset_frame showed the last frame again since (a stall): those refreshes were filled
+    if (g_fillsDeferred) {
+        g_fillsDeferred = false;
+        if (g_keptAliveSeq == g_fillsDeferredAt) planned_repeats_now();
+    }
     // the next frame waited for while the last one's xrEndFrame may still run (wait_overlap_wanted); the session's
     // frame state keeps the begun frame's display time for that xrEndFrame until xrBeginFrame
     double earlyMs = 0;
@@ -1684,6 +1820,7 @@ void frame_begin() {
     g_recorded = false;
     g_frameWritten = 0;
     g_frameViews = vr::render_views();
+    g_windowFrame = false;  // (set again once this frame is begun: below)
     if (!xs().initialised()) return;
     xs().poll_events();
     if (xs().state() == vr::xr::State::Lost) {
@@ -1704,8 +1841,76 @@ void frame_begin() {
     xs().declare_thread(vr::xr::Session::XrThread::RenderMain);  // (Android: once per session; docs/diagnosis/QUEST3_PERFORMANCE_AUDIT.md)
     // (the drawing threads: each declares itself a renderer worker before its next jobs, once a session)
     draw_threads::g_declare_worker = [] { xs().declare_worker_thread(); };
-    const auto waitStart = std::chrono::steady_clock::now();
+    // (2026-12-03, a Quest 3S player's "ghosting or rubber banding" at Capped 30, 90 Hz) On a standalone headset a real
+    // frame that took its whole slot gets no fills (late_fills_on, fills_left) and the next one starts at once; that one,
+    // quicker, was shown two refreshes after it: two game steps (each frame moves the game one step, 33.3 ms) over 44 ms
+    // and then 22 ms. Their log: frames 34 ms +- 10-12 ms apart (p50 33, p95 52-61 ms), every frame one game step. Now a
+    // real frame whose slot would show it less than its frame's refreshes after the last real one (3 at 30 fps, 90 Hz;
+    // half a refresh of slack) gives that slot the last frame again (show_again: its own xrWaitFrame and xrEndFrame here,
+    // as every fill) and takes the next one, so a frame is never shown early. A late frame is shown as it comes (a hold
+    // only delays). Only at a frame rate under the headset's (2 refreshes or more a frame) and not while the runtime's
+    // frame synthesis carries the frames. WWHD_VR_SLOT_HOLD=0: as before
+    {
+        static const bool slotHold = [] {
+            const char* e = std::getenv("WWHD_VR_SLOT_HOLD");
+            const bool on = !(e && *e == '0') && late_fills_on();
+            LOG("[vr] real frames held to their slot: %s", on ? "on (a frame never shown less than its frame's refreshes after "
+                "the last; WWHD_VR_SLOT_HOLD=0: as before)" : "off");
+            return on;
+        }();
+        const double hz = xs().refresh_rate();
+        const int fps = interp::mode() == 1 ? interp::output_fps() : 30;
+        const int perFrame = hz > 0 && fps > 0 ? int(std::lround(hz / double(fps))) : 1;
+        const int64_t period = int64_t(xs().refresh_period());
+        if (slotHold && g_started && perFrame >= 2 && period > 0 && g_lastRealDisplay && g_shown.valid && g_shown.drawn &&
+            g_shown.views.valid && !xs().streamed() && !vr_framesynth::carrying()) {
+            const int64_t due = g_lastRealDisplay + int64_t((double(perFrame) - 0.5) * double(period));
+            bool held = false;
+            for (int guard = 0; guard < perFrame && xs().wait_frame(); ++guard) {
+                const int64_t display = int64_t(xs().waited_display_time());
+                // (a stale anchor: a pause, a load; or the slot already due) nothing to hold
+                if (display >= due || display - g_lastRealDisplay > 4 * int64_t(perFrame) * period) break;
+                if (!show_again(false, 0)) break;
+                held = true;
+                ++g_slotHoldFills;
+            }
+            g_slotHolds += held;
+        }
+    }
+    const auto waitStart = std::chrono::steady_clock::now();  // (the real frame's own wait: after any hold above)
     g_frame = xs().begin_frame(g_shouldRender);
+    g_windowFrame = g_frame && g_shouldRender;
+    if (g_frame && g_shouldRender) {
+        const int64_t display = int64_t(xs().predicted_display_time());
+        const int64_t period = int64_t(xs().refresh_period());
+        const double hz = xs().refresh_rate();
+        const int fps = interp::mode() == 1 ? interp::output_fps() : 30;
+        const int perFrame = hz > 0 && fps > 0 ? int(std::lround(hz / double(fps))) : 1;
+#if defined(__linux__)
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        const double cpuNow = double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) * 1e-6;
+#else
+        const double cpuNow = 0;  // (no thread CPU clock read here: the CPU columns read 0)
+#endif
+        const auto wallNow = std::chrono::steady_clock::now();
+        static double cpuLast = 0;
+        static std::chrono::steady_clock::time_point wallLast{};
+        if (g_lastRealDisplay && period > 0 && display > g_lastRealDisplay) {
+            const int64_t gap = std::lround(double(display - g_lastRealDisplay) / double(period));
+            if (gap >= 1 && gap < 64) {
+                ++g_gapHist[std::min<int64_t>(gap, 6)];
+                const double wall = std::chrono::duration<double, std::milli>(wallNow - wallLast).count();
+                const double cpu = cpuNow - cpuLast;
+                if (wall > 0 && wall < 500 && cpu >= 0) {
+                    if (gap > perFrame) g_lateWallMs += wall, g_lateCpuMs += cpu, ++g_lateN;
+                    else g_onWallMs += wall, g_onCpuMs += cpu, ++g_onN;
+                }
+            }
+        }
+        cpuLast = cpuNow, wallLast = wallNow;
+        g_lastRealDisplay = display;
+    }
     g_stats.notAsked += g_frame && !g_shouldRender;  // ([vr] timing: why none reached the headset)
     // (xrWaitFrame's hold: the early wait's, when the frame was waited for alongside xrEndFrame)
     const double heldMs =
@@ -1722,9 +1927,26 @@ void frame_begin() {
         state_recovery::note(heldMs, end_thread::on(), now - lastStep < std::chrono::milliseconds(500));
     }
     interp::set_vr_runtime_paced(runtime_paced());
+    // (2026-12-04, docs/VR_QUEST_30_90_PACING.md step 1) on a standalone Quest the grid's anchor alone, not the rest of
+    // runtime pacing (its slow-state detector and pipelined xrWaitFrame are SteamVR's): the game's 30 Hz grid ran on its
+    // own clock there (runtime pacing PC-only since 2026-11-18, a scope choice), drifting against the headset's 90 Hz
+    // frames (on PC 8.2-9.3 ms over 16 s); a Quest 3S log at Capped 30: real frames 4-6 refreshes apart 17-76 times per
+    // 10 s, those frames 45-104 ms long with only 6-20 ms of render-thread work, the game at 19.5-29.4 steps/s.
+    // WWHD_VR_GRID_ANCHOR=0: the game's own clock as before
+    static const bool questAnchor = [] {
+#ifdef __ANDROID__
+        const char* e = std::getenv("WWHD_VR_GRID_ANCHOR");
+        const bool on = !(e && *e == '0');
+        LOG("[vr] the game's frame grid on a Quest: %s", on ? "anchored to the runtime's frames (each real frame's display "
+            "time; WWHD_VR_GRID_ANCHOR=0: the game's own clock)" : "the game's own clock (WWHD_VR_GRID_ANCHOR=0)");
+        return on;
+#else
+        return false;
+#endif
+    }();
     // (a streamed headset's display times move with the network, up to 155 ms apart over Wi-Fi: they do not steer the
     // grid there; its frames are still asked for ahead)
-    if (g_frame && runtime_paced() && !xs().streamed()) {
+    if (g_frame && (runtime_paced() || (questAnchor && xs().running())) && !xs().streamed()) {
         // the vsync grid to the runtime's release of this real frame: its display time less the smoothed offset of the
         // two clocks (the anchor as even as the display times)
         const int64_t released = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1748,7 +1970,7 @@ void frame_begin() {
     {
         const vr::Config c = vr::config();
         // (docs/VR_STREAMING.md) streaming optimal: a frame every refresh at 72 and 80 Hz, on a streamed headset only
-        interp::set_vr_stream_rates(xs().streamed() && c.streamingOptimal);
+        interp::set_vr_stream_rates(xs().streamed() && vr::streaming_optimal(c));
         // (tests, VR fork) WWHD_VR_FRAME_RATE=full|half|auto|unlocked: that frame rate for this start, without changing
         // the saved vr.frameRate (headset test runs are compared at full, Capped 90)
         static const int testRate = [] {
@@ -1777,14 +1999,8 @@ void frame_begin() {
                                                : "the frame rate is half the refresh rate or more");
         }
         const bool synthesis = xs().has_synthesis_swapchains() && !vr_framesynth::held();
-        // (and for the generated frames and Head movement smoothing: each eye's depth found each frame, vr_framesynth::last_depth)
-        // (and Turn smoothing: its frames hold the near field by the scene's depth, show_generated(true))
-        // (only in Capped 45 and Steady 30, where it runs: nothing added in Capped 90, Auto or Unlocked)
-        const bool lowRate = c.frameRate == vr::FrameRate::Half || c.frameRate == vr::FrameRate::Original ||
-                             (c.frameRate == vr::FrameRate::Auto && low_rate_repeats(xs().refresh_rate(), 0) > 0);
-        vr_framesynth::set_active(synthesis || xs().depth_submission() || vr::config().headSmoothing ||
-                                  (vr::config().turnSmoothing && lowRate && std::getenv("WWHD_VR_TURN_NEAR_HOLD") &&
-                                   *std::getenv("WWHD_VR_TURN_NEAR_HOLD") == '1'));
+        // (Head movement smoothing and the turn's near-field hold took each eye's depth here too: removed 2026-12-03)
+        vr_framesynth::set_active(synthesis || xs().depth_submission());
         // (only while frames carry the motion vectors: menus and loading screens have none, and keep vr.frameRate)
         interp::set_vr_frame_mode(testRate >= 0 ? testRate
                                   : synthesis && vr_framesynth::carrying() ? int(vr::FrameRate::Half)
@@ -2112,6 +2328,69 @@ bool laser_quads(const vr::LaserView& l, vr::xr::SubQuad out[2]) {
                    : (l.valid ? vr::kLaserValidRect : vr::kLaserInvalidRect));
     return haveBeam || haveDot;
 }
+// (2026-11-29, the owner: the chests' and NPCs' text, the menu screen, the Wind Waker's notes and the item wheel missing
+// from the VR View) the headset's UI layer, GamePad panel and item wheel for the window, in the compositor's order, where
+// frame_end puts them. Their pictures go to SHADER_READ_ONLY here; record_eyes, after, takes them on from there. The VR
+// settings menu isn't among them: the window has it as its own overlay
+int window_layers(VkCommandBuffer cmd, const vr::Pose& head, vr_window_layers::Layer out[3]) {
+    int n = 0;
+    auto readable = [](Surface* s) {
+        if (!s || !s->image || !s->view || !(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+        transition_image(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_SHADER_READ_BIT);
+        return true;
+    };
+    auto linear = [](const Surface* s, bool scanSrgb) {
+        return scanSrgb || s->fmt.pixel == VK_FORMAT_R8G8B8A8_SRGB || s->fmt.pixel == VK_FORMAT_B8G8R8A8_SRGB ||
+               s->fmt.pixel == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+    };
+    vr::Fov f;
+    if (Surface* ui = ui_layer_image(); ui && vr::projection(f) && readable(ui)) {
+        const float d = g_panelShown ? std::max(kUiDistance, g_panel.distance + 1.0f) : kUiDistance;
+        auto& l = out[n++];
+        l = {};
+        l.view = ui->view;
+        l.linear = linear(ui, false);
+        l.width = 2.0f * d * std::tan(f.right);
+        l.height = 2.0f * d * std::tan(f.up);
+        l.pose.position = head.position + vr::rotate(head.orientation, vr::Vec3{0, 0, -d});
+        l.pose.orientation = head.orientation;
+        if (vr::Vec3 dir; vr::talk_text_dir(dir)) {  // (a conversation's text held in the world)
+            l.pose.position = head.position + dir * d;
+            l.pose.orientation = vr::look_rotation(dir, vr::Vec3{0, 1, 0});
+        }
+    }
+    Surface* drc = R.drc.scan ? R.drc.scan.get() : nullptr;
+    if (g_panelShown && !g_panelMenu && readable(drc)) {
+        const VkExtent3D shown = scan_picture_extent(R.drc);
+        auto& l = out[n++];
+        l = {};
+        l.view = drc->view;
+        l.linear = linear(drc, R.drc.scanSrgb);
+        l.opaque = true;
+        l.pose = g_panel.pose;
+        l.width = g_panel.width, l.height = g_panel.height;
+        if (shown.width && shown.height) {
+            l.u1 = float(shown.width) / float(std::max(1u, drc->extent.width));
+            l.v1 = float(shown.height) / float(std::max(1u, drc->extent.height));
+        }
+        if (xs().curved_panels() && g_panel.curvature > 0.01f)  // (the radius as openxr_session.cpp end_frame's)
+            l.radius = std::max(g_panel.distance / g_panel.curvature, g_panel.width / 6.2831853f + 0.01f);
+    }
+    if (vr::WheelView wheel; vr::wheel_view(wheel)) {
+        const int64_t format = xs().format();
+        const bool bgra = format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM;
+        // (the headset's own picture, kept between: the same `bgra`, so neither makes the other draw it again)
+        if (VkImageView view = vr_window_layers::wheel_picture(cmd, vr::wheel_pixels(wheel, bgra), vr::kWheelPixels, bgra)) {
+            auto& l = out[n++];
+            l = {};
+            l.view = view;
+            l.pose = wheel.pose;
+            l.width = l.height = wheel.size;
+        }
+    }
+    return n;
+}
 // (2026-11-21, a tester's video: the device was not in the desktop window, only in the headset: it is drawn into the
 // headset's images, which the window does not show; the window composes the eye pictures itself, present.cpp) the
 // same device into the window's picture, after it is composed: one small pass per eye part shown, on the render
@@ -2120,7 +2399,7 @@ bool laser_quads(const vr::LaserView& l, vr::xr::SubQuad out[2]) {
 // worker thread (none drawn until it is), never on the render thread
 bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent,
                           const WindowEyePart* parts, int count) {
-    if (!g_frame || stereo::frame.mode != stereo::XR || !count || !image || !view) return false;
+    if (!g_windowFrame || stereo::frame.mode != stereo::XR || !count || !image || !view) return false;
     vr::handheld::View device;
     vr::god_hands::View hands;
     vr::xr::Views fv;
@@ -2145,7 +2424,9 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
                 if (s.quad.visible) rays[rayCount++] = {s.quad.pose, s.quad.width, s.quad.height, s.x, s.y, s.w, s.h};
         }
     }
-    if (!deviceOut && !handsOut && !rayCount) return false;
+    vr_window_layers::Layer layers[3];
+    const int layerCount = window_layers(cmd, fv.head, layers);
+    if (!deviceOut && !handsOut && !rayCount && !layerCount) return false;
     if (deviceOut) device = vr::handheld::as_drawn(device, fv.head.position);  // (where Link's hands are, as in the eyes)
     const unsigned handsBefore = handsOut && deviceOut && device.holding >= 0 ? (1u << device.holding) : 0u;
     const VkExtent3D shown = drc ? scan_picture_extent(R.drc) : VkExtent3D{};
@@ -2159,7 +2440,7 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    int drawn = 0, handsDrawn = 0, raysDrawn = 0;
+    int drawn = 0, handsDrawn = 0, raysDrawn = 0, layersDrawn = 0;
     for (int i = 0; i < count; ++i) {
         const WindowEyePart& p = parts[i];
         if (p.eye < 0 || p.eye > 1 || !(p.w > 0) || !(p.h > 0)) continue;
@@ -2180,6 +2461,8 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
                                                    drc, {shown.width, shown.height}, view))
             ++drawn;
         handsPass(3u & ~handsBefore);
+        if (layerCount && vr_window_layers::draw_in(cmd, image, view, format, extent, viewport, scissor, fv.eye[p.eye], layers, layerCount))
+            ++layersDrawn;
         if (rayCount && vr_laser_draw::draw_in(cmd, image, view, format, extent, viewport, scissor, fv.eye[p.eye], rays, rayCount))
             ++raysDrawn;
     }
@@ -2189,7 +2472,12 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
     b.dstAccessMask = 0;
     record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    static bool logged = false, handsLogged = false, raysLogged = false;
+    static bool logged = false, handsLogged = false, raysLogged = false, layersLogged = false;
+    if (layersDrawn && !layersLogged) {
+        layersLogged = true;
+        LOG("[vr] the UI, GamePad panel and item wheel drawn into the desktop window too (window %ux%u, format %u)", extent.width,
+            extent.height, unsigned(format));
+    }
     if (raysDrawn && !raysLogged) {
         raysLogged = true;
         LOG("[vr laser] the rays drawn into the desktop window too (%d quad%s, window %ux%u)", rayCount, rayCount == 1 ? "" : "s",
@@ -2205,7 +2493,7 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
         LOG("[vr god hands] drawn into the desktop window too (window %ux%u, format %u)", extent.width, extent.height,
             unsigned(format));
     }
-    return drawn > 0 || handsDrawn > 0 || raysDrawn > 0;
+    return drawn > 0 || handsDrawn > 0 || raysDrawn > 0 || layersDrawn > 0;
 }
 
 void record_eyes(VkCommandBuffer cmd) {
@@ -2965,9 +3253,49 @@ bool skip_window_tv() {
 }
 
 bool eyes_pending() { return g_frame && g_shouldRender && !g_recorded; }
+void note_eyes_first(bool first) {
+    ++(first ? g_delivery.eyesFirst : g_delivery.eyesWithWindow);
+    if (first) g_delivery.eyesSentAt = std::chrono::steady_clock::now();
+}
+bool eyes_first_wanted() {
+    static const bool on = [] {
+        const char* e = std::getenv("WWHD_VR_EYES_FIRST");
+        const bool v = !(e && *e == '0');
+        LOG("[vr] the eye copies: %s", v ? "sent to the GPU ahead of the desktop window's image (its compositor can no "
+            "longer hold a headset frame; WWHD_VR_EYES_FIRST=0: with it, as before)"
+            : "with the desktop window's image (WWHD_VR_EYES_FIRST=0)");
+        return v;
+    }();
+    return on;
+}
+// (2026-12-01, the owner: the VR View must not hold headset frames) with the runtime on the game's queue (Windows:
+// the end-frame thread off, so no queue of its own, xr_queue), whatever it submits at the images' release and in
+// xrEndFrame went behind the desktop window's submission, which waits on the GPU for the window's image. There the
+// frame ends right after the eyes are sent, before the window is composed. With a queue of its own and the end-frame
+// thread (Linux) the frame goes to that thread then, not after the window's composition. WWHD_VR_END_FIRST=0: the
+// frame ends after the window, as before
+bool runtime_shares_queue() { return !xr_queue::g_own; }
+bool end_before_window() {
+    static const bool on = [] {
+        const char* e = std::getenv("WWHD_VR_END_FIRST");
+        const bool v = !(e && *e == '0');
+        LOG("[vr] the frame's end: %s", v ? "before the desktop window's image (WWHD_VR_END_FIRST=0: after it, as "
+            "before)" : "after the desktop window's image (WWHD_VR_END_FIRST=0)");
+        return v;
+    }();
+    if (!on) return false;
+    ++g_delivery.endedFirst;
+    return true;
+}
 void frame_end() {
     if (!g_frame) return;
     g_frame = false;
+    if (vr::game::menu_open()) note_no_play();  // (and 1 s after it closes)
+    if (auto& d = g_delivery; d.eyesSentAt != std::chrono::steady_clock::time_point{}) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d.eyesSentAt).count();
+        d.eyesSentAt = {};
+        d.windowMs += ms, d.windowMax = std::max(d.windowMax, ms), ++d.windowN;
+    }
     vr::xr::Views v;
     // the views the frame was drawn with; a frame the game drew without its camera (title screen, menus,
     // loading) is shown at the head's predicted pose: it stays in front of the eyes
@@ -3019,7 +3347,7 @@ void frame_end() {
         }();
         const vr::FrameRate mode = vr::config().frameRate;
         const float rate = vr::view_turn_rate_for(v.time);
-        const bool lowRate = mode == vr::FrameRate::Half || mode == vr::FrameRate::Original ||
+        const bool lowRate = fixed_low_rate(mode) ||
                              (mode == vr::FrameRate::Auto && low_rate_repeats(xs().refresh_rate(), 0) > 0);
         if (timeCorrect && views && v.valid && v.time && lowRate &&
             vr::config().turnSmoothing && std::fabs(rate) > 0.05f) {
@@ -3115,7 +3443,21 @@ void frame_end() {
         const XrTime shown = xs().predicted_display_time();
         const XrDuration period = xs().refresh_period();
         if (t.lastDisplay && period > 0) t.display.push_back(float(double(shown - t.lastDisplay) / double(period)));
-        if (views) note_display(shown, t.lastDisplay);
+        const double gameSteps = gameTime >= 0 && t.lastGame >= 0 && gameTime >= t.lastGame && gameTime - t.lastGame < 4
+                                     ? gameTime - t.lastGame : -1.0;
+        if (views && note_display(shown, t.lastDisplay, gameSteps)) {
+            auto& d = g_delivery;
+            ++d.lateN;
+            if (d.late.size() < 12) {
+                const int64_t at = xs().to_steady_ns(shown);
+                const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+                d.late.push_back({float(double(shown - t.lastDisplay) / double(period)), float(gameSteps),
+                                  t.cpu.empty() ? 0.0f : t.cpu.back(), t.wait.empty() ? 0.0f : t.wait.back(), d.frameJoin,
+                                  at ? float(double(at - nowNs) / 1e6) : 0.0f, interp::output_fps(), interp::vr_capped_half()});
+            }
+        } else if (views && g_plannedGap) {
+            ++g_delivery.plannedGaps;
+        }
         t.lastDisplay = shown;
         g_lastSubmittedDisplay = shown;
         if (gameTime >= 0 && t.lastGame >= 0 && gameTime >= t.lastGame && gameTime - t.lastGame < 4)
@@ -3170,7 +3512,8 @@ constexpr float kTurnMin = 0.05f;  // radians a second (about 3 degrees): slower
 // measured 0.11, the head's and the animation's noise, and showed 292 frames again every 10 s for nothing)
 constexpr float kMoveMin = 0.5f;
 bool turning_now() { return std::fabs(g_shown.turnRate) > kTurnMin && vr::config().turnSmoothing; }
-bool moving_now() { return vr::length(g_shown.velocity) > kMoveMin && vr::config().movementSmoothing; }
+// (movement smoothing, vr.movementSmoothing: removed 2026-12-03, the owner after a test at 30 fps: "all make things worse")
+bool moving_now() { return false; }
 int64_t headset_frame_due() {
     if (!g_started || g_frame || !g_shown.valid || !xs().running()) return 0;
     const XrDuration period = xs().refresh_period();
@@ -3193,7 +3536,7 @@ bool turn_step_clock() {
         const char* e = std::getenv("WWHD_VR_TURN_STEP_CLOCK");
         return e && *e == '1' ? 1 : e && *e == '0' ? 0 : -1;
     }();
-    const bool on = forced >= 0 ? forced == 1 : (xs().streamed() && vr::config().streamingOptimal);
+    const bool on = forced >= 0 ? forced == 1 : (xs().streamed() && vr::streaming_optimal(vr::config()));
     static int logged = -1;
     if (int(on) != logged) {
         logged = int(on);
@@ -3203,14 +3546,17 @@ bool turn_step_clock() {
     }
     return on;
 }
-bool show_again(bool motion, int step = 0) {
+bool show_again(bool motion, int step) {
+    const auto fillStart = std::chrono::steady_clock::now();
     end_thread::wait();  // (the last frame's end first: its images released, its xrEndFrame called)
     auto queueLock = xr_queue::try_lock();
     if (!queueLock) return false;
     xs().poll_events();
     if (!xs().running()) return false;
     bool shouldRender = false;
+    const auto fillJoined = std::chrono::steady_clock::now();
     if (!xs().begin_frame(shouldRender)) return false;
+    const auto fillBegun = std::chrono::steady_clock::now();
     if (end_thread::on() && runtime_paced() && wait_ahead::wanted()) wait_ahead::request();
     const auto rtBegun = std::chrono::steady_clock::now();
     const XrTime rtShown = xs().predicted_display_time();
@@ -3250,6 +3596,14 @@ bool show_again(bool motion, int step = 0) {
     xs().end_frame(views, g_shown.drawn, &panel, &wheel, g_shown.wrist ? g_shown.wristQuads : nullptr,
                    g_shown.wrist ? vr::kWristPanels : 0, g_shown.laser ? g_shown.laserQuads : nullptr, g_shown.laser ? 4 : 0,
                    g_shown.ui ? &ui : nullptr, g_shown.hands ? &g_shown.views : nullptr);
+    {  // (g_delivery) the fill's own calls
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const double j = ms(fillStart, fillJoined), w = ms(fillJoined, fillBegun), e = ms(fillBegun, std::chrono::steady_clock::now());
+        auto& d = g_delivery;
+        ++d.fills;
+        d.fillJoin += j, d.fillWait += w, d.fillEnd += e;
+        d.fillJoinMax = std::max(d.fillJoinMax, j), d.fillWaitMax = std::max(d.fillWaitMax, w), d.fillEndMax = std::max(d.fillEndMax, e);
+    }
     if (motion) {
         g_rtPlain.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rtBegun).count(), rtLate);
         g_lastSubmittedDisplay = rtShown;
@@ -3259,11 +3613,13 @@ bool show_again(bool motion, int step = 0) {
     return true;
 }
 void headset_frame() {
+    note_no_play();  // (a shader or pipeline being made: Capped's even half not started by its misses)
     const int64_t due = headset_frame_due();
     const auto now = std::chrono::steady_clock::now();
     if (!due || std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() < due) return;
-    if (!show_again(false)) return;
+    if (!show_again(false, 0)) return;
     ++g_stats.keptAlive;
+    ++g_keptAliveSeq;
     // (standalone: the CPU at Boost while the game is stalled, Sustained High again 2 s after the last stall: frame_end)
     g_boostUntil = g_times.lastEnd + std::chrono::seconds(2);
     xs().cpu_boost(true);
@@ -3350,15 +3706,6 @@ void capture_notes() {
         std::fclose(f);
     }
     LOG("[vr] generated frames: capture set %d written (%s)", g_cap.inSet, path);
-}
-// Head movement smoothing (vr.headSmoothing, 2026-11-13, asked for: "make b with head movements", its own setting under
-// Streaming optimal): the head moves the eyes a few centimetres as you look around, and the runtime's reprojection of a
-// repeated refresh corrects only the head's turn, so near things (the arms, the sword, close walls) stepped back and forth
-// at the game's rate (players at 45 and 36 fps, wired and streamed; a real 90 was clean). Each refresh between the game's
-// frames with no stick turn and no movement of the view gets the last frame warped by the eyes' movement alone
-// (show_generated headMode). Separate from Generated frames (off: "didn't work for us")
-bool head_smoothing_wanted() {
-    return vr::config().headSmoothing && g_shown.drawn && g_shown.views.valid && !turning_now() && !moving_now();
 }
 // turnOnly (Turn smoothing, 2026-11-12, asked for: "for turn smoothing lets fix the body or near field objects"): the
 // frame is Turn smoothing's turned copy (the stick's turn in the submitted pose, the far world left to the runtime, as
@@ -3660,7 +4007,7 @@ bool hands_layer_wanted() {
         const int fps = interp::mode() == 1 ? interp::output_fps() : 0;
         return g_started && hz > 0 && fps > 0 && double(fps) * 1.5 <= hz;
     }
-    return g_started && (mode == vr::FrameRate::Half || mode == vr::FrameRate::Original);
+    return g_started && fixed_low_rate(mode);
 }
 // (the log: refreshes filled with the last frame again, not turned or moved, per 10 s)
 uint64_t& plain_fills() { static uint64_t n = 0; return n; }
@@ -3722,15 +4069,52 @@ int fills_left(int repeats, double hz) {
     if (left < repeats) ++g_fillsCut, g_fillsCutRefreshes += uint64_t(repeats - left);
     if (now - since >= std::chrono::seconds(10)) {
         LOG("[vr] late frames' fills (10 s): %llu game frames, the real frame %.2f refreshes now (smoothed); %llu given "
-            "fewer fills than the %d planned, %llu fills left out",
+            "fewer fills than the %d planned, %llu fills left out; %llu real frames held to their slot (%llu refreshes "
+            "given the last frame again first); gaps between real frames in refreshes 1: %llu, 2: %llu, 3: %llu, 4: %llu, "
+            "5: %llu, 6+: %llu; the render thread since the last real frame, frames later than their slot (%llu): %.1f ms, "
+            "%.1f ms of it its CPU time; frames on it (%llu): %.1f ms, %.1f ms CPU",
             (unsigned long long)frames, g_realRefreshes, (unsigned long long)g_fillsCut, repeats,
-            (unsigned long long)g_fillsCutRefreshes);
-        frames = g_fillsCut = g_fillsCutRefreshes = 0;
+            (unsigned long long)g_fillsCutRefreshes, (unsigned long long)g_slotHolds, (unsigned long long)g_slotHoldFills,
+            (unsigned long long)g_gapHist[1], (unsigned long long)g_gapHist[2], (unsigned long long)g_gapHist[3],
+            (unsigned long long)g_gapHist[4], (unsigned long long)g_gapHist[5], (unsigned long long)g_gapHist[6],
+            (unsigned long long)g_lateN, g_lateN ? g_lateWallMs / double(g_lateN) : 0.0,
+            g_lateN ? g_lateCpuMs / double(g_lateN) : 0.0, (unsigned long long)g_onN,
+            g_onN ? g_onWallMs / double(g_onN) : 0.0, g_onN ? g_onCpuMs / double(g_onN) : 0.0);
+        frames = g_fillsCut = g_fillsCutRefreshes = g_slotHolds = g_slotHoldFills = 0;
+        for (auto& g : g_gapHist) g = 0;
+        g_lateWallMs = g_lateCpuMs = g_onWallMs = g_onCpuMs = 0;
+        g_lateN = g_onN = 0;
         since = now;
     }
     return left;
 }
+// (2026-12-03, the owner's PS VR2 log at Capped 60, 120 Hz) The fills after a real frame ran right after its frame_end:
+// each held the render thread ~10.3 ms (the last frame's end 4, its xrWaitFrame 5.5, its xrEndFrame 0.7), the next
+// frame's draws waiting behind it, so a frame had ~6.4 ms of its 16.7 ms to be drawn; frames of 6.3 to 7.1 ms took a
+// refresh more 9 to 14 % of the time (shown 3 refreshes, the next 1: judder). Now they run after the next frame's draws,
+// at its frame_begin before its xrWaitFrame: the same calls on the render thread (each fill's own wait for the last
+// frame's end, xrWaitFrame and xrEndFrame; none skipped, none moved to another thread), the same frames shown, the
+// fills' waiting time now the next frame's drawing. Not on a standalone headset (late_fills_on measures the real frame
+// from where the fills end). WWHD_VR_FILLS_AFTER_DRAW=0: right after frame_end, as before
+bool fills_after_draw() {
+    static const bool v = [] {
+        const char* e = std::getenv("WWHD_VR_FILLS_AFTER_DRAW");
+        const bool on = !(e && *e == '0') && !late_fills_on();
+        LOG("[vr] refresh fills: %s", on ? "after the next frame's draws, before its xrWaitFrame (WWHD_VR_FILLS_AFTER_DRAW=0: "
+                                           "right after each frame's end)" : "right after each frame's end");
+        return on;
+    }();
+    return v;
+}
 void planned_repeats() {
+    if (fills_after_draw()) {
+        g_fillsDeferred = true;
+        g_fillsDeferredAt = g_keptAliveSeq;
+        return;
+    }
+    planned_repeats_now();
+}
+void planned_repeats_now() {
     struct FillsEnd { ~FillsEnd() { g_fillsEnd = std::chrono::steady_clock::now(); } } fillsEnd;  // (every return)
     if (!g_started || !g_shown.valid || !g_shown.drawn || !g_shown.views.valid || !xs().running()) return;
     // (state_recovery: SteamVR's slow state detected) one slot skipped: the last frame again in the next slot. Only
@@ -3740,7 +4124,7 @@ void planned_repeats() {
     if (state_recovery::take_skip()) {
         const double hz = xs().refresh_rate();
         const bool everyRefresh = hz > 0 && interp::output_fps() >= int(hz * 0.9);
-        if (everyRefresh && show_again(false)) {
+        if (everyRefresh && show_again(false, 0)) {
             static int logged = 0;
             if (logged++ < 20) LOG("[vr] SteamVR state: a slot skipped with a refresh fill (recovery)");
         } else if (!everyRefresh) {
@@ -3790,7 +4174,6 @@ void planned_repeats() {
         ++(synth ? pausedFrames : filledFrames);
         if (synth) return;
     }
-    const bool headSmooth = head_smoothing_wanted();
     {
         static const bool capture = [] {
             const char* e = std::getenv("WWHD_VR_GENFRAME_CAPTURE");
@@ -3827,11 +4210,11 @@ void planned_repeats() {
             "runtime's Motion Smoothing not needed; WWHD_VR_FILL_REFRESHES=0: left empty)" : "left empty (WWHD_VR_FILL_REFRESHES=0)");
         return on;
     }();
-    if (!(headSmooth || turning_now() || moving_now() || fill)) {
+    if (!(turning_now() || fill)) {
         if (g_cap.inSet >= 0 && !g_cap.wantNext) g_cap.inSet = -1;  // (the turn stopped before its frames)
         return;
     }
-    const bool motion = turning_now() || moving_now();
+    const bool motion = turning_now();
     int shown = 0;
     static uint64_t generated = 0, generationFailed = 0;
     static float maxTurn = 0, maxMove = 0;
@@ -3839,46 +4222,9 @@ void planned_repeats() {
     maxTurn = std::max(maxTurn, std::fabs(g_shown.turnRate));
     maxMove = std::max(maxMove, vr::length(g_shown.velocity));
     for (int i = 0; i < repeats; ++i) {
-        if (headSmooth) {  // (Head movement smoothing: the eyes' movement since the real frame, warped by its depth)
-            const int g = show_generated(false, true);
-            if (g == 1) {
-                ++generated;
-                ++shown;
-                continue;
-            }
-            if (g == 0) {
-                ++generationFailed;
-                ++shown;
-                continue;
-            }
-        }
-        // (Turn smoothing: the turned copy with the near field held, by the scene's depth; WWHD_VR_TURN_NEAR_HOLD=0: the
-        // plain turned copy, the body turning with the world)
-        static const bool nearHold = [] {
-            const char* e = std::getenv("WWHD_VR_TURN_NEAR_HOLD");
-            // (off by default since a headset run the same day: "everything is worse now, we made the far view not work";
-            // WWHD_VR_TURN_NEAR_HOLD=1 tries it)
-            const bool on = e && *e == '1';
-            LOG("[vr] turn smoothing: %s", on ? "the body, hands, sword and shield held in its frames (WWHD_VR_TURN_NEAR_HOLD=0: "
-                                                "turned with the world)" : "the whole picture turned (the near field not held)");
-            return on;
-        }();
-        if (nearHold && turning_now()) {
-            const int g = show_generated(true);
-            if (g == 1) {
-                ++generated;
-                ++shown;
-                continue;
-            }
-            if (g == 0) {
-                ++generationFailed;
-                ++shown;
-                continue;
-            }
-        }
         if (!show_again(motion, i + 1)) break;
         ++shown;
-        if (!motion && !headSmooth) ++g_plainFills;
+        if (!motion) ++g_plainFills;
     }
     if (g_cap.inSet >= 0 && !g_cap.wantNext) g_cap.wantNext = true;
     // (the log: frames shown again turned, every 10 s with any)

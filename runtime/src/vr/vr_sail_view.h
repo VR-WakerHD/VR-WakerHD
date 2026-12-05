@@ -121,6 +121,7 @@ struct SailState {
     bool menu = false;         // a GamePad menu (items, map, pause...) is open
     bool zoomView = false;     // the telescope's or the Picto Box's view
     bool godHandLink = false;  // Link in a God Hand or just thrown from one (god_hand_link_ship_mode)
+    bool conducting = false;   // Link's own conducting with the Wind Waker (aspect::gameplay_or_conducting), and only then
 };
 // the stages where the boat's views may be chosen: the Great Sea ("sea", the open world), and the Tower of the Gods
 // ("Siren", asked for 2026-11-20: "in the tower of god when link is ... on the boat sailing ... we only get the 2 view,
@@ -132,6 +133,15 @@ inline bool sailing_eligible(const SailState& s) {
     return s.ship && s.riding && s.greatSea && s.playCamera && !s.menu && !s.zoomView &&
            (s.godHandLink ? god_hand_link_ship_mode(s.shipMode) : sailing_ship_mode(s.shipMode));
 }
+// Link conducts with the Wind Waker on the boat (2026-11-29, the owner: "when we play it on the boat the camera is
+// reversed"): the King of Red Lions' view and the Free Roam Camera are kept, as first person is (docs/VR_WIND_WAKER.md,
+// "The view"). They had gone to third person, the game's camera in front of Link (the log: "the boat's views end: a menu":
+// the song list counts as one, a step before the event does). It only keeps a view: none is offered or taken again by it
+// (sailing_eligible), and third person stays as it is. Not a tornado, a warp, a whirlpool or being thrown (12 on)
+inline bool conducting_on_boat(const SailState& s) {
+    return s.conducting && s.ship && s.riding && s.greatSea && !s.zoomView && s.shipMode < 12;
+}
+inline bool boat_view_kept(const SailState& s) { return sailing_eligible(s) || conducting_on_boat(s); }
 // (log) why the boat's views are not offered: the first condition that fails
 inline const char* sail_blocker(const SailState& s) {
     if (!s.riding) return "Link is not on the boat";

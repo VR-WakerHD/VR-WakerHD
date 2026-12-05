@@ -1,0 +1,2 @@
+# The Mirror Shield's light in VR first person leaves from the tracked shield (runtime/src/hooks_mirror.cpp)
+@02405600  # daPy_lk_c::setItemModel: the shield calculated (in the hand, on the back or with the body), its base matrix not yet read by the light (r29: Link)

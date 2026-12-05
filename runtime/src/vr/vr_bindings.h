@@ -131,6 +131,17 @@ struct StickDown {
         return held;
     }
 };
+// Command mode's Return (vr_game.cpp): held since before command mode, a press does not return until it is let go
+struct CommandReturn {
+    bool armed = false;
+    bool update(bool command, bool held) {
+        if (!command) armed = false;
+        else if (!held) armed = true;
+        return command && armed && held;
+    }
+};
+// B in command mode returns to Link too, except while Medli holds her harp up (there it puts the harp away)
+inline bool command_b_returns(bool b, bool returnPressed, bool medliHolds) { return b && !returnPressed && !medliHolds; }
 // A grip closing a hand, with hysteresis: closed above `close`, open again below `open`
 struct GripLatch {
     bool closed = false;

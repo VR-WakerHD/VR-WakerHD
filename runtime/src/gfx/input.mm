@@ -74,8 +74,9 @@ bool gameplay_focused() { return g_gameplay_focus.load(std::memory_order_relaxed
 bool window_focused() { return g_window_focus.load(std::memory_order_relaxed); }
 // ---- controllers in the background (issue #267)
 // GameController.framework stops sending controller input to an app that is not in front unless
-// GCController.shouldMonitorBackgroundEvents is set (macOS 11.3+); Controls > "Controller input when
-// the game isn't focused" sets it. Keyboard and mouse are released on focus loss either way.
+// GCController.shouldMonitorBackgroundEvents is set (macOS 11.3+); Controls > "Controller input in the
+// background" sets it. Keyboard and mouse are released on focus loss either way. Any window of the app in
+// front counts as focused (the TV window, the GamePad window, the controls window: issue #406).
 bool background_controllers() { return input_map::background_controllers(); }
 static void apply_background_controllers() {  // main thread
     static int applied = -1;
@@ -83,7 +84,7 @@ static void apply_background_controllers() {  // main thread
     if (applied == (int)on) return;
     if (@available(macOS 11.3, *)) GCController.shouldMonitorBackgroundEvents = on;
     else if (on) LOG("[input] controller input in the background needs macOS 11.3 or later");
-    if (applied >= 0 || on) LOG("[input] controller input while the game isn't focused: %s", on ? "on" : "off");
+    if (applied >= 0 || on) LOG("[input] controller input in the background: %s", on ? "on" : "off");
     applied = on;
 }
 static PadState g_pad;  // controller part, refreshed on the main thread
@@ -437,6 +438,20 @@ static void family_letters(GCController* c, input_map::FaceLabel out[4]) {
 // Automatic preset follows the first pad still connected.
 static NSMutableArray<GCController*>* g_connect_order;
 
+// What a controller has printed on its face buttons, in the order kPadA, kPadB, kPadX, kPadY
+static void controller_labels(GCController* c, input_map::FaceLabel labels[4]) {
+    using FL = input_map::FaceLabel;
+    GCExtendedGamepad* g = c.extendedGamepad;
+    GCControllerButtonInput* face[4] = {g.buttonA, g.buttonB, g.buttonX, g.buttonY};  // framework element order
+    bool any = false;
+    for (int i = 0; i < 4; i++) {
+        labels[i] = button_letter(face[i]);
+        any |= labels[i] != FL::kUnknown;
+    }
+    input_map::apple_face_labels(controller_face_layout(c), labels);
+    if (!any) family_letters(c, labels);  // nothing printed we can read: guess the family
+}
+
 static void note_dominant_labels() {
     using FL = input_map::FaceLabel;
     FL labels[4] = {FL::kUnknown, FL::kUnknown, FL::kUnknown, FL::kUnknown};
@@ -444,17 +459,7 @@ static void note_dominant_labels() {
     for (GCController* c in [g_connect_order copy]) {
         if (c.extendedGamepad) { dominant = c; break; }
     }
-    if (dominant) {
-        GCExtendedGamepad* g = dominant.extendedGamepad;
-        GCControllerButtonInput* face[4] = {g.buttonA, g.buttonB, g.buttonX, g.buttonY};  // framework element order
-        bool any = false;
-        for (int i = 0; i < 4; i++) {
-            labels[i] = button_letter(face[i]);
-            any |= labels[i] != FL::kUnknown;
-        }
-        input_map::apple_face_labels(controller_face_layout(dominant), labels);
-        if (!any) family_letters(dominant, labels);  // nothing printed we can read: guess the family
-    }
+    if (dominant) controller_labels(dominant, labels);
 #ifdef WWHD_HAS_IOKIT
     // no GameController pad: claim Xbox labels for the pad we know is Xbox-labelled (Steam's)
     else if (io_xbox_labels()) {
@@ -635,7 +640,7 @@ static void haptic_tick() {
     float level = std::max(0.f, std::min(1.f, rumble::host_level(1000000 / 60)));
     // as on the SDL hosts (input_sdl.cpp): the game cannot stop the motors from there while the
     // settings overlay holds the input, and they stay still while the app is not focused, unless
-    // "Controller input when the game isn't focused" is on
+    // "Controller input in the background" is on
     if (overlay::is_open() || !(window_focused() || background_controllers())) level = 0.f;
     for (auto& h : g_haptics) haptic_apply(h, level);
 }
@@ -950,9 +955,19 @@ void init() {
             const std::string name = c ? pad_name(c) : io_device_name(devices[i].first);
             bool pressed = false;
             for (int p = 1; p < input_map::kPadCount; p++) pressed |= devices[i].second[p] > 0.6f;
+            // its face labels, for Controller details and Automatic prompts (issue #459)
+            input_map::FaceLabel labels[4] = {};
+            if (c) controller_labels(c, labels);
+#ifdef WWHD_HAS_IOKIT
+            if (!c) for (const auto* p : g_io_pads) if ((uintptr_t)p->dev == devices[i].first && hid_gamepad::xbox_labelled(p->layout)) {
+                labels[0] = input_map::FaceLabel::kA; labels[1] = input_map::FaceLabel::kB;
+                labels[2] = input_map::FaceLabel::kX; labels[3] = input_map::FaceLabel::kY;
+            }
+#endif
             if (pressed && devices[i].first != active) {
                 active = devices[i].first;
-                input_map::set_active_controller("", name);
+                input_map::set_active_controller("", name, input_map::pad_family_from_labels(labels),
+                                                 c && gamecube_controller(c));
             }
             if (pressed && known.insert(devices[i].first).second && input_map::setup_offer_due(current, "", name, false))
                 overlay::offer_controller_setup("", name);
@@ -982,19 +997,6 @@ void init() {
                 info.led = c && c.light != nil;
             }
             info.gyro = info.accel = c && c.motion != nil;
-            input_map::FaceLabel labels[4] = {};
-            GCExtendedGamepad* g = c ? c.extendedGamepad : nil;
-            GCControllerButtonInput* face[4] = {g.buttonA, g.buttonB, g.buttonX, g.buttonY};
-            bool any = false;
-            for (int k = 0; k < 4; k++) any |= (labels[k] = button_letter(face[k])) != input_map::FaceLabel::kUnknown;
-            if (c) input_map::apple_face_labels(controller_face_layout(c), labels);
-            if (c && !any) family_letters(c, labels);
-#ifdef WWHD_HAS_IOKIT
-            if (!c) for (const auto* p : g_io_pads) if ((uintptr_t)p->dev == devices[i].first && hid_gamepad::xbox_labelled(p->layout)) {
-                labels[0] = input_map::FaceLabel::kA; labels[1] = input_map::FaceLabel::kB;
-                labels[2] = input_map::FaceLabel::kX; labels[3] = input_map::FaceLabel::kY;
-            }
-#endif
             for (int k = 0; k < 4; k++) info.labels[k] = uint8_t(labels[k]);
             infos.push_back(std::move(info));
         }

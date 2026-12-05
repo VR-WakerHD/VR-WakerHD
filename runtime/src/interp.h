@@ -69,11 +69,19 @@ bool vr_runtime_paced();
 // (2026-11-20) the VR runtime in its slow state (SteamVR on Linux, state B: vr_vulkan.cpp state_recovery): its frames
 // come late whatever the game does, so Auto Mode is not judged meanwhile (as in a menu) and settles again after it
 void set_vr_runtime_slow(bool on);
-void note_vr_missed_refresh();
+// `fallback`: false for a miss of no normal play (a shader or pipeline made, a stage loading, the game standing still,
+// the VR menu open, 2026-12-02): counted, but not toward Capped's even half (nor the hold it replaces)
+void note_vr_missed_refresh(bool fallback = true);
 uint64_t vr_missed_refreshes();  // (every miss noted since the start; the log)
+// (2026-12-01) Capped at the full rate, at an even half the rate while its misses repeat (note_vr_missed_refresh)
+bool vr_capped_half();
+uint64_t vr_capped_half_times();  // (stays at half this session; the log)
 // VR (vr.frameRate): the session's frame-rate mode, pacing::VrFrameMode (0 unlocked, 1 half the headset's rate:
 // 45 fps at 90 Hz, 2 the game's own 30 fps); set each headset frame, applied from the next step on
 void set_vr_frame_mode(int mode);
+// (2026-12-02) the sun emblems' rays (daObjSwLight): their draw wrapped so the in-between frames keep the spin's loop
+// turning forward (main, after dispatch::init; WWHD_INTERP_LOOP_SPIN=0: blended as before)
+void install_loop_spin_wrap();
 int vr_frame_mode();
 int64_t frame_interval_ns();
 }  // namespace interp

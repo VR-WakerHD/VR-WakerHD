@@ -162,6 +162,7 @@ public:
     static constexpr float kMoveSpeed = 0.05f;  // m/s: a stroke begins (8 cm in 1.6 s at the slowest)
     static constexpr float kStopSpeed = 0.03f;  // m/s: slower than this ...
     static constexpr float kStopTime = 0.15f;   // s: ... this long, and it ends (a brief slowing mid-move does not)
+    static constexpr float kSideSpeed = 0.6f;   // m/s across the way back: the hand turning off to a side
     // shape: how far out each side of its zone is (the left hand's: Baton::kNoteShape); flicks: a flick gives its
     // direction too (the wand's hand)
     BatonDir update(bool tracked, Vec3 pos, float headingYaw, float reach, bool recentre, float dt, bool horizontalOnly = false,
@@ -267,9 +268,21 @@ public:
             if (backing_) {
                 const Vec3 b = dir_vec(backDir_);
                 const float out = std::sqrt(lx * lx + ly * ly);
-                // on past the middle's zone (the set zone, or grown by big moves: an arm brought back overshoots): the
-                // opposite note
-                if (inStroke_ && lx * b.x + ly * b.y >= std::max(kStrokeLen, reach)) {
+                // on past the middle's zone (the set zone): the opposite note
+                // (2026-11-29, the owner's log: at a fast beat the hand swings up out of a down and over to the side
+                // without stopping: 8 cm up made it a way back, never looked at again, so the side was missed and the
+                // hand's return from it read as the opposite side) a way back that turns off to a side gives that side
+                const float along = vel_.x * b.x + vel_.y * b.y, across = std::fabs(vel_.x * b.y - vel_.y * b.x);
+                const float fx = lx - strokeFrom_.x, fy = ly - strokeFrom_.y, fa = fx * b.x + fy * b.y;
+                const float ox = fx - fa * b.x, oy = fy - fa * b.y;
+                if (inStroke_ && std::sqrt(ox * ox + oy * oy) >= kStrokeLen && across > kSideSpeed && across > along) {
+                    note_ = axis_dir(ox, oy);
+                    noteLeft_ = kFlickHold;
+                    backing_ = false;
+                    strokeHead_ = normalize(Vec3{vel_.x, vel_.y, 0});
+                    ++flicks_;
+                // (the set zone, not the one grown by big moves: after a big up the down came only 16 cm below the middle)
+                } else if (inStroke_ && lx * b.x + ly * b.y >= std::max(kStrokeLen, base)) {
                     note_ = backDir_;
                     noteLeft_ = kFlickHold;
                     backing_ = false;
@@ -379,6 +392,7 @@ private:
 class BatonBeatZones {
 public:
     static constexpr float kShoulder = 0.20f;  // m from the head's centre to the hand's side: the middle band's centre
+    static constexpr float kInside = 2.0f;     // how much nearer the inside edge is than the outside one
     static constexpr float kSwitch = 0.02f;    // m past a band's edge before the hand is in the next one
     // side: the hand's (0 left, 1 right); reach: half a band's width (vr.batonHandReach)
     BatonDir update(bool tracked, Vec3 hand, bool haveHead, Vec3 head, float headingYaw, float reach, int side) {
@@ -390,7 +404,10 @@ public:
         const float centre = side == 1 ? kShoulder : -kShoulder;
         across_ = rotate(frame_, hand - head).x - centre;  // (right positive, from the middle band's centre)
         const float edge = std::max(reach, 0.02f);
-        const float u = across_;
+        // (in, across the body, half as far as out: 2026-11-29, the owner: "i had to reach inside way too far ... outside
+        // reach change is ok"; the log's hand rested 0 to 12 cm in of the middle band's centre, and In began at 14)
+        const float in = side == 1 ? -1.0f : 1.0f;
+        const float u = across_ * in > 0 ? across_ * kInside : across_;
         int band = dir_ == BatonDir::Left ? -1 : dir_ == BatonDir::Right ? 1 : 0;
         if (band == 0) {
             if (u < -edge - kSwitch) band = -1;

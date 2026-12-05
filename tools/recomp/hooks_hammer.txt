@@ -1,0 +1,3 @@
+# The Skull Hammer's front strike and the floor (runtime/src/hooks_hammer.cpp)
+@0243CB7C  # daPy_lk_c::procHammerFrontSwing: about to look for the ground under the hammer's face (r30: Link)
+@0243C1AC  # daPy_lk_c::setHammerQuake: about to ask what the ground it struck is (r30: Link, r29: its polygon, r25: the point)

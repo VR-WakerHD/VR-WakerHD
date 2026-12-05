@@ -40,7 +40,28 @@ void f_026FD1DC_orig(Cpu* c);  // hdMsgWindow_updateWaitInput (the message windo
 void f_026FCC10_orig(Cpu* c);  // hdMsgWindow_updateOpen (the message window typing)
 void f_026FCEE0_orig(Cpu* c);  // hdMsgWindow_updateStop (a page's stop waiting for A)
 void f_02517DEC_orig(Cpu* c);  // dCcS::ChkShield (is an attack's hit on a shield)
+void f_02518798_orig(Cpu* c);  // dCcS::Move (the step's collision check)
 void f_0241D5F0_orig(Cpu* c);  // daPy_lk_c::changeRopeSwingProc (falling: catch a rope his body touches)
+}
+
+// dCcS::Move(this) (02518798): VR, the physical sword's blade pushes the bodies it is inside of: found with every body
+// of the step entered, added after the game's own corrections (vr::game::blade_push_before/after, vr_blade_push.h)
+extern "C" void hook_02518798(Cpu* c) {
+#ifdef WWHD_VR
+    {
+        const Cpu kept = *c;  // (its floor checks call the game: the original gets the registers it was called with)
+        vr::game::blade_push_before(c, c->r[3]);
+        *c = kept;
+    }
+#endif
+    f_02518798_orig(c);
+#ifdef WWHD_VR
+    {
+        const Cpu kept = *c;  // (its wall checks for an enemy moved directly call the game too)
+        vr::game::blade_push_after(c);
+        *c = kept;
+    }
+#endif
 }
 
 // dCcS::ChkShield(this, atObj, tgObj, atInf, tgInf) (02517DEC): VR first person, a hit on Link is on his shield only where

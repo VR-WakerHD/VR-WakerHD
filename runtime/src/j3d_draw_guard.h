@@ -16,6 +16,10 @@ namespace j3d_draw_guard {
 // entered meanwhile are his (body, hands, what he holds); the others in his lists (the boat, Zelda, ...) are not
 void link_draw(bool inside);
 
+// (VR fork, 2026-12-01) at start-up, after dispatch::init and before the game-code table is sealed: the sun atlas cascade's
+// draw (02737D54) wrapped, so that with Disable shadow map its draw list walks are left out (no caster built)
+void install_cascade_wrap();
+
 // The packet whose next link closes a loop in the list from `head` (cutting that link leaves every
 // packet in the list once), or 0 when the list ends. `next(p)` reads a packet's next link; 0 ends the
 // list. Brent's cycle detection: no memory, at most a few passes over the list. `limit` bounds the

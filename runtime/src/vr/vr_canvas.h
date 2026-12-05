@@ -90,6 +90,8 @@ bool have_font();
 // the game's item icons (frames 0..54, 128 x 128 RGBA; item_icons::game_icons), read once on a worker thread: asks for
 // them (again at most every 5 s while the game has not read its pack yet), then calls `use` (if given) with them under
 // their lock. Returns the loading state (0 not asked, 1 reading, 2 read): a picture is drawn again when it changes
+// (under their lock, which a drawing holds throughout: not for the render thread, which asks icon_state)
+int icon_state();  // the loading state alone: no lock, asks for nothing
 int with_icons(void (*use)(const std::vector<std::vector<uint8_t>>& icons, void* ctx), void* ctx);
 // the canvas as 8-bit premultiplied RGBA (or BGRA), rows top-down, into `out`
 void to_pixels(const Canvas& c, bool bgra, std::vector<uint8_t>& out);

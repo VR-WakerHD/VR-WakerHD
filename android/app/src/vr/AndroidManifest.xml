@@ -45,10 +45,11 @@
         <uses-native-library android:name="libopenxr.google.so" android:required="false" />
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
         <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
-        <!-- (docs/VR_PERFORMANCE.md, "GPU clock", 2026-11-11) one processor level traded from the CPU to the GPU: on a
-             Quest 3 / 3S the GPU's level 5 (599 MHz) is only reachable this way or with the engines' dynamic
-             resolution; the game is GPU-bound there. logcat: "CreateClient: Value of tradeCpuForGpu is 1" -->
-        <meta-data android:name="com.oculus.trade_cpu_for_gpu_amount" android:value="1" />
+        <!-- (docs/VR_PERFORMANCE.md, "GPU clock", 2026-12-01) one processor level traded from the GPU to the CPU: a Quest 3 /
+             3S's CPU up to level 5 (2.05 GHz), the GPU one level less. A Quest 3S log at Capped 30 had the CPU at 33 to 40
+             ms a frame and the GPU 40 to 55 % busy. 1 (2026-11-11) gave one CPU level to the GPU (1.65 GHz), 0 (earlier
+             on 2026-12-01) none (1.92 GHz). logcat: "CreateClient: Value of tradeCpuForGpu is -1" -->
+        <meta-data android:name="com.oculus.trade_cpu_for_gpu_amount" android:value="-1" />
         <!-- (2026-11-11) the app's icon opens setup (SetupActivity, as on a phone): until the game is installed it
              shows the setup screens, then it opens the VR launcher (its own process: one SDL lifetime per process),
              whose Play VR / Play Flat start the game -->

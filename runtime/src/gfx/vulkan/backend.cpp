@@ -3224,9 +3224,41 @@ static bool present(Screen &s) {
     publish_or_finish_present_prefix(*active_deferred_commands);
     if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::DrainEnd, 0, R.frame, uint64_t(handoff_trace::Reason::PresentPrefix), &s == &R.tv ? 1 : 2);
   }
+  // (VR) a headset frame whose eyes are still to be copied, as it was when present began
+  const bool vrFrame = &s == &R.tv && vrvk::eyes_pending();
+#ifndef __ANDROID__
+  // (2026-12-01, the owner's audit: frame drops "that made no sense") the eye copies went in the window's submission,
+  // which waits on the GPU (every stage) for the window's image: since the VR View shows every frame (874156f1,
+  // 41bd87ef, 0.7.0) each headset frame's last work waited for the desktop compositor to give the window an image
+  // back. A PC sends them first, in a submission of their own (as swap does when the window has no image); the window
+  // is composed after, from the same pictures. WWHD_VR_EYES_FIRST=0: as before
+  if (vrFrame && vrvk::eyes_first_wanted()) {
+    vrvk::record_eyes(command_buffer());
+    if (async_present()) flush_async();
+    else flush();
+    vrvk::note_eyes_first(true);
+    // the frame ends now, before the window is composed: on the game's queue (Windows) the window's submission (which
+    // waits for its image) can no longer sit ahead of the runtime's work; with the end-frame thread (Linux) the frame
+    // goes to it sooner. swap()'s frame_end then has nothing left to do
+    // (2026-12-02, a PS VR2 player on Windows: the picture shook at a clean 90 and 45, gone with WWHD_VR_END_FIRST=0)
+    // flush_async hands the eye copies' submission to the record worker (or the ordered command stream) and returns
+    // before it is on the queue. Sharing the game's queue, the runtime's release and xrEndFrame work then went on it
+    // first, and SteamVR showed an eye image before this frame's copy was in it (an older frame at this frame's pose).
+    // The window's submission used to wait for the worker before the frame ended; now the eyes' own submission is
+    // seen onto the queue first (the worker's submit only, no GPU wait). While the sun atlas's thread holds the flush
+    // back (atlas_thread::defer_flush) the copies are not submitted yet: that frame ends after the window, as before.
+    // With a queue of its own (Linux) nothing changes: the end waits for the copies' timeline value (wait_written)
+    const bool sharedQueue = vrvk::runtime_shares_queue();
+    if ((!sharedQueue || !atlas_thread::running()) && vrvk::end_before_window()) {
+      if (sharedQueue)
+        for (auto& slot : R.submissions) resolve_retained_submission(slot);
+      vrvk::frame_end();
+    }
+  }
+#endif
   // (the desktop mirror's thread) its present still in flight: a VR frame leaves the mirror out (no wait); anything else
   // waits for it (rare: the VR session ending), as it acquires from the same swapchain. Its last result applied
-  const bool mirrorFrame = &s == &R.tv && g_mirror.queue && vrvk::eyes_pending();
+  const bool mirrorFrame = vrFrame && g_mirror.queue;
   // (2026-11-21, a player: the desktop window black in VR) the mirror's presents, skips and last result every 10 s
   // while VR frames run (they were only counted with WWHD_VK_STATS): a present that never returns, or fails, shows here
   if (mirrorFrame) {
@@ -3422,7 +3454,7 @@ static bool present(Screen &s) {
   VkResult ar;
   // VR: the desktop's TV window is not waited for (it held every headset frame 1 to 3 ms); without an image now,
   // the eyes are copied after the present (swap) and the window skips this frame
-  const bool vrEyes = &s == &R.tv && vrvk::eyes_pending();
+  const bool vrEyes = vrFrame;
   // (2026-11-25, the desktop window's VR View black on Linux, NVIDIA, Wayland) with __NV_DISABLE_EXPLICIT_SYNC set
   // (wayland_startup.cpp sets it there) NVIDIA's Wayland swapchain never gets its images back from a timeout of exactly
   // 0: once each image was presented once, every acquire timed out (the log: 3 mirror presents, then 0 for good).
@@ -3645,7 +3677,11 @@ static bool present(Screen &s) {
     s.imageUses[index] = {};
     derive_dependency(s.imageUses[index], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
   }
-  if (&s == &R.tv) vrvk::record_eyes(command_buffer());  // VR: both eyes into the headset's images
+  // VR: both eyes into the headset's images (unless sent already, above)
+  if (&s == &R.tv && vrvk::eyes_pending()) {
+    vrvk::record_eyes(command_buffer());
+    if (vrFrame) vrvk::note_eyes_first(false);
+  }
   record_present_capture(s,index);
   VkSemaphore finishedSemaphore = s.finished;
   if (async || workerAcquired) {
@@ -5598,6 +5634,26 @@ static void init_device(std::vector<const char *> extensions,
     R.multiviewIndexing = enabled.shaderUniformBufferArrayDynamicIndexing && enabled.shaderSampledImageArrayDynamicIndexing;
     LOG("[vulkan] multiview: dynamic indexing of uniform buffer arrays %u, of sampled image arrays %u",
         enabled.shaderUniformBufferArrayDynamicIndexing, enabled.shaderSampledImageArrayDynamicIndexing);
+    // (2026-12-01, a Steam Frame tester: skinned characters smeared sideways with multiview draws on, Turnip) how a view
+    // picks its half (multiview_glsl.h ViewIndex): WWHD_VK_MULTIVIEW_VIEW_INDEX=array (default), nonuniform, select
+    const char* how = getenv("WWHD_VK_MULTIVIEW_VIEW_INDEX");
+    if (how && !strcmp(how, "select")) R.multiviewViewIndex = 2;
+    else if (how && !strcmp(how, "nonuniform")) {
+      if (vulkan12 && available12.shaderUniformBufferArrayNonUniformIndexing &&
+          available12.shaderSampledImageArrayNonUniformIndexing) {
+        enabled12.shaderUniformBufferArrayNonUniformIndexing = VK_TRUE;
+        enabled12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        R.multiviewViewIndex = 1;
+      } else {
+        LOG("[vulkan] multiview: WWHD_VK_MULTIVIEW_VIEW_INDEX=nonuniform not available (non-uniform indexing of uniform buffer "
+            "%u, sampled image %u arrays): array", vulkan12 ? available12.shaderUniformBufferArrayNonUniformIndexing : 0u,
+            vulkan12 ? available12.shaderSampledImageArrayNonUniformIndexing : 0u);
+      }
+    } else if (how && *how && strcmp(how, "array"))
+      LOG("[vulkan] multiview: WWHD_VK_MULTIVIEW_VIEW_INDEX=%s not known (array, nonuniform, select): array", how);
+    LOG("[vulkan] multiview: a view's half picked by %s (WWHD_VK_MULTIVIEW_VIEW_INDEX=array|nonuniform|select)",
+        R.multiviewViewIndex == 2 ? "select (gl_ViewIndex == 0 ? view 0's : view 1's, no array indexed by view)"
+        : R.multiviewViewIndex == 1 ? "nonuniform (nonuniformEXT(gl_ViewIndex))" : "array ([gl_ViewIndex])");
   }
   // fixed foveated rendering (foveation.cpp, docs/VR_FOVEATION.md): a shading rate map (VK_KHR_fragment_shading_rate by
   // attachment) on the eye-sized two-eye passes: shapes and depth drawn per pixel, the colour of the edges shaded once a
@@ -5847,6 +5903,22 @@ static void init_device(std::vector<const char *> extensions,
     vkGetPhysicalDeviceProperties2(R.physicalDevice, &props);
   }
   R.driverID = driver.driverID;
+  // (2026-12-02, a Steam Frame tester, Turnip on the Adreno 750: with multiview draws on, skinned characters smeared
+  // sideways into bands, black triangles and blocky shadow patches; drawn per eye, all right. Their shaders read the
+  // bone palette, a per-view uniform array, at an index computed in the shader; static geometry reads fixed places.
+  // An Intel driver had the same with an array indexed by gl_ViewIndex: some objects took the other view's matrix.)
+  // On Turnip those draws are drawn per eye; every other draw stays one for both eyes. WWHD_VK_MULTIVIEW_COMPUTED=
+  // per-eye on any driver, =multiview never; a view index of nonuniform or select (WWHD_VK_MULTIVIEW_VIEW_INDEX, the
+  // fixes to try) leaves them multiview there unless =per-eye
+  if (R.multiview) {
+    const char* computed = getenv("WWHD_VK_MULTIVIEW_COMPUTED");
+    if (computed && !strcmp(computed, "per-eye")) R.multiviewComputedPerEye = true;
+    else if (computed && !strcmp(computed, "multiview")) R.multiviewComputedPerEye = false;
+    else R.multiviewComputedPerEye = driver.driverID == VK_DRIVER_ID_MESA_TURNIP && R.multiviewViewIndex == 0;
+    LOG("[vulkan] multiview: draws reading a per-view uniform array at a computed index (skinned characters): %s "
+        "(WWHD_VK_MULTIVIEW_COMPUTED=per-eye|multiview)",
+        R.multiviewComputedPerEye ? "drawn per eye (Mesa Turnip drew them wrongly in a multiview pass)" : "multiview");
+  }
   const bool serialPipelines = serial_pipelines_wanted(driver.driverID, R.properties.driverVersion,
                                                      getenv("WWHD_SERIAL_PIPELINES"));
   serialize_pipeline_creation(serialPipelines);

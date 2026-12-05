@@ -28,7 +28,6 @@ BING_SITE_VERIFICATION = ""
 # root, which proves the submissions of its pages are the site's own (tools/docs/indexnow.py sends them)
 INDEXNOW_KEY = "263b55a00e1d67ba7f14e61c4603b108"
 INFO = json.load(open(os.path.join(ROOT, "docs", "project-info.json"), encoding="utf-8"))
-VERSION = INFO["latestRelease"]["version"]
 
 # the navigation: (path under the site, label)
 NAV = [("", "Home"), ("wind-waker-vr-mod/", "Wind Waker VR mod"), ("features/", "Features"),
@@ -68,7 +67,7 @@ NOTICE = ('<p class="note"><strong>Unofficial, and no game included.</strong> VR
           'made by or affiliated with Nintendo. You need your own, legally obtained copy of the Wii U game: setup '
           'builds the game on your own device from your own game files. The downloads contain no game code, game '
           'data or keys.</p>')
-BUTTONS = (f'<div class="btns"><a class="btn primary" href="{RELEASES}">Download VR-WakerHD {VERSION}</a>'
+BUTTONS = (f'<div class="btns"><a class="btn primary" href="{RELEASES}">Download the latest release</a>'
            '<a class="btn" href="/VR-WakerHD/installation/">How to install</a>'
            f'<a class="btn" href="{REPO}">Source code on GitHub</a></div>')
 FOOTER = (f'<footer><p>VR mode by VR-WakerHD (<a href="https://github.com/VR-WakerHD/">https://github.com/VR-WakerHD/</a>). '
@@ -136,7 +135,7 @@ def tutorial_html():
 <h3>Chapters</h3>
 <p>Each link opens the video at that point.</p>
 <div class="wrap"><table><tr><th>Time</th><th>Chapter</th></tr>{rows}</table></div>
-<p>(Recorded with an earlier version. 0.6.0 adds to it: only real swings of the sword count, and the bow can now switch between fire, ice and light arrows. See <a href="{BLOB}docs/PLAYING.md">Controls</a> for the current controls.)</p>"""
+<p>(Recorded with an earlier version. See <a href="{BLOB}docs/PLAYING.md">Controls</a> for the current controls.)</p>"""
 
 
 SOFTWARE = {
@@ -150,7 +149,6 @@ SOFTWARE = {
     "operatingSystem": ["Windows", "Linux", "SteamOS", "Android (Meta Quest 3 / 3S)"],
     "url": SITE,
     "downloadUrl": RELEASES,
-    "softwareVersion": VERSION,
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "isAccessibleForFree": True,
     "softwareRequirements": ("Your own copy of The Legend of Zelda: The Wind Waker HD (Wii U); for PC VR, an OpenXR "
@@ -257,7 +255,7 @@ add("", "Wind Waker HD VR Mod – VR-WakerHD",
 <li><strong>Your arms are Link's arms</strong>: his hands follow your controllers, with natural elbows and shoulders.</li>
 <li><strong>Physical sword</strong>: draw it over your shoulder and swing it. The bow, the Skull Hammer and the Wind Waker baton are motion-controlled too.</li>
 <li><strong>Item wheel at your shoulder</strong> and the <strong>HUD on Link's wrists</strong>; menus and the GamePad screen on panels in the headset.</li>
-<li><strong>True size</strong> (new in 0.6.0): play at your own height instead of Link's.</li>
+<li><strong>True size</strong>: play at your own height instead of Link's.</li>
 <li><strong>Comfort and performance</strong>: smooth or snap turning, multiview, foveated rendering on Quest, dynamic resolution and upscaling.</li>
 </ul>
 <h2>Where it runs</h2>
@@ -277,7 +275,7 @@ add("", "Wind Waker HD VR Mod – VR-WakerHD",
 </ol>
 <p>Step by step: <a href="/VR-WakerHD/installation/">How to install</a> · Questions: <a href="/VR-WakerHD/faq/">FAQ</a></p>
 <h2>Project status</h2>
-<p>VR-WakerHD is experimental and in active development; the latest release is <a href="{INFO['latestRelease']['url']}">{html.escape(INFO['latestRelease']['title'])}</a>. Bug reports with a log are welcome in <a href="{REPO}/issues">GitHub Issues</a>. The VR mode is GPL-3.0-or-later with a credit term; the original port's code stays MPL-2.0. The project was called ZeldaWWHD-VR before.</p>""",
+<p>VR-WakerHD is experimental and in active development; download the <a href="{RELEASES}">latest release</a> on GitHub. Bug reports with a log are welcome in <a href="{REPO}/issues">GitHub Issues</a>. The VR mode is GPL-3.0-or-later with a credit term; the original port's code stays MPL-2.0. The project was called ZeldaWWHD-VR before.</p>""",
     extra_ld=(WEBSITE, SOFTWARE, VIDEO_LD))
 
 # ---- the Wind Waker VR mod
@@ -312,7 +310,7 @@ add("features/", "Wind Waker VR Features: Motion Controls and Sword – VR-Waker
     ("What the Wind Waker HD VR mod adds: first person with head tracking, Link's arms on your controllers, a "
      "physical sword and motion-controlled items."),
     "Wind Waker VR features",
-    f"""<p class="lead">Everything VR-WakerHD adds to <em>The Legend of Zelda: The Wind Waker HD</em>, as of version {VERSION}. Features marked <em>experimental</em> are new and less tested.</p>
+    f"""<p class="lead">Everything VR-WakerHD adds to <em>The Legend of Zelda: The Wind Waker HD</em>. Features marked <em>experimental</em> are new and less tested.</p>
 <h2>First person and head tracking</h2>
 <ul>
 <li><strong>The view at Link's eyes</strong> in stereo 3D, with full 6DoF head tracking. Leaning is followed, and the world is scaled to Link's arms.</li>
@@ -366,10 +364,10 @@ add("installation/", "How to Install the Wind Waker HD VR Mod – VR-WakerHD",
 <h2>1. Download</h2>
 <div class="wrap"><table>
 <tr><th>Platform</th><th>File in the <a href="{RELEASES}">latest release</a></th></tr>
-<tr><td>Windows PC (x86-64)</td><td><code>VR-WakerHD-Windows-{VERSION}-x86_64.zip</code></td></tr>
-<tr><td>Linux PC (x86-64, glibc 2.35+)</td><td><code>VR-WakerHD-Linux-{VERSION}-x86_64.AppImage</code></td></tr>
-<tr><td>Steam Frame (SteamOS, arm64)</td><td><code>VR-WakerHD-SteamOS-aarch64-{VERSION}.AppImage</code></td></tr>
-<tr><td>Meta Quest 3 / 3S (standalone)</td><td><code>VR-WakerHD-Quest3-{VERSION}.apk</code></td></tr>
+<tr><td>Windows PC (x86-64)</td><td><code>VR-WakerHD-Windows-&lt;version&gt;-x86_64.zip</code></td></tr>
+<tr><td>Linux PC (x86-64, glibc 2.35+)</td><td><code>VR-WakerHD-Linux-&lt;version&gt;-x86_64.AppImage</code></td></tr>
+<tr><td>Steam Frame (SteamOS, arm64)</td><td><code>VR-WakerHD-SteamOS-aarch64-&lt;version&gt;.AppImage</code></td></tr>
+<tr><td>Meta Quest 3 / 3S (standalone)</td><td><code>VR-WakerHD-Quest3-&lt;version&gt;.apk</code></td></tr>
 <tr><td>What to install on Linux, per distribution</td><td><code>required_packages.txt</code></td></tr>
 </table></div>
 <h2>2. Start it</h2>
@@ -400,7 +398,7 @@ add("quest-3/", "Wind Waker VR on Quest 3 and 3S (Standalone) – VR-WakerHD",
 <h2>Install on the Quest</h2>
 <ol>
 <li>Put the headset in <strong>developer mode</strong> (a Meta developer account, then the setting in the Meta Horizon app).</li>
-<li>Install <code>VR-WakerHD-Quest3-{VERSION}.apk</code> from the <a href="{RELEASES}">latest release</a> with SideQuest or <code>adb install</code>.</li>
+<li>Install <code>VR-WakerHD-Quest3-&lt;version&gt;.apk</code> from the <a href="{RELEASES}">latest release</a> with SideQuest or <code>adb install</code>.</li>
 <li>Open it from <em>Unknown sources</em> and choose your game files. The app offers to extract a disc image; setup compiles the game on the headset, which takes a while the first time.</li>
 </ol>
 <h2>Recommended settings</h2>
@@ -476,8 +474,8 @@ add("linux/", "Wind Waker VR on Linux: SteamVR and Monado – VR-WakerHD",
 </ul>
 <h2>Install and run</h2>
 <ol>
-<li>Download <code>VR-WakerHD-Linux-{VERSION}-x86_64.AppImage</code> from the <a href="{RELEASES}">latest release</a>.</li>
-<li><code>chmod +x VR-WakerHD-Linux-{VERSION}-x86_64.AppImage</code> and run it.</li>
+<li>Download <code>VR-WakerHD-Linux-&lt;version&gt;-x86_64.AppImage</code> from the <a href="{RELEASES}">latest release</a>.</li>
+<li>Make it executable (<code>chmod +x VR-WakerHD-Linux-*.AppImage</code>) and run it.</li>
 <li>Choose your own game files; setup compiles the game for your PC (once).</li>
 <li>Start SteamVR or Monado, make it the active OpenXR runtime, and press Play VR.</li>
 </ol>
@@ -488,7 +486,7 @@ add("linux/", "Wind Waker VR on Linux: SteamVR and Monado – VR-WakerHD",
 <li><strong>WiVRn</strong>: supported, little testing.</li>
 </ul>
 <h2>Steam Frame (SteamOS, arm64)</h2>
-<p><code>VR-WakerHD-SteamOS-aarch64-{VERSION}.AppImage</code> is built, with Quest-like tuning, but not yet confirmed on the device.</p>
+<p><code>VR-WakerHD-SteamOS-aarch64-&lt;version&gt;.AppImage</code> is built, with Quest-like tuning, but not yet confirmed on the device.</p>
 <h2>Troubleshooting</h2>
 <ul>
 <li><strong>It doesn't start:</strong> install the packages in <code>required_packages.txt</code>.</li>

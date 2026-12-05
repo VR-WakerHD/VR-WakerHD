@@ -17,12 +17,28 @@
 
 namespace gfxvk::vk::multiview {
 
+// how a view picks its half of a per-view array (2026-12-01, a Steam Frame tester: with multiview draws on, skinned
+// characters smeared sideways into bands on Turnip, Adreno 750; static geometry and every other GPU fine):
+//   Array       `x_blk[gl_ViewIndex]`, as since stage M4 (the default)
+//   NonUniform  `x_blk[nonuniformEXT(gl_ViewIndex)]`: the index may differ between a wave's invocations (the device's
+//               non-uniform indexing of uniform buffer and sampled image arrays, enabled at device creation)
+//   Select      no uniform block array indexed by view: each read is `gl_ViewIndex == 0 ? x_blk[0]... : x_blk[1]...`
+//               (eye textures stay `[gl_ViewIndex]`: a sampler cannot be selected by ?:)
+// WWHD_VK_MULTIVIEW_VIEW_INDEX=array|nonuniform|select chooses (backend.cpp view_index_mode; nonuniform falls back to
+// array where the device can't)
+enum class ViewIndex { Array, NonUniform, Select };
 struct Variant {
+    ViewIndex index = ViewIndex::Array;
     bool vertex = false;
     uint32_t blocks = 0;    // bit i: guest uniform buffer i is per view
     bool supportBlock = false;  // the support block (ufBlock) is per view
     uint32_t textures = 0;  // bit u: texture unit u is per view
 };
+// whether the shader reads one of the variant's per-view uniform arrays (a guest block's `uf_block<S><i>`, or an array
+// member of the support block) at an index computed in the shader (anything but a whole number): a skinned
+// character's bone palette is read so. (2026-12-02, a Steam Frame tester: exactly those draws smeared sideways with
+// multiview draws on Turnip; on that driver they are drawn per eye: backend.cpp multiviewComputedPerEye)
+bool reads_at_computed_index(const std::string& glsl, const Variant& variant);
 // the variant's GLSL; false (with why) if the source is not laid out as the translator writes it
 bool rewrite(const std::string& glsl, const Variant& variant, std::string& out, std::string* why = nullptr);
 

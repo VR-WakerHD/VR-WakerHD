@@ -684,6 +684,18 @@ protected regions. Please run a normal play session, or the benchmark scene, onc
 - **Dynamic ranges.** A range re-uploaded because of writes three times, each within four frames of the
   previous upload, is no longer armed and takes the arena path; it is tried again after 64 frames,
   doubling up to 2048.
+- **First sight (2026-12-04).** A range seen for the first time is copied for its game step without being
+  armed (as a dynamic range's hinted copy, with the hints and step scoping on, the defaults); only a range
+  used again in a later step is armed and cached. A range seen once is dropped after 8 frames unused (a
+  sweep starts early when 4096 such are kept). A range asked for longer again and again counts toward the
+  churn as a write does. Before, every new range was armed: at a busy island in VR (2,500 draws a frame)
+  the actors' per-draw data at new addresses every frame was protected and faulted about a thousand times a
+  frame and never reused; the render thread spent 13-18 % in mprotect, 24 ms a pass, the game thread
+  waiting 8.8 ms a pass on it, the GPU 31 % busy. A scratchpad model (1,000 new 256-byte blocks a step, 200
+  stable ranges, 3 frames a step): one block a page, 333 protecting calls and 329 faults a frame before, 0.1
+  and 0 after, the lookups 679 -> 93 us a frame, no stale draw; 16 a page, 21 and 20 before, 0.1 and 0 after.
+  An always-on `[vulkan buffer cache] (10 s)` line gives per frame: lookups, hits, new ranges, first-sight
+  copies and the ones kept, uploads, stale, grows, became dynamic, protecting calls, pages and write faults.
 - **Memory.** 32 MiB host-visible blocks, device-local when the device offers it (unified memory,
   resizable BAR or the 256 MiB BAR window, of which at most half is used). `WWHD_VK_BUFFER_CACHE_MB`
   sets the budget (default 256). Replaced regions are retired with the recording submission and freed

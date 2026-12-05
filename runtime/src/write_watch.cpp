@@ -33,10 +33,19 @@ std::atomic<uint8_t>* g_flags = nullptr;
 std::atomic<uint64_t> g_clock{1};
 std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_faults{0}, g_protected{0};
+// (totals since the start, never reset: totals(), for the cheap always-on line; take_stats() resets the two above)
+std::atomic<uint64_t> g_faultsTotal{0}, g_protectCallsTotal{0}, g_protectedTotal{0};
 std::atomic<uint64_t> g_seq{0};                // advanced after each stamp is stored (write_seq)
 std::atomic<uint64_t>* g_hint = nullptr;       // newest hint stamp per page (enable_hints)
 std::atomic<bool> g_hints{false};
 std::atomic<uint64_t> g_hint_calls{0}, g_hint_bytes{0};
+// the two counters above only once a report has asked for them (take_hint_stats): two atomic adds less per hint
+// (DCFlushRange and friends, about a thousand a frame) when no report reads them.
+// WWHD_WWATCH_HINT_STATS=1: count from the start, as before.
+std::atomic<bool> g_hint_stats{[] {
+    const char* e = std::getenv("WWHD_WWATCH_HINT_STATS");
+    return e && *e == '1';
+}()};
 std::atomic<uint64_t> g_protect_failures{0};  // pages arm() could not protect
 // (probe, 2026-11-20: when the game first writes a watched page after a GX2DrawDone returned) armed by probe_mark,
 // taken by the first write fault after it; ns of the steady clock
@@ -85,6 +94,7 @@ bool on_write_fault(uintptr_t a) {
     stamp_page(page, g_clock.fetch_add(1, std::memory_order_acq_rel) + 1);
     g_seq.fetch_add(1, std::memory_order_acq_rel);
     g_faults.fetch_add(1, std::memory_order_relaxed);
+    g_faultsTotal.fetch_add(1, std::memory_order_relaxed);
     if (g_probeArmed.load(std::memory_order_relaxed) && g_probeArmed.exchange(false, std::memory_order_acq_rel)) {
         g_probeFirstNs.store(std::chrono::steady_clock::now().time_since_epoch().count() - g_probeT0.load(), std::memory_order_release);
         g_probeAddr.store((uint32_t)off, std::memory_order_release);
@@ -174,6 +184,8 @@ uint64_t arm(uint32_t addr, uint32_t size) {
         if (!run) return;
         if (set_rw(runStart, run, false)) {
             g_protected.fetch_add(run, std::memory_order_relaxed);
+            g_protectedTotal.fetch_add(run, std::memory_order_relaxed);
+            g_protectCallsTotal.fetch_add(1, std::memory_order_relaxed);
         } else {
             // not protected (Linux: too many mappings, vm.max_map_count): writes would go unseen, so
             // the pages count as written now and stay unflagged; callers see a change on every check
@@ -268,6 +280,7 @@ void hint(uint32_t addr, uint32_t size) {
         while (cur < v && !g_hint[p].compare_exchange_weak(cur, v, std::memory_order_release, std::memory_order_relaxed)) {}
     }
     g_seq.fetch_add(1, std::memory_order_acq_rel);
+    if (!g_hint_stats.load(std::memory_order_relaxed)) return;
     g_hint_calls.fetch_add(1, std::memory_order_relaxed);
     g_hint_bytes.fetch_add(size, std::memory_order_relaxed);
     // (probe: a hint is the game's own "this range was written", for the ranges the buffer cache keeps by hints alone)
@@ -296,8 +309,14 @@ void take_stats(uint64_t& faults, uint64_t& protectedPages) {
 }
 
 uint64_t protect_failures() { return g_protect_failures.load(std::memory_order_relaxed); }
+void totals(uint64_t& faults, uint64_t& protectCalls, uint64_t& protectedPages) {
+    faults = g_faultsTotal.load(std::memory_order_relaxed);
+    protectCalls = g_protectCallsTotal.load(std::memory_order_relaxed);
+    protectedPages = g_protectedTotal.load(std::memory_order_relaxed);
+}
 
 void take_hint_stats(uint64_t& calls, uint64_t& bytes) {
+    g_hint_stats.store(true, std::memory_order_relaxed);
     calls = g_hint_calls.exchange(0, std::memory_order_relaxed);
     bytes = g_hint_bytes.exchange(0, std::memory_order_relaxed);
 }

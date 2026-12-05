@@ -1,0 +1,4 @@
+# The Helmaroc King's weak spot and VR's hammer (runtime/src/hooks_helmaroc.cpp)
+@02066D04  # his damage code: was the weak spot hit (VR: or his head, by the hammer)
+@02066D18  # what hit it
+@02066D24  # where

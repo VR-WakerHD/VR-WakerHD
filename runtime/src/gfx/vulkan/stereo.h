@@ -83,6 +83,7 @@ uint64_t stereo_part_take_frame_wait_ns();
 // ns); a join site reached (before its join): the tail drawn here ends there
 void scene_tail_note_join(uint64_t t0, uint64_t t1);
 void scene_tail_flush();
+uint64_t stereo_part_busy_during_join_total_ns();  // (render thread) the same, never reset
 double stereo_part_busy_during_join_ms();  // (diagnostics) the scene thread's draw time while the render thread waited
 // (draw.cpp) the swap: the next frame's split point, from this frame's passes; every 600 frames a log line
 void scene_split_frame_end();

@@ -218,6 +218,10 @@ struct AutoRate {
     int64_t steps = 0, tryAt = 0, backoff = 1800;  // (kAutoBackoff, below)
     int windowSteps = 0, windowDrawn = 0, windowPossible = 0, warmup = 0;
     double lastShare = -1;  // the share of the last window judged (for the log)
+    // (kAutoSlices) the full rate judged in slices of a third of its window: the last kAutoSlices slices' shares, the
+    // newest at [0], and how many there are since the judging began
+    double sliceShare[6] = {};
+    int slices = 0;
     bool streamed = false;  // a streamed headset (docs/VR_STREAMING.md): the waits below are kAutoBackoffStreamed's
     // Auto's two profiles (asked for, 2026-11-05: "auto mode has a wired optimal mode different than the streamed
     // optimal one"): wired optimal (false: kAutoWindow, kAutoDrop, kAutoKeep below) and streamed optimal (a streamed
@@ -229,6 +233,14 @@ struct AutoRate {
 // 1.5 (a load's or a shader's hitch no longer drops it), and after a try of the full rate that failed it waits 20 s,
 // doubling to at most 80 s (10 and 40 before): fewer tries, each a change down and up
 constexpr int kAutoWindow = 90, kAutoTrial = 60, kAutoWarmup = 15;
+// (2026-12-04, the owner: "if fps was ready 90 no issues should have come up anyways": a run holding 90 went to 45 after
+// one hitch, a pipeline made for its first use and its textures uploaded, 56 frames late in about a second, its 3 s
+// window at 69 %) the full rate is judged in slices of a third of its window (1 s wired, 2 s streamed optimal) and left
+// only when kAutoSlicesBad of the last kAutoSlices fell short (4 of 6: 6 s wired): a hitch of a second or two spoils two
+// or three slices wherever it falls, a scene that does not fit spoils them all and still drops it, within 6 s. (Two
+// windows in a row first: a burst across their border spoiled both, the harness.) A trial of the full rate is judged on
+// its one window, as before
+constexpr int kAutoSlices = 6, kAutoSlicesBad = 4;
 // (2026-11-14, a PS VR2 run in the Tower of the Gods with a video: "blinking graphics", then the rainbow hands and the
 // rope flickering. The log: Auto at 45 there, trying the full rate every 20 to 80 s for a second or two, each try a
 // change of rate and of steady hands, off and on again, 19 times. Now it waits 60 s after dropping, doubling after each
@@ -249,7 +261,10 @@ constexpr int64_t kAutoBackoffStreamed = 2400, kAutoBackoffStreamedMax = 9000;  
 // step, 60 fps, shown unevenly on a 90 Hz headset (2026-10-31, asked to favour 90 less). Now it stays while 95 % are
 // drawn, judged over 1.5 s, comes back at 98 %, and tries again after 10 s (at most 40 s): more of busy scenes at an
 // even 45). Then (2026-10-31, asked for more of 90 in the headset) it stays while 90 % are drawn; the rest as before
-constexpr double kAutoDrop = 0.90, kAutoKeep = 0.98;
+// (2026-12-04, the owner: "make auto mode work correctly again it needs to step in when fps isnt 90 so theres no
+// jitter": at sea the game drew 92-96 % of its in-between frames, 86-89 fps with frames a refresh late, and Auto, leaving
+// only under 90 %, held the full rate with the jitter) it leaves under 98 %, the share it comes back at
+constexpr double kAutoDrop = 0.98, kAutoKeep = 0.98;
 // Streamed optimal (docs/VR_STREAMING.md, "Auto Mode: wired optimal and streamed optimal"): a streamed headset with
 // Streaming optimal. Its full rate is a frame on every refresh (72 and 80 fps included: is_fps_variable), and what the
 // stream shows worst is a change of rate (the encoder's cadence and the streaming app's own frame smoothing move with
@@ -267,6 +282,7 @@ inline bool auto_rate_step(AutoRate& a, int drawn, int possible) {
             a.trial = true;
             a.warmup = kAutoWarmup;
             a.windowSteps = a.windowDrawn = a.windowPossible = 0;
+            a.slices = 0;
         }
         return a.half;
     }
@@ -277,12 +293,9 @@ inline bool auto_rate_step(AutoRate& a, int drawn, int possible) {
     a.windowSteps++;
     a.windowDrawn += drawn;
     a.windowPossible += possible;
-    if (a.windowSteps < (a.trial ? kAutoTrial : a.streamOptimal ? kAutoWindowStreamed : kAutoWindow)) return false;
-    const double share = a.windowPossible > 0 ? double(a.windowDrawn) / a.windowPossible : 1.0;
-    a.lastShare = share;
     const double keep = a.streamOptimal ? kAutoKeepStreamed : kAutoKeep;
     const double drop = a.streamOptimal ? kAutoDropStreamed : kAutoDrop;
-    if (share < (a.trial ? keep : drop)) {
+    auto goHalf = [&] {
         if (a.streamed)
             a.backoff = a.trial ? std::min(2 * std::max(a.backoff, kAutoBackoffStreamed), kAutoBackoffStreamedMax)
                                 : std::max(a.backoff, kAutoBackoffStreamed);
@@ -290,11 +303,31 @@ inline bool auto_rate_step(AutoRate& a, int drawn, int possible) {
             a.backoff = std::min(2 * a.backoff, kAutoBackoffMax);
         a.half = true;
         a.tryAt = a.steps + a.backoff;
-    } else if (a.trial) {
-        a.backoff = a.streamed ? kAutoBackoffStreamed : kAutoBackoff;
+        a.slices = 0;
+    };
+    if (a.trial) {
+        if (a.windowSteps < kAutoTrial) return false;
+        const double share = a.windowPossible > 0 ? double(a.windowDrawn) / a.windowPossible : 1.0;
+        a.lastShare = share;
+        if (share < keep) goHalf();
+        else a.backoff = a.streamed ? kAutoBackoffStreamed : kAutoBackoff;
+        a.trial = false;
+        a.windowSteps = a.windowDrawn = a.windowPossible = 0;
+        return a.half;
     }
-    a.trial = false;
+    const int slice = (a.streamOptimal ? kAutoWindowStreamed : kAutoWindow) / 3;
+    if (a.windowSteps < slice) return false;
+    const double share = a.windowPossible > 0 ? double(a.windowDrawn) / a.windowPossible : 1.0;
     a.windowSteps = a.windowDrawn = a.windowPossible = 0;
+    for (int i = kAutoSlices - 1; i > 0; --i) a.sliceShare[i] = a.sliceShare[i - 1];
+    a.sliceShare[0] = share;
+    a.slices = std::min(a.slices + 1, kAutoSlices);
+    if (a.slices < kAutoSlices) return false;
+    int bad = 0;
+    double sum = 0;
+    for (int i = 0; i < kAutoSlices; ++i) bad += a.sliceShare[i] < drop, sum += a.sliceShare[i];
+    a.lastShare = sum / kAutoSlices;
+    if (bad >= kAutoSlicesBad) goHalf();
     return a.half;
 }
 // (docs/VR_STREAMING.md, "Auto judged in gameplay only") Auto judges only gameplay: the title, the file select, loading
@@ -312,9 +345,94 @@ inline void auto_rate_new_stage(AutoRate& a) {
 }
 inline void auto_rate_settle(AutoRate& a) {
     if (a.half) return;
+    a.slices = 0;
     a.warmup = std::max(a.warmup, kAutoSettle);
     a.windowSteps = a.windowDrawn = a.windowPossible = 0;
 }
+// Auto's waits at half the rate in real time (the owner, 2026-11-29: an area at 31 to 45 fps for 150 s, most of it with
+// little to draw). They are counted in steps, 30 a second, but a slow game makes fewer (19 a second there), so a 60 s
+// wait took 95: the steps the time passed is worth beyond the one just made. `carry` keeps the fraction
+inline int64_t auto_missing_steps(double seconds, double& carry) {
+    carry += std::clamp(seconds, 0.0, 0.5) * 30.0 - 1.0;  // (a menu, a load: not waited through)
+    if (carry < 1.0) {
+        carry = std::max(carry, -1.0);
+        return 0;
+    }
+    const int64_t n = int64_t(carry);
+    carry -= double(n);
+    return n;
+}
+// ... and the full rate tried early once the work measured at half fits it: a logic pass within 3/4 of a refresh and an
+// in-between pass within half of one, for 3 s. (The draws a step, interp.cpp's "lighter" rule, cannot tell: half the
+// rate draws half the passes.) At least 10 s after the drop, doubling to at most 80 s each time the rate drops again
+// within a minute of coming back, and after a failed try only once the work is 15 % less than then, so it does not go
+// back and forth. Times in one unit; work: a step's passes at the full rate
+struct AutoEarly {
+    int64_t wait = 300, dropAt = 0, fullAt = -100000, calm = 0;
+    double failedWork = 0;
+    void dropped(int64_t steps, bool trial, double work) {
+        wait = steps - fullAt < 1800 ? std::min<int64_t>(2 * wait, 2400) : 300;
+        dropAt = steps;
+        calm = 0;
+        failedWork = trial ? work : 0;
+    }
+    void back(int64_t steps) { fullAt = steps; }
+    bool ready(int64_t steps, int64_t made, double logic, double hold, double refresh) {
+        const bool fits = refresh > 0 && logic > 0 && hold > 0 && logic <= 0.75 * refresh && hold <= 0.5 * refresh;
+        calm = fits ? calm + made : 0;
+        return calm >= 90 && steps - dropAt >= wait && (failedWork <= 0 || logic + 2 * hold < 0.85 * failedWork);
+    }
+};
+// Half the rate not held (the owner, 2026-11-30: Auto at 45 fps ran at 32 to 38 in a fight and stayed there 88 s). At half
+// each frame's refresh fill waits a whole refresh on the render thread, so a frame has no more time than at the full rate,
+// and one a little over it takes three refreshes (30 fps). So at half the frames really drawn are timed over kAutoHalfWindow
+// steps: under kAutoHalfHeld of the half rate, the full rate is drawn instead (`staying`: Auto's 90 % does not drop it
+// meanwhile). There the same is timed: no better than kAutoHalfBetter times what half drew, and it is half again, not
+// tried for kAutoHalfRetry steps, doubling to kAutoBackoffMax; at 90 % of its frames Auto is as ever
+constexpr int kAutoHalfWindow = 90;
+constexpr double kAutoHalfHeld = 0.85, kAutoHalfBetter = 1.1;
+constexpr int64_t kAutoHalfRetry = 1800;
+struct AutoHalf {
+    bool staying = false;
+    double halfFps = 0, fps = 0;  // what half drew when it was left; the last window's
+    int64_t steps = 0, retryAt = 0, retry = kAutoHalfRetry;
+    int windowSteps = 0, warmup = 0;
+    double frames = 0, seconds = 0, drawn = 0, possible = 0;
+    enum Verdict { kNone, kToFull, kToHalf, kHeld };
+    void window() { windowSteps = 0; frames = seconds = drawn = possible = 0; }
+    // out of gameplay, a load: nothing judged across it, and the first 3 s after it not
+    void pause() { window(); warmup = kAutoSettle; }
+    // a step drawn: `shown` frames of it, in `secs`; at the full rate `holds` of `capacity` in-between frames
+    Verdict step(bool half, double halfRate, double shown, double secs, int holds, int capacity) {
+        ++steps;
+        if (!half && !staying) {
+            if (windowSteps) window();
+            return kNone;
+        }
+        if (!(secs > 0) || secs > 0.25) return kNone;  // (a load's or a shader's hitch: not the frames' pace)
+        if (warmup > 0) {
+            --warmup;
+            return kNone;
+        }
+        ++windowSteps, frames += shown, seconds += secs, drawn += holds, possible += capacity;
+        if (windowSteps < kAutoHalfWindow) return kNone;
+        fps = frames / seconds;
+        const double share = possible > 0 ? drawn / possible : 1.0;
+        window();
+        if (half) {
+            if (!(halfRate > 0) || fps >= kAutoHalfHeld * halfRate || steps < retryAt) return kNone;
+            staying = true, halfFps = fps, warmup = kAutoWarmup;
+            return kToFull;
+        }
+        if (share >= kAutoDrop) {
+            staying = false, retry = kAutoHalfRetry;
+            return kHeld;
+        }
+        if (fps >= kAutoHalfBetter * halfFps) return kNone;
+        staying = false, warmup = kAutoWarmup, retryAt = steps + retry, retry = std::min(2 * retry, kAutoBackoffMax);
+        return kToHalf;
+    }
+};
 // The display shows a frame rate evenly when its refresh rate is a whole multiple of it (40 fps on
 // 40, 80, 120 or 160 Hz; 60 fps on 60, 120, 240 Hz). hz 0: unknown (taken as even). Rounded rates
 // count (119.88 Hz, 59.94 Hz).

@@ -172,3 +172,14 @@ reads it. Eye 1's held commands are flushed before the lookups, so none of them 
 - **What sets the frame time:** the game thread waits for the render thread at DrawDone, twice a frame, about 7 ms
   in total. It reaches 28.4 logic steps per second, below the 30 it runs at. The handover between the game thread
   and the render thread decides the frame time; that is the next thing to look at for 90 fps.
+
+## How a view picks its half (2026-12-01)
+
+`WWHD_VK_MULTIVIEW_VIEW_INDEX` (multiview_glsl.h `ViewIndex`): `array` (the default, `x_blk[gl_ViewIndex]`),
+`nonuniform` (`[nonuniformEXT(gl_ViewIndex)]`, the device's non-uniform array indexing enabled for it), `select` (each
+uniform block read `gl_ViewIndex == 0 ? x_blk[0]... : x_blk[1]...` through a `wwhd_<name>(i)` function; eye textures
+stay indexed). For a Steam Frame report of skinned characters smeared with multiview draws on Turnip:
+docs/VR_STEAM_FRAME.md. multiview_glsl_test compiles each way with glslang.
+
+On Mesa Turnip, a draw whose shader reads a per-view uniform array at a computed index is drawn per eye by default
+(`WWHD_VK_MULTIVIEW_COMPUTED`, backend.cpp `multiviewComputedPerEye`; the fallback log names it), the Steam Frame's fix.

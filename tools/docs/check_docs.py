@@ -185,7 +185,6 @@ def check_identity():
         return
     if info.get("name") != "VR-WakerHD" or info.get("repository") != REPO:
         problems.append("docs/project-info.json: name or repository changed")
-    version = info.get("latestRelease", {}).get("version", "")
     files = {"README.md": None, "llms.txt": None, "site/index.html": None}
     for rel in files:
         text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
@@ -194,10 +193,11 @@ def check_identity():
                 problems.append(f"{rel}: does not mention {needed!r} (the project's identity)")
         if "unofficial" not in text.lower() and "not affiliated" not in text.lower():
             problems.append(f"{rel}: does not say the project is unofficial")
+    # (2026-12-05, the owner: the site links to the latest release instead of naming it, so nothing changes per release)
     for rel in ("llms.txt", "site/index.html"):
         text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
-        if version and version not in text:
-            problems.append(f"{rel}: the latest release {version} (docs/project-info.json) is not mentioned")
+        if REPO + "/releases/latest" not in text:
+            problems.append(f"{rel}: no link to the latest release ({REPO}/releases/latest)")
 
 
 def main():

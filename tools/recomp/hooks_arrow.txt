@@ -1,0 +1,4 @@
+# The effect on fire, ice and light arrows in VR first person stands on the arrow's head (runtime/src/hooks_arrow.cpp)
+@02053D60  # daArrow_c::procWait: the arrow's base matrix just copied to +0x7CC (r31: the arrow)
+@02054118  # daArrow_c::procMove: the same copy, each step of flight (r30: the arrow)
+@02056F48  # daArrow_Lighteff_c::set_mtx: its arrow found (r31: the effect, r3: the arrow)

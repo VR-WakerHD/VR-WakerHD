@@ -140,7 +140,7 @@ decompilation (`d_a_arrow.cpp`, `d_a_player_main` bow code) and the VR code:
 | The shot (`arrow_kept`) | the angles from the drawn line | the same: the game flies every type at 200 units a step along its angles | same |
 | Dropping an arrow (`arrow_fall_step`) | by its actor name | the same name | same |
 | **Changing the arrow type** | — | the game's Swap Modes, its R (this port's **ZR**) while the bow is aimed: `changeArrowType` | **was missing in first person: fixed** |
-| **The glow on the arrow** (`ARROW_LIGHTEFF`) | none | placed from the arrow's own matrix (`field_0x6b4`, the game's arrow at Link's hand) plus 62 units | **to check in the headset** |
+| **The glow on the arrow** (`ARROW_LIGHTEFF`) | none | placed from the arrow's own matrix (`+0x7CC`) plus 62 units | **was beside the arrow: fixed 2026-11-30** |
 
 - **Changing the arrow type.** ZR is right stick down in first person. It was taken off while any item was aimed (so the
   stick could not make Link crouch mid-aim), which also took away the only way to change arrows. With the bow aimed
@@ -157,10 +157,15 @@ decompilation (`d_a_arrow.cpp`, `d_a_player_main` bow code) and the VR code:
 - **Changing it replaces the arrow.** The game deletes the arrow on the bow and makes a new one
   (`fopAcM_fastCreate(fpcNm_ARROW_e)`). Everything above reads the arrow from Link's kept item each frame, so it follows
   the new one at the next frame.
-- **The glow.** Fire, ice and light arrows carry a glow, a child actor that places itself from a matrix the arrow keeps
-  from the game's own idea of where it is (Link's hand), not from the model the VR code draws along your hands. It may
-  show off the arrow you see. The aim, the flight and the hits are not affected. If it does, the fix is to move the
-  glow's model with the arrow's, as the arrow's own model is moved.
+- **The glow** (2026-11-30, reported: "the fire and ice animations on the arrow appears off to the left and not on the
+  top of the arrow head"). The effect is its own actor. Its model (`02056EB8`), its sparks and its light (`020570BC`) all
+  come from the matrix the arrow keeps at `+0x7CC`, a copy of its base at Link's game hand; VR moved only the arrow's
+  drawn joints. `hooks_arrow.cpp` (`tools/recomp/hooks_arrow.txt`, the game code regenerated):
+  - each step, right after the game's copy (`02053D60`), the matrix is the arrow's as VR has it, from his hands as posed
+    that step, not the line last drawn, so it does not trail on a moving boat (`arrow_glow_base`, `arrow_on_bow`);
+  - the first step of flight copies the game's base once more (`02054118`): the same again (`arrow_glow_shot`);
+  - each pass the model is placed on the arrow as drawn that pass (`frame_correct_pose`).
+  Land (0x94) and boat (0x8D) bows use the same arrow, effect and code. The sparks follow at the game's steps.
 
 ## Tested
 

@@ -1,0 +1,2 @@
+# The GamePad dungeon map's floor list without its floor data (runtime/src/hooks_mapfloor.cpp)
+0267DCD0  # the list's step to another floor: waits for the data, as the list's other functions do

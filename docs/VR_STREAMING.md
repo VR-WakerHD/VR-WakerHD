@@ -111,6 +111,22 @@ streamed headset gets Streaming optimal on, the frame rate Capped at the refresh
 between the full and half rate change the stream's smoothness) and frame interpolation for VR on; a wired headset gets
 Streaming optimal off and keeps Auto Mode. `interp_pacing_test` checks the rates and patterns. Not yet tried in a headset.
 
+**Since 2026-12-01** (`vr_config.h` `detected_streamed`, `apply_detected_streaming`) Detect Headset also turns Depth for
+Virtual Desktop on for a streamed headset: a Quest or Pico on a PC, Virtual Desktop, ALVR, a Steam Frame on a PC, or a
+Quest 3 / 3S / Steam Frame chosen with Headset override. It goes by the names when the probe could not read the rate (the
+rate's settings then stay). A known wired headset never counts. It sets the choice at each press; turned off by hand
+afterwards, it stays off until the next press. Standalone builds are unchanged.
+
+## Automatic streaming settings (2026-12-01)
+
+`vr.streamingAuto` (on by default; launcher Graphics, F1 > VR). At the session's start a headset streamed by name (above)
+gets Streaming optimal, and on VDXR Depth for Virtual Desktop, for that session; the saved settings are not written
+(`vr_config.h` `streaming_optimal`, `vdxr_depth`, `set_stream_named`). Changing either by hand, in the launcher or F1,
+turns Automatic off and keeps the choice. A headset found streamed only by its display times does not count: its frame
+rate would change in the middle of play (a Steam Frame streaming from a PC is one; Detect Headset sets it up). For the
+depth, `XR_KHR_composition_layer_depth` is requested on every PC runtime that offers it while Automatic is on, and used
+on VDXR only. Logged: `[vr] streaming settings: automatic on; ...`. Not yet tried in a headset.
+
 ## Every frame-rate mode: wired optimal and streamed optimal (2026-11-05)
 
 Streaming optimal (`vr.streamingOptimal`) chooses between two sets of rules for every frame-rate mode; off (or a
@@ -140,7 +156,7 @@ things no longer step as you look around (docs/FRAME_INTERPOLATION_IMPLEMENTATIO
 
 ## Depth for Virtual Desktop (2026-11-05)
 
-`vr.vdxrDepth` (off by default; under Streaming optimal in the launcher's Graphics tab and F1 > VR; applies at the next
+`vr.vdxrDepth` (off by default, Detect Headset turns it on for a streamed headset; under Streaming optimal in the launcher's Graphics tab and F1 > VR; applies at the next
 start): on Virtual Desktop's own runtime (VDXR, by the runtime's name) with Streaming optimal, each eye's depth goes
 with its picture (`XR_KHR_composition_layer_depth`, the depth-only path of docs/VR_FRAME_SYNTHESIS.md), so Virtual
 Desktop's frame smoothing (SSW) and reprojection follow head translation and depth when a frame is late or the network

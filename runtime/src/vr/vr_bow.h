@@ -104,4 +104,25 @@ inline bool bow_string_pair(const Vec3* pos, int n, Vec3 hand, int& a, int& b) {
     return a > 0;
 }
 
+// The arrow on the bow from the two hands, as it is drawn (vr_game.cpp bow_arrow_square and the arrow's draw): along
+// the bow's own forward, through its rest, the nock where the drawing hand is along that line. `rest` and `axis` are
+// the bow's, in the bow hand's frame. `glow`: where the effect of a fire, ice or light arrow stands, as the game puts
+// it, kArrowGlowZ along the arrow from its nock (daArrow_Lighteff_c, 62.0; the heads are Z 45 to 65 in "arrow")
+constexpr float kArrowGlowZ = 62.0f;
+struct ArrowOnBow { Vec3 nock, dir; Quat rot; Vec3 glow; };
+inline bool arrow_on_bow(Vec3 drawHand, Vec3 bowHand, Quat bowRot, Vec3 rest, Vec3 axis, float maxBack, ArrowOnBow& out) {
+    const Vec3 at = bowHand + rotate(bowRot, rest);
+    out.dir = normalize(rotate(bowRot, axis));
+    if (!finite(at) || !finite(out.dir) || !finite(drawHand)) return false;
+    out.nock = at - out.dir * std::clamp(dot(at - drawHand, out.dir), 2.0f, maxBack);
+    // its roll from the bow hand's up, as the arrow's own draw has it
+    Vec3 side = cross(rotate(bowRot, Vec3{0, 1, 0}), out.dir);
+    if (!(length(side) > 1e-3f)) side = cross(Vec3{0, 1, 0}, out.dir);
+    if (!(length(side) > 1e-3f)) side = Vec3{1, 0, 0};
+    side = normalize(side);
+    out.rot = from_basis(side, cross(out.dir, side), out.dir);
+    out.glow = out.nock + out.dir * kArrowGlowZ;
+    return finite(out.nock) && finite(out.glow);
+}
+
 }  // namespace vr

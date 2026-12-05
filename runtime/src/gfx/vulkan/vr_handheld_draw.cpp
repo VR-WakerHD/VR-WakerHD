@@ -687,7 +687,7 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
     params.touch[2] = device.touching ? 2.0f : device.hover ? 1.0f : 0.0f;
     params.touch[3] = std::clamp(1.0f - device.distance / vr::handheld::Touch::kHover, 0.0f, 1.0f);
     params.flags[0] = srgb(format) ? 1.0f : 0.0f;
-    params.flags[1] = device.held ? 1.0f : 0.0f;  // (the screen lights once it is in the hand)
+    params.flags[1] = device.held || device.docked ? 1.0f : 0.0f;  // (the screen lights once it is in the hand, or docked)
     params.flags[2] = device.aligned ? 1.0f : 0.0f;
     params.flags[3] = skinReady ? 1.0f : 0.0f;
     const uint32_t sw = shown.width ? shown.width : screen->extent.width, sh = shown.height ? shown.height : screen->extent.height;

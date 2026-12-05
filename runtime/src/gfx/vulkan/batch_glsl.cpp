@@ -40,10 +40,12 @@ uint32_t block_vec4s(const std::string& s, size_t member, const std::string& var
     return uint32_t(std::strtoul(n.c_str(), nullptr, 10));
 }
 
-// a guest uniform buffer's block: `UNIFORM_BUFFER_LAYOUT(...) uniform uniformBlockVS<i> { vec4 uf_blockVS<i>[n]; };`
-bool rewrite_block(std::string& s, uint32_t i, uint32_t pieces, uint32_t vec4s, std::string* why) {
-    const std::string block = "uniformBlockVS" + std::to_string(i);
-    const std::string var = "uf_blockVS" + std::to_string(i);
+// a guest uniform buffer's block: `UNIFORM_BUFFER_LAYOUT(...) uniform uniformBlock<S><i> { vec4 uf_block<S><i>[n]; };`
+// (S: VS or PS), indexed by `index` (an expression: the piece the invocation draws)
+bool rewrite_block(std::string& s, uint32_t i, uint32_t pieces, uint32_t vec4s, std::string* why, const char* stage = "VS",
+                   const char* index = "gl_InstanceIndex") {
+    const std::string block = std::string("uniformBlock") + stage + std::to_string(i);
+    const std::string var = std::string("uf_block") + stage + std::to_string(i);
     const size_t decl = find_word(s, block);
     if (decl == std::string::npos) return fail(why, "no declaration of " + block);
     const size_t member = find_word(s, var, decl);
@@ -58,7 +60,7 @@ bool rewrite_block(std::string& s, uint32_t i, uint32_t pieces, uint32_t vec4s, 
     const std::string piece = var + "_piece";
     s.replace(type, memberEnd - type, piece + " " + var + "_in[" + std::to_string(pieces) + "]");
     const size_t closeNow = s.find("};", type);
-    s.insert(closeNow + 2, "\n#define " + var + " " + var + "_in[gl_InstanceIndex].v\n");
+    s.insert(closeNow + 2, "\n#define " + var + " " + var + "_in[" + index + "].v\n");
     // its type, before the block's line
     size_t line = s.rfind('\n', decl);
     line = line == std::string::npos ? 0 : line + 1;
@@ -68,7 +70,7 @@ bool rewrite_block(std::string& s, uint32_t i, uint32_t pieces, uint32_t vec4s, 
 
 // the support block: `layout(...) uniform ufBlock { uniform <type> <name>[...]; ... };`, its members referred to by
 // name in the code
-bool rewrite_support_block(std::string& s, uint32_t pieces, std::string* why) {
+bool rewrite_support_block(std::string& s, uint32_t pieces, std::string* why, const std::string& index = "gl_InstanceIndex") {
     const size_t decl = find_word(s, "ufBlock");
     if (decl == std::string::npos) return fail(why, "no support block");
     const size_t open = s.find('{', decl);
@@ -97,7 +99,7 @@ bool rewrite_support_block(std::string& s, uint32_t pieces, std::string* why) {
         if (nameStart == nameEnd) return fail(why, "a support block member without a name");
         const std::string name = member.substr(nameStart, nameEnd - nameStart);
         members += member + ";";
-        defines += "#define " + name + " ufBlock_in[gl_InstanceIndex]." + name + "\n";
+        defines += "#define " + name + " ufBlock_in[" + index + "]." + name + "\n";
     }
     if (defines.empty()) return fail(why, "an empty support block");
     s.replace(open + 1, close - open + 1, "\nufBlock_piece ufBlock_in[" + std::to_string(pieces) + "];\n};\n" + defines);
@@ -107,7 +109,75 @@ bool rewrite_support_block(std::string& s, uint32_t pieces, std::string* why) {
     return true;
 }
 
+// the first `void main()`'s opening brace; npos if none
+size_t main_body(const std::string& s) {
+    const size_t m = s.find("void main()");
+    return m == std::string::npos ? m : s.find('{', m);
+}
+
 }  // namespace
+
+uint32_t piece_location(const std::string& vs, const std::string& ps) {
+    uint32_t next = 0;
+    for (const std::string* s : {&vs, &ps}) {
+        const std::string tag = "layout(location = ";
+        for (size_t at = s->find(tag); at != std::string::npos; at = s->find(tag, at + 1)) {
+            size_t d = at + tag.size();
+            if (d >= s->size() || !std::isdigit(static_cast<unsigned char>((*s)[d]))) continue;
+            const uint32_t n = uint32_t(std::strtoul(s->c_str() + d, nullptr, 10));
+            next = std::max(next, n + 1);
+        }
+    }
+    return next;
+}
+
+// a stage's per-piece blocks (S: VS or PS) indexed by `index`: each the piece's size, never less than the shader declares
+static bool rewrite_piece_blocks(std::string& out, PieceVariant& v, const char* stage, const std::string& index,
+                                 std::string* why) {
+    // (the support block: an array of the run's pieces too, when the shader reads a per-piece block's entries from it)
+    if (v.support && !rewrite_support_block(out, v.supportPieces, why, index)) return false;
+    if (!v.blocks) return true;
+    if (v.capacity < 2) return fail(why, "fewer than two pieces fit");
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (!(v.blocks >> i & 1)) continue;
+        const std::string block = std::string("uniformBlock") + stage + std::to_string(i);
+        const std::string var = std::string("uf_block") + stage + std::to_string(i);
+        const size_t decl = find_word(out, block);
+        const size_t member = decl == std::string::npos ? decl : find_word(out, var, decl);
+        if (member == std::string::npos) return fail(why, "no declaration of " + block);
+        const uint32_t declared = block_vec4s(out, member, var);
+        if (!declared) return fail(why, "no array size for " + block);
+        // (each piece's block is the register's size: a shader reading past it would read the next piece)
+        if (!v.vec4s[i] || declared > v.vec4s[i]) return fail(why, block + " reads past the block's size");
+        if (!rewrite_block(out, i, v.capacity, v.vec4s[i], why, stage, index.c_str())) return false;
+    }
+    return true;
+}
+
+bool rewrite_pieces_vertex(const std::string& glsl, uint32_t verticesPerPiece, PieceVariant& v, bool pixel,
+                           uint32_t location, std::string& out, std::string* why) {
+    out = glsl;
+    if (!verticesPerPiece) return fail(why, "no vertices per piece");
+    const std::string index = "(uint(gl_VertexIndex) / " + std::to_string(verticesPerPiece) + "u)";
+    if (!rewrite_piece_blocks(out, v, "VS", index, why)) return false;
+    if (!pixel) return true;
+    const size_t body = main_body(out);
+    if (body == std::string::npos) return fail(why, "no main()");
+    out.insert(body + 1, "\nww_piece = " + index + ";\n");
+    const size_t m = out.find("void main()");
+    out.insert(m, "layout(location = " + std::to_string(location) + ") flat out uint ww_piece;\n");
+    return true;
+}
+
+bool rewrite_pieces_pixel(const std::string& glsl, PieceVariant& v, uint32_t location, std::string& out, std::string* why) {
+    out = glsl;
+    if (!v.blocks && !v.support) return true;
+    if (!rewrite_piece_blocks(out, v, "PS", "ww_piece", why)) return false;
+    const size_t m = out.find("void main()");
+    if (m == std::string::npos) return fail(why, "no main()");
+    out.insert(m, "layout(location = " + std::to_string(location) + ") flat in uint ww_piece;\n");
+    return true;
+}
 
 bool rewrite(const std::string& glsl, Variant& v, uint32_t maxRange, std::string& out, std::string* why) {
     out = glsl;

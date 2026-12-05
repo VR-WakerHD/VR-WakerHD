@@ -365,3 +365,12 @@ beat or the end of a measure puts it back to waiting. In first person, after 1.5
 conductor's beat (`mTact.mBeat`) and the frames to the next beat (`m35A0`, +0x69F8) to a full beat, so the metronome
 sounds and the note held then is taken as the first. A note played sooner starts it as always. Launcher: Controls,
 Wind Waker; in game: F1 > VR. Logged: `[vr] Wind Waker: the song started by itself`. Not yet tried in the headset.
+
+**Faster beats, and the beat hand's inside edge (2026-11-29, the owner's log of `139e4fa`).** "with the left hand its too
+hard to change the rythm i had to reach inside way too far ... outside reach change is ok"; "with the right hand its too
+hard to hit notes when its the faster rhytm". The beat hand's In began 14 cm in of the middle band's centre: now 7 (back
+to the middle at 5, `kInside`), Out as before. The wand's hand: a way back that turns off to a side gives that side (it
+was decided on its first 8 cm, so a side right after a down was missed and the return from it read as the opposite side),
+and the opposite note is measured past the set zone (10.2 cm), not the one grown by big moves (16). Simulated moves
+(vr_test): sides after a down missed 56 of 108 before, none now; no false notes on 648 returns to the middle. Not yet
+tried in the headset.

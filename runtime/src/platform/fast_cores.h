@@ -10,6 +10,7 @@
 #if defined(__ANDROID__) || (defined(__linux__) && defined(__aarch64__))
 #define WWHD_FAST_CORES 1
 #include <pthread.h>
+#include "pc_sampler.h"
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -182,6 +183,18 @@ inline void log_all_threads() {
                       rows[i].run, rows[i].wait, rows[i].cpu);
         line += one;
         shown += rows[i].run;
+    }
+    // (2026-12-03, a Quest 3S player's logs: two threads named "GX2 render", not ours, at 74-83 % of a core each all
+    // session) the two busiest threads the sampler does not follow, from 30 % of a core, followed from now on
+    // (pc_sampler::add_thread: their own CPU-time timers; the frame threads do nothing for it), once each
+    {
+        static int taken = 0;
+        for (size_t i = 0; i < rows.size() && taken < 2; ++i)
+            if (rows[i].run >= 30.0 && !pc_sampler::sampled(rows[i].tid)) {
+                char tag[16];
+                std::snprintf(tag, sizeof tag, "%ld", rows[i].tid);
+                if (pc_sampler::add_thread(rows[i].tid, tag)) ++taken;
+            }
     }
     // (100 % = one core busy for the 10 s; the cores the process may run on: the "[perf] CPUs" line at the start)
     log_msg("[perf] all threads (10 s): %zu threads ran %.0f%% of one core in all, waited for a core %.0f%% in all; "

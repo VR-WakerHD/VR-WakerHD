@@ -30,6 +30,7 @@
 #include "button_glyphs.h"
 #include "aspect_panes.h"
 #include "aspect_picto.h"
+#include "pane_name_filter.h"
 #include "mods/cemu_pack.h"
 #include "mods/play_context.h"
 #include "mods/mods.h"
@@ -130,6 +131,36 @@ bool talk_camera() {
     if(!*stage || !std::strncmp(stage,"sea_T",8) || !std::strncmp(stage,"Name",8) ||
        !std::strncmp(stage,"ENDumi",8) || !link || ld32(play+0x5B2C)!=link)return false;
     return ld8(play+0x5292)==1 && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
+}
+// The event running is the event control's id (play +0x52A8, dEvt_control_c::mEventId at +0xD8), set in the same call as
+// its mode (2, a cutscene: 0253F138 from each of its starts), so it is known on the event's first frame. Its name is the
+// first field of its record in the event manager's list (play +0x52C4: the header, its record count at +4; +4: the
+// records, 0xB0 each), as the game finds an event by name (02543F10)
+bool redead_camera() {
+    const uint32_t play=GD(0x1046F0B0);
+    if(ld8(play+0x5292)!=2)return false;
+    const int16_t id=int16_t(ld16(play+0x52A8));
+    const uint32_t header=ld32(play+0x52C4),records=ld32(play+0x52C8);
+    if(id<0 || header<0x10000000u || header>=0x50000000u || records<0x10000000u || records>=0x50000000u-0x100000u ||
+       uint32_t(id)>=ld32(header+4))return false;
+    const char* name=reinterpret_cast<const char*>(mem::ptr(records+uint32_t(id)*0xB0));
+    if(std::strncmp(name,"DEFAULT_RD_CRY",32) && std::strncmp(name,"DEFAULT_RD_ATTACK",32))return false;
+    const uint32_t link=ld32(play+0x5B34);
+    return link && ld32(play+0x5B2C)==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
+}
+// A Poe (profile 0xD4) entering Link orders an event without a name (daPw_c 0244F960, its only one: order with id -1) and
+// stops the camera where it was. The event control keeps its first actor's process id (play +0x5294, mPt1 at +0xC4), set
+// with its mode, so the Poe is noted when it orders. Process ids are not used twice
+namespace { std::atomic<uint32_t> g_poePid{~0u}; }
+void event_ordered(uint32_t actor) {
+    constexpr uint16_t kPoe=0xD4;
+    if(actor>=0x10000000u && actor<0x50000000u && ld16(actor+8)==kPoe)g_poePid.store(ld32(actor+4));
+}
+bool poe_camera() {
+    const uint32_t play=GD(0x1046F0B0),pid=g_poePid.load(std::memory_order_relaxed);
+    if(pid==~0u || ld8(play+0x5292)!=2 || ld16(play+0x52A8)!=0xFFFF || ld32(play+0x5294)!=pid)return false;
+    const uint32_t link=ld32(play+0x5B34);
+    return link && ld32(play+0x5B2C)==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
 }
 namespace {
 float gameplay_fov_scale() {
@@ -930,6 +961,8 @@ extern "C" void hook_028766CC(Cpu* c) {
     // HUD fades (mods/hud_fade.h): the hearts, rupees and magic bar fade by their own alpha (+0x45), which
     // the calculation passes on to the children that inherit alpha; set only for the call
     const uint32_t pane = c->r[3];
+    // a pane no fade or prompt check is about (pane_name_filter.h)
+    if (pane_name_filter::skip((const char*)mem::ptr(pane + kPaneName))) return calculate_aspect_pane(c);
     const float fade = mods::hud_fade_alpha_of(pane);
     if (fade < 1.f) {
         const uint8_t a0 = ld8(pane + 0x45);
@@ -994,7 +1027,10 @@ extern "C" void hook_02877100(Cpu* c) {
         };
         if (!ld32(pane+kPaneParent)) trace(trace,pane,0);
     }
-    mods::play_context_pane(pane);  // the message's parts, the Picto Box screens... (returns at once unless wanted)
+    // a pane no play-context, hiding or prompt check is about (pane_name_filter.h)
+    const bool plain = pane_name_filter::skip((const char*)mem::ptr(pane + kPaneName));
+    if (!plain || mods::play_context_logs_panes())
+        mods::play_context_pane(pane);  // the message's parts, the Picto Box screens... (returns at once unless wanted)
 #ifdef WWHD_VR
     if (vr::active() && name_of(pane) == "P_WindDirectionBase_00" && (ld8(pane + kPaneFlags) & 1))
         g_wind_compass_drawn.store(game_frame() + 1, std::memory_order_relaxed);
@@ -1002,7 +1038,7 @@ extern "C" void hook_02877100(Cpu* c) {
     {
         // the game's HUD parts the port hides: a faded-out heart / rupee / magic display, the button cluster
         // while the touch controls show the context buttons (only TV layouts: the GamePad keeps its own)
-        const int hide = mods::hud_pane_hide(pane);
+        const int hide = plain ? 0 : mods::hud_pane_hide(pane);
         if (hide == 1) return;
         if (hide == 2) {
             uint32_t root = pane;
@@ -1012,7 +1048,7 @@ extern "C" void hook_02877100(Cpu* c) {
     }
     // 60 fps (generated, framegen.h): the first layout on the TV picture ends its scene (only while on)
     if (framegen::requested() && !ld32(pane + kPaneParent)) gx2::emit(gx2::OP_FRAMEGEN_LAYOUT, {});
-    if (original()) { button_glyphs::draw_pane(c, f_02877100_orig); return; }
+    if (original()) { plain ? f_02877100_orig(c) : button_glyphs::draw_pane(c, f_02877100_orig); return; }
     uint32_t parent = ld32(pane + kPaneParent);
 #ifdef WWHD_VR
     // what the VR view does not show (vr_ui.h) is not drawn either, nor anything in it: a layout the game draws again
@@ -1046,7 +1082,7 @@ extern "C" void hook_02877100(Cpu* c) {
             if (panes::parked_hud(gx, gy)) return;
         }
     }
-    button_glyphs::draw_pane(c, f_02877100_orig);
+    plain ? f_02877100_orig(c) : button_glyphs::draw_pane(c, f_02877100_orig);
 }
 
 // the projection matrix uploaded during `fn` is tagged: the render thread narrows it (rows x and y

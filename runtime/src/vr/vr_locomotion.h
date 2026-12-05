@@ -9,6 +9,7 @@
 // (or the left hand's) forward. Turning changes only the heading the tracking space faces in the game
 // world (WorldMapping::heading); the game camera's logic is left alone.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include "vr_config.h"
 #include "vr_math.h"
@@ -60,6 +61,17 @@ inline Vec3 limit_head_offset(Vec3 offset, float maxHorizontal) {
     if (h <= maxHorizontal || h <= 0) return offset;
     const float k = maxHorizontal / h;
     return {offset.x * k, offset.y, offset.z * k};
+}
+
+// On a rope in first person with the left grip held (stopped on it: hanging 0x79, climbing up 0x7A or down 0x7B), Link
+// turns to where you look, `step` (s16) at most a step. The game lets him onto a peg only within 45 degrees of one of
+// its sides, and the rope's stick, taken from the way he faces, never turned him towards the view (a player's report,
+// 2026-11-29, Ice Ring Isle). Not while he swings (0x78, 0x7C): turned there, the swing would change its direction
+constexpr int kRopeTurnStep = 0x400;  // 5.6 degrees a step, 169 a second
+inline bool rope_turn_proc(uint32_t proc) { return proc >= 0x79 && proc <= 0x7B; }
+inline int16_t rope_turn(int16_t facing, int16_t look, int step = kRopeTurnStep) {
+    const int diff = int16_t(uint16_t(look) - uint16_t(facing));
+    return int16_t(uint16_t(facing) + uint16_t(int16_t(std::clamp(diff, -step, step))));
 }
 
 }  // namespace vr

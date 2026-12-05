@@ -39,6 +39,8 @@ void display_read_gamepad_ui() {
             // dComIfGp_get (025200D4); before its first use the bytes are still zero.
             const uint32_t metronome = ld8(GD(0x1046F0B0) + 0x5BD1);
             state.baton = gamepad_baton_state(descriptor, metronome != 0, controller);
+            state.songs = controller == 1 && gamepad_song_state(descriptor);
+            state.menu_scene = controller == 1 && gamepad_scene_kind(descriptor) == GamePadSceneKind::Menu && !state.songs;
             // Opt-in evidence for scripted menu/cutscene captures; no image measurements.
             static const bool trace = getenv("WWHD_TEST_GAMEPAD_UI_TRACE") != nullptr;
             if (trace) {

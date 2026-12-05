@@ -42,8 +42,10 @@ extern "C" void site_027596D4(Cpu*) {
     if (now - t_lastPass > std::chrono::milliseconds(1)) t_passes = 0;  // (a new wait)
     t_lastPass = now;
     if (++t_passes <= 2) return;
-#ifdef _WIN32
-    std::this_thread::yield();  // (Windows sleeps a whole timer tick, 1 ms or more: a yield only)
+#ifndef __ANDROID__
+    // (a PC: a yield only. Windows sleeps a whole timer tick, 1 ms or more; on Linux the 20 us are 73, measured 2026-11-29,
+    // and a wait of 50 us to 1 ms ended 20 to 70 us late. A PC has the cores; the sleep is for the Quest's three)
+    std::this_thread::yield();
 #else
     if (t_passes < 64) std::this_thread::yield();
     else std::this_thread::sleep_for(std::chrono::microseconds(20));

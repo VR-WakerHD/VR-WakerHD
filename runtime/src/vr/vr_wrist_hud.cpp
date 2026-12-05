@@ -5,11 +5,13 @@
 #include "vr_wrist_hud.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <string>
 
+#include "vr_async_picture.h"
 #include "vr_canvas.h"
 
 namespace vr {
@@ -170,7 +172,15 @@ bool wrist_hud_view(WristHudView& out) {
     return true;
 }
 
-const std::vector<uint8_t>& wrist_hud_pixels(const WristHudView& v, bool bgra) {
+namespace {
+struct Want {
+    WristHudView v;
+    bool bgra = false;
+};
+// (the picture's thread only: g_pixels and g_drawn are its own)
+const std::vector<uint8_t>& draw_wrist(const Want& w) {
+    const WristHudView& v = w.v;
+    const bool bgra = w.bgra;
     const int iconState = canvas::with_icons(nullptr, nullptr);
     if (g_drawn && bgra == g_drawnBgra && iconState == g_drawnIcons && same_contents(v, g_drawnView)) return g_pixels;
     Canvas c{int(kWristHudWidth), int(kWristHudHeight)};
@@ -185,6 +195,29 @@ const std::vector<uint8_t>& wrist_hud_pixels(const WristHudView& v, bool bgra) {
     g_drawnIcons = iconState;
     g_drawnView = v;
     return g_pixels;
+}
+}  // namespace
+
+// (render thread) the last finished picture; another asked for when its contents changed (vr_async_picture.h)
+const std::vector<uint8_t>& wrist_hud_pixels(const WristHudView& v, bool bgra) {
+    using clock = std::chrono::steady_clock;
+    static auto* picture = new AsyncPicture<Want>(draw_wrist);
+    static const std::vector<uint8_t> none;
+    static Want asked;
+    static bool any = false;
+    static int icons = -1;
+    static clock::time_point askedAt{};
+    const auto now = clock::now();
+    const int iconState = canvas::icon_state();
+    if (!any || bgra != asked.bgra || iconState != icons || !same_contents(v, asked.v) || now - askedAt > std::chrono::seconds(5)) {
+        asked = {v, bgra};
+        any = true;
+        icons = iconState;
+        askedAt = now;
+        picture->want(asked);
+    }
+    const std::vector<uint8_t>& p = picture->picture();
+    return picture->shown_for().bgra == bgra ? p : none;
 }
 
 }  // namespace vr

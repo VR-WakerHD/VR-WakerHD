@@ -83,6 +83,58 @@ inline SwingKind classify(Vec3 v, Vec3 bladeDir, float bodyYaw, int* side) {
     return local.y < 0 ? SwingKind::Vertical : SwingKind::Rising;
 }
 
+// (2026-12-04, the owner's log, "With Upward Swings turned off the upward swings still hit") An upward swing: the hand's
+// path (body frame, +Y up, -Z forward) rising at least minUp, more than twice as much as it goes across, and not
+// forward more than 0.10 m. An upward swing is an arc about the wrist: the hand rises and comes back toward the body
+// about as much (the log's 42 upward swings: 0.17 to 0.70 m up, at most 0.13 across, 0.97 back to 0.09 forward), so
+// "more up than across and forward together" missed 40 of them; down swings fall, side cuts go across, thrusts and
+// rising stabs go forward. The log's 91 swings: all 42 upward ones caught, none of the 41 down, the side cut, the rising
+// stab (0.83 m forward) or the 6 small ones
+inline bool upward_path(Vec3 path, float minUp) {
+    return path.y >= minUp && path.y > 2.0f * std::fabs(path.x) && -path.z <= 0.10f;
+}
+// (2026-12-04, the owner: "why is the upward swings still hitting"; in the log 21 of 24 upward swings had a cut arm
+// within 2 steps of their end, 8 of them hitting) an upward swing, once judged upward, stays upward to its end, and the
+// motion right after it does not cut unless it clearly goes down or across. Judged every step alone, the hand slowing at
+// the top no longer looked like rising, the blade still turning over the top (125 to 157 degrees) began a new real
+// swing, and that swing armed a cut at 1.6 to 2.7 m/s that touched the enemy in front. One per sword hand
+class UpwardLatch {
+public:
+    static constexpr uint64_t kSettleSteps = 8;  // about a quarter second at 30 logic steps a second
+    struct Out {
+        bool rising = false;        // the step counts as an upward swing (no cut with Upward swings off)
+        bool continuation = false;  // only because an upward swing just ended (its settle)
+    };
+    // raw: this step's own upward_path; swinging: a swing (the blade's or the hand's) is on; swingId: the blade's real
+    // swing (0 when none); handSwing: the hand's swing is on; path: the hand's path the step judged (+y up, +x across)
+    Out update(bool raw, bool swinging, uint32_t swingId, bool handSwing, Vec3 path, uint64_t step) {
+        Out o;
+        const bool same = latched_ && swinging && ((swingId && swingId == id_) || (handSwing && hand_));
+        if (raw && swinging) {
+            latched_ = true, id_ = swingId, hand_ = handSwing;
+            o.rising = true;
+        } else if (raw) {
+            o.rising = true;
+        } else if (same && !(path.y <= -kDown)) {
+            o.rising = true;  // the same upward swing, not yet turned down
+        }
+        if (o.rising) {
+            last_ = step, any_ = true;
+            return o;
+        }
+        latched_ = false;
+        if (any_ && step <= last_ + kSettleSteps && !down_or_across(path)) o.rising = o.continuation = true;
+        return o;
+    }
+    static bool down_or_across(Vec3 path) { return path.y <= -kDown || std::fabs(path.x) >= kAcross; }
+    void reset() { *this = UpwardLatch{}; }
+
+private:
+    static constexpr float kDown = 0.08f, kAcross = 0.10f;  // metres of the hand's path
+    bool latched_ = false, hand_ = false, any_ = false;
+    uint32_t id_ = 0;
+    uint64_t last_ = 0;
+};
 class SwingDetector {
 public:
     explicit SwingDetector(const Config& c = {}) { configure(c); }
@@ -107,6 +159,11 @@ public:
     float speed() const { return speed_; }
     float start_speed() const { return start_; }
     Vec3 tip_velocity() const { return velocity_; }
+    // the hand's path (the blade's root) since the current swing started, in the body's frame (+X right, +Y up, -Z
+    // forward); zero outside a swing (the "moved" of its end, so far)
+    Vec3 path_so_far(float bodyYaw) const {
+        return phase_ == SwingPhase::Active && have_ ? rotate(yaw_quat(-bodyYaw), prev_.root - startBlade_.root) : Vec3{};
+    }
 
     // blade in tracking space (metres), dt in seconds, the body's yaw (tracking space)
     SwingEvent update(const Blade& b, float dt, float bodyYaw) {

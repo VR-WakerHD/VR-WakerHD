@@ -1078,6 +1078,7 @@ struct View {
     bool visible = false;     // drawn this frame (taken out, held or going back)
     bool held = false;        // in the hand: the GamePad screen is on it (the floating panel is not shown meanwhile,
                               // except for the VR settings menu)
+    bool docked = false;      // in no hand, in front of you (SongStand): its screen lit; the floating panel is as before
     Pose pose;                // the device's frame (tracking space; origin the screen's centre on the front face)
     float scale = 1.0f;       // vr.gamepad.scale
     // feedback on the screen: the fingertip's dot (hover: faint, growing as it nears; touching: bright)
@@ -1117,6 +1118,35 @@ inline View as_drawn(const View& v, Vec3 eyesMiddle) {
     d.distance = v.distance * k;
     return d;
 }
+// The song list while conducting (the owner, 2026-11-29: "when you look down the tablet should be visible and displaying
+// the song list menu"): the device stands in front of the body, below the eyes, facing them, and shows while you look
+// down. Placed as conducting begins and left there (a turn or a step moves it only while it is not shown)
+struct SongStand {
+    static constexpr float kShow = 25.0f, kHide = 17.0f;      // (degrees) the head down to show it, and up again to hide
+    static constexpr float kDown = 0.45f, kAhead = 0.42f;     // (m) from the head
+    static constexpr float kTurn = 50.0f, kStep = 0.25f;      // (degrees, m) placed again past these
+    bool placed = false, shown = false;
+    float yaw = 0;
+    Vec3 at;
+    Pose pose;
+    void reset() { placed = shown = false; }
+    bool update(const Pose& head) {
+        const Vec3 f = rotate(head.orientation, {0, 0, -1});
+        if (!finite(f) || !finite(head.position)) return shown = false;
+        const float down = std::asin(std::clamp(-f.y, -1.0f, 1.0f)) / kDegrees;
+        // (looking nearly straight down the way ahead is the head's top)
+        Vec3 level = std::hypot(f.x, f.z) > 0.2f ? f : rotate(head.orientation, {0, 1, 0});
+        const float headYaw = std::atan2(-level.x, -level.z);
+        const float turned = std::fabs(std::remainder(headYaw - yaw, 2 * kPi)) / kDegrees;
+        if (!placed || (!shown && (turned > kTurn || length(head.position - at) > kStep))) {
+            placed = true, yaw = headYaw, at = head.position;
+            const Pose upright{yaw_quat(yaw), at};
+            const Vec3 p = at + rotate(upright.orientation, {0, -kDown, -kAhead});
+            pose = {readable_orientation(p, upright, 0), p};
+        }
+        return shown = down > (shown ? kHide : kShow);
+    }
+};
 void set_view(const View& v);
 // render thread: the device as last set (false: nothing drawn)
 bool view(View& out);

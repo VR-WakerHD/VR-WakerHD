@@ -236,3 +236,47 @@ black-square fixes already applied there):
 
 Built for Windows only here (no ARM Linux toolchain on this PC; the window change and the defaults are compiled only
 into the Native build); not run on a Frame.
+
+## Characters smeared with multiview draws, the first real Frame report (2026-12-01)
+
+A tester on a Steam Frame (v0.7.0; Turnip, Adreno 750, Mesa 27.0.0-devel; SteamVR/OpenXR 2.19.5): in VR, skinned
+characters (Link, the NPCs) smeared sideways into bands, with black triangles and blocky shadow patches; buildings, the
+pier and the sea fine; first and third person. Bisected on the headset: only the multiview draws matter
+(`WWHD_VK_MULTIVIEW_DRAWS=0` draws them right, with Steam's layers, foveation and uniform-snapshot reuse on or off). Not
+in the desktop side-by-side proxy on the same device, nor in flat play. Their log of the working run: 19 to 28 fps at up
+to 6,400 draws a frame, the GPU busy 16 to 43% of the time, the render thread 30 to 40 ms a pass: the render thread is
+the limit, which the multiview draws are for.
+
+**Suspected, not shown:** a multiview shader picks each view's uniform block from a two-element array by
+`gl_ViewIndex` (docs/VR_MULTIVIEW.md). A skinned character's vertex shader also reads its bone matrices at a computed
+index in that block; static geometry reads fixed places. If the driver gives some of a draw's invocations the other
+view's block, those vertices land where the other eye would put them, which in VR (each eye's own off-centre field of
+view) is sideways: triangles stretched into horizontal bands. In the desktop proxy the eyes' blocks nearly match, so a
+mix would hardly show.
+
+**The fix, on by default on Turnip (2026-12-02):** a draw whose shader reads a per-view uniform array at a computed
+index (`multiview_glsl.h` `reads_at_computed_index`: the skinned characters' bone palette; anything but a whole-number
+index) is drawn per eye, the way the tester's bisect showed draws right; every other draw stays one for both eyes, so
+the render thread keeps most of the saving. Decided once per pipeline's two-eye version, no cost a draw. The fallback
+log (every 600 frames) counts them as "per eye (a per-view uniform array read at a computed index, on this driver)",
+and the log says at start `[vulkan] multiview: draws reading a per-view uniform array at a computed index (skinned
+characters): drawn per eye`. `WWHD_VK_MULTIVIEW_COMPUTED=per-eye` does the same on any driver (to check it on a PC),
+`=multiview` turns it off. If the black triangles or shadow patches remain, they come from other draws: the fallback
+log and `WWHD_VK_MULTIVIEW_DRAWS=0` tell them apart. Online: no Turnip report of this was found (Mesa's GitLab refuses
+automated reads); an Intel report had the same mechanism, a uniform array indexed by gl_ViewIndex giving some objects
+the other view's matrix, fixed there by not indexing by the view.
+
+**Two ways to keep those draws multiview, to try later** (`WWHD_VK_MULTIVIEW_VIEW_INDEX`, multiview_glsl.h `ViewIndex`; the default unchanged):
+- `nonuniform`: `[nonuniformEXT(gl_ViewIndex)]`, with the device's non-uniform indexing of uniform buffer and sampled
+  image arrays enabled at device creation (the log says if the device can't, and it stays `array`);
+- `select`: no uniform block array indexed by the view; each read chooses view 0's or view 1's element
+  (`gl_ViewIndex == 0 ? ... : ...`). Eye textures keep `[gl_ViewIndex]` (a sampler can't be chosen that way).
+
+The log names the way at start: `[vulkan] multiview: a view's half picked by ...`. Either one leaves the computed-index
+draws multiview (so its effect shows); each is a test for the tester, not a default. multiview_glsl_test compiles a
+skinning-style shader in all three ways with glslang and checks which shaders count as computed-index. **None of this
+has run on a Frame.**
+
+Also from the report: at SteamVR's default 72 Hz, "Capped 30 FPS" falls back to 36 fps with frames between; setting the
+game's refresh rate to 90 Hz in SteamVR (`steam.app.<appid>.preferredRefreshRate`) gives the even 30 the defaults are
+tuned for.

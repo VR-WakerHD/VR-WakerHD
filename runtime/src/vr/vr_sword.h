@@ -147,6 +147,46 @@ inline WindupSkip hammer_windup_skip(uint32_t proc, float frame) {
     return s;
 }
 
+// The front swing's hits (2026-11-29, the owner: "make the hammer easier to hit its target with"; a tester's log of the
+// Helmaroc King: 27 of 35 swings' attacks lasted 2 steps, 1 of those 27 hit; of the 8 longer ones 6 did). The swing is
+// known when most of it is over, and the game ends its attack once the face is under the ground, which the hand brings
+// there at once. For a front swing the hand made: the way down it already came counts at the attack's first step
+// (hammer_arc), the attack holds for kHammerLiveSteps from there unless it hit, and its capsules are kHammerRadius
+constexpr int kHammerLiveSteps = 5;
+constexpr float kHammerRadius = 75.0f;  // (the game's 50)
+constexpr int kHammerHistory = 5;
+struct HammerHistory {
+    Vec3 tip[kHammerHistory];  // the face, newest first
+    uint64_t step = ~0ull;     // of tip[0]
+    int n = 0;
+    void add(uint64_t at, Vec3 face) {
+        if (at == step) { tip[0] = face; return; }
+        if (step == ~0ull || at != step + 1) n = 0;  // (a gap: another place, not a path)
+        for (int i = std::min(n, kHammerHistory - 1); i > 0; --i) tip[i] = tip[i - 1];
+        tip[0] = face;
+        n = std::min(n + 1, kHammerHistory);
+        step = at;
+    }
+};
+// the way down to tip[0]: how many of the older points belong to it (each higher than the next newer one, and no jump)
+inline int hammer_arc(const HammerHistory& h, float jump = 250.0f) {
+    int k = 0;
+    while (k + 1 < h.n && h.tip[k + 1].y > h.tip[k].y + 1.0f && length(h.tip[k + 1] - h.tip[k]) < jump) ++k;
+    return k;
+}
+// the attack held on past the game's end of it: in its swing or the end of it, within its steps, nothing hit yet
+inline bool hammer_hold(uint32_t proc, uint64_t step, uint64_t firstLive, bool hit) {
+    return (proc == kProcHammerFrontSwing || proc == kProcHammerFrontEnd) && firstLive != ~0ull && !hit &&
+           step >= firstLive && step < firstLive + kHammerLiveSteps;
+}
+
+// whether what was kept of Link at `keptLink` (his process id then `keptId`, fpcBs mBsPcId: a new one for each process
+// made) is this Link's. A Link made again after a load can stand at the old one's address (2026-11-29, a crash after a
+// save slot's load: the old one's sword, 0x103, put in the hand of a new Link with no sword model yet)
+inline bool same_link(uint32_t keptLink, uint32_t keptId, uint32_t link, uint32_t id) {
+    return keptLink && keptLink == link && keptId == id;
+}
+
 enum class SwordState { Sheathed, Drawing, Held, Attacking, Sheathing };
 
 inline const char* sword_state_name(SwordState s) {

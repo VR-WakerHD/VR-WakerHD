@@ -104,10 +104,7 @@
   ],
   "developmentStatus": "Experimental, in active development",
   "latestRelease": {
-    "version": "0.7.0",
-    "title": "VR-WakerHD 0.7.0: Tablet GamePad, Cyclos Hands and Item Wheel by Hand",
-    "date": "2026-11-28",
-    "url": "https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.7.0"
+    "url": "https://github.com/VR-WakerHD/VR-WakerHD/releases/latest"
   },
   "documentation": {
     "readme": "https://github.com/VR-WakerHD/VR-WakerHD/blob/main/README.md",

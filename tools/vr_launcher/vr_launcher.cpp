@@ -934,8 +934,11 @@ bool fresh_settings(std::string& backup) {
     char stamp[32];
     const std::time_t t = std::time(nullptr);
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
-    // both files set aside: settings.ini and vr-launcher.ini (its "Game program" and game folder: a remembered
-    // program from another folder was started before the wwhd.exe beside this launcher, find_game)
+    // both files set aside: settings.ini and vr-launcher.ini (its "Game program": a remembered program from another
+    // folder was started before the wwhd.exe beside this launcher, find_game). The game folder is kept (the owner,
+    // 2026-11-29: "keep their game disc location in place so they don't need to set it again"): it is the player's own
+    // files, not the build's
+    const std::string gameDir = S.savedGameDir;
     backup.clear();
     for (const std::string& path : {settings_path(), launcher_path()}) {
         if (!exists(path)) continue;
@@ -946,6 +949,7 @@ bool fresh_settings(std::string& backup) {
         backup += (backup.empty() ? "" : " and ") + to;
     }
     load();         // (no files: every setting at this build's default, no remembered game program or folder)
+    if (S.gameDir.empty()) S.gameDir = gameDir;  // (setup's --game before it: the game it just prepared)
     if (!save()) return false;  // (every VR key written at its default; the game's other settings left to their defaults)
     S.status = "Fresh settings with this build's defaults; the old files are " + backup;
     return true;
@@ -982,12 +986,12 @@ void choice(const char* label, E& value, std::initializer_list<const char*> name
 
 // A finished Detect Headset, once: the headset's refresh rate into the settings (vr_config.h apply_detected_refresh:
 // that rate, the frame rate capped at it), saved at once when nothing else was waiting to be saved; else left for Save
-// with the rest. A rate not read changes nothing
+// with the rest. A rate not read changes none of the rate's settings, only the streaming ones (a streamed headset)
 void apply_detected_refresh() {
     bool known, headset;
     float hz;
     std::vector<float> offered;
-    std::string error;
+    std::string error, name, runtime;
     int streamed;
     {
         std::lock_guard<std::mutex> lock(g_probe.mutex);
@@ -999,20 +1003,23 @@ void apply_detected_refresh() {
         hz = g_probe.refreshHz;
         offered = g_probe.offered;
         error = g_probe.refreshError;
+        name = g_probe.headsetName;
+        runtime = g_probe.runtime;
     }
     std::string message;
-    if (!known) {
-        if (headset) message = "Refresh rate not read: " + error + ". The settings are unchanged.";
-    } else {
+    if (headset || known) {
         const bool clean = !changed();
-        const vr::DetectedRefresh d = vr::apply_detected_refresh(S.config, hz, offered);
-        message = d.message;
-        // Streaming optimal from the runtime (docs/VR_STREAMING.md): on for a streamed headset, off for a wired one
-        bool streamChanged = false;
-        if (streamed >= 0 && S.config.streamingOptimal != (streamed == 1)) {
-            S.config.streamingOptimal = streamed == 1;
-            streamChanged = true;
+        vr::DetectedRefresh d;
+        if (known) {
+            d = vr::apply_detected_refresh(S.config, hz, offered);
+            message = d.message;
+        } else {
+            message = "Refresh rate not read: " + error + ". The rate's settings are unchanged.";
         }
+        // Streaming optimal and Depth for Virtual Desktop (docs/VR_STREAMING.md, vr_config.h detected_streamed): on for a
+        // streamed headset, also when its rate was not read; a wired headset: Streaming optimal off
+        streamed = vr::detected_streamed(streamed, name, runtime, S.config.headsetOverride, S.config.headsetModel);
+        bool streamChanged = vr::apply_detected_streaming(S.config, streamed);
         // a streamed headset: the best settings for the stream (asked for, 2026-11-05): Streaming optimal on, Auto Mode
         // (apply_detected_refresh: there its streamed optimal profile, a frame on every refresh, interp_pacing.h
         // kAutoWindowStreamed) and frame interpolation for VR on (the rates above 30 fps need it). A wired headset:
@@ -1021,12 +1028,14 @@ void apply_detected_refresh() {
             S.config.autoFrameRate = true;
             streamChanged = true;
         }
-        if (streamed >= 0)
-            message += streamed == 1
-                           ? " A streamed headset: set for streaming (Streaming optimal on; Auto Mode streamed optimal: a "
-                             "frame on every refresh, held steady; 90 or 120 Hz in the streaming app is smoother still if "
-                             "this computer keeps up)."
-                           : " A wired headset: Streaming optimal off (Auto Mode wired optimal).";
+        if (streamed == 1)
+            message += d.applied
+                           ? " A streamed headset: set for streaming (Streaming optimal on, Depth for Virtual Desktop on; "
+                             "Auto Mode streamed optimal: a frame on every refresh, held steady; 90 or 120 Hz in the "
+                             "streaming app is smoother still if this computer keeps up)."
+                           : " A streamed headset: Streaming optimal and Depth for Virtual Desktop on.";
+        else if (streamed == 0)
+            message += " A wired headset: Streaming optimal off (Auto Mode wired optimal).";
         if (d.applied || streamChanged) {
             if (!clean) message += " Save to keep it (other changes are waiting to be saved too).";
             else if (save()) message += " Saved.";
@@ -1463,12 +1472,6 @@ void tab_camera() {
     help("On (the default): with Smooth Camera while Turning, Link's hands, sword, shield and what he holds are sent to the headset "
          "as a layer of their own, so they stay steady while the world turns. Only at 30 and 45 fps; nothing runs at a real "
          "90. Off: his hands turn with the world. Also in the game: F1 > VR.");
-    ImGui::Checkbox("Head movement smoothing", &c.headSmoothing);
-    help("Off by default (experimental). At 45 or 36 fps (below the headset's refresh rate), every refresh between the "
-         "game's frames gets the last frame moved by how far your eyes moved, using its depth, so near things (Link's "
-         "arms, the sword, close walls) no longer step back and forth as you look around. For any headset, wired or "
-         "streamed; it does not need Streaming optimal. Nothing at the full refresh rate. Applies at once. Also in the "
-         "game: F1 > VR.");
     slider("Movement speed", "vr.moveSpeed", c.moveSpeed, "%.2fx");
     slider("Body turns after", "vr.bodyFollowDegrees", c.bodyFollowDegrees, "%.0f degrees");
     help("Standing still in first person, Link turns to face where you look once your head has turned this far from "
@@ -1486,7 +1489,6 @@ void tab_camera() {
         c.turn = d.turn; c.snapDegrees = d.snapDegrees; c.smoothDegreesPerSecond = d.smoothDegreesPerSecond;
         c.turnSmoothing = d.turnSmoothing;
         c.handsLayer = d.handsLayer;
-        c.headSmoothing = d.headSmoothing;
         c.moveSpeed = d.moveSpeed; c.bodyFollowDegrees = d.bodyFollowDegrees;
         c.spinCamera = d.spinCamera;
         c.spinSpeed = d.spinSpeed;
@@ -1833,14 +1835,41 @@ void tab_graphics() {
              "Fill the window: the eye picture fills the window with its edges cropped, instead of the whole picture "
              "with black bars (for recording or streaming). The headset's picture does not change.");
     }
-    ImGui::Checkbox("Streaming optimal", &c.streamingOptimal);
-    ImGui::BeginDisabled(!c.streamingOptimal);
-    ImGui::Checkbox("Depth for Virtual Desktop", &c.vdxrDepth);
-    ImGui::EndDisabled();
+    if (vr::kPcVrBuild) {
+        ImGui::Checkbox("Automatic streaming settings", &c.streamingAuto);
+        help("On: a headset known to be streamed to this computer (a Quest or Pico, Virtual Desktop, ALVR) gets Streaming "
+         "optimal when the game starts, and on Virtual Desktop's own runtime (VDXR) Depth for Virtual Desktop too. "
+         "Changing either of the two below turns this off, and your choice is kept. No effect on a wired headset. "
+             "Also in the game: F1 > VR.");
+    }
+    {
+        // the headset Detect Headset found, if it ran (the game decides at its start): the settings as they will be there
+        std::string name, runtime;
+        bool found;
+        {
+            std::lock_guard<std::mutex> lock(g_probe.mutex);
+            found = g_probe.done && g_probe.headset;
+            name = g_probe.headsetName, runtime = g_probe.runtime;
+        }
+        vr::StreamNamed n;
+        if (found && vr::kPcVrBuild) {
+            n.streamed = vr::detected_streamed(0, name, runtime, c.headsetOverride, c.headsetModel) == 1;
+            for (char& ch : runtime) ch = char(std::tolower((unsigned char)ch));
+            n.vdxr = runtime.find("virtualdesktop") != std::string::npos;
+        }
+        bool optimal = vr::streaming_optimal(c, n), depth = c.vdxrDepth || vr::vdxr_depth(c, n);
+        bool chosen = ImGui::Checkbox("Streaming optimal", &optimal);
+        ImGui::BeginDisabled(!optimal);
+        chosen |= ImGui::Checkbox("Depth for Virtual Desktop", &depth);
+        ImGui::EndDisabled();
+        if (chosen) vr::choose_streaming(c, optimal, depth);
+        if (vr::kPcVrBuild && c.streamingAuto && !found)
+            ImGui::TextDisabled("Automatic: a streamed headset gets them when the game starts (to choose, turn Automatic off).");
+    }
     help("With Streaming optimal, on Virtual Desktop's own runtime (VDXR): each eye's depth is sent, so Virtual "
          "Desktop's frame smoothing and reprojection follow head movement and depth when a frame is late or "
          "the network stalls. Not sent while text, menus, the GamePad screen or the item wheel show. "
-         "Applies at the next start." " Also in the game: F1 > VR.");
+         "Applies at the next start. Detect Headset turns it on for a streamed headset." " Also in the game: F1 > VR.");
     help("For headsets streamed over Wi-Fi or a cable (Virtual Desktop, Air Link, Steam Link, ALVR). At 72 or 80 Hz "
              "the game draws 72 or 80 fps, a frame on every refresh, instead of 60 (a frame missing every sixth refresh, "
              "which the stream shows as lag). At 90 and 120 Hz nothing changes (90 and 120 fps already fit). No effect on "
@@ -1935,6 +1964,7 @@ void tab_graphics() {
         c.refreshRate = d.refreshRate; c.renderScale = d.renderScale; c.fieldOfView = d.fieldOfView; c.autoFrameRate = d.autoFrameRate; c.frameRate = d.frameRate;
         c.streamingOptimal = d.streamingOptimal;
         c.vdxrDepth = d.vdxrDepth;
+        c.streamingAuto = d.streamingAuto;
         c.desktopGamePad = d.desktopGamePad;
     }
 }
@@ -2963,8 +2993,8 @@ int main(int argc, char** argv) {
                                    "defaults since then (fixes, new options) do not reach you, and the launcher may\n"
                                    "still start an older game program it remembers.\n\n"
                                    "Start fresh with this build's defaults? This clears settings.ini and\n"
-                                   "vr-launcher.ini (the remembered game program and game folder: choose the game\n"
-                                   "folder again after). They are not deleted: each is kept next to the new one as\n"
+                                   "vr-launcher.ini (the remembered game program). Your game folder stays set. The\n"
+                                   "files are not deleted: each is kept next to the new one as\n"
                                    "<name>.bak-<date>-<time>.");
             if (ImGui::Button("Start fresh (recommended)")) {
                 std::string backup;

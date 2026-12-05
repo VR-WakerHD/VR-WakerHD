@@ -11,4 +11,9 @@
 // functions offline with the build's symbol map (build/personal/<apk>.symbols.txt). WWHD_HOST_SAMPLER=0 turns it off.
 namespace pc_sampler {
 void add_current_thread(const char* tag);  // tag: "game", "render" (at most 4 threads)
+// (2026-12-03) another thread of the process by its id (the busiest ones that are not ours: fast_cores.h): its CPU-time
+// clock's timer signals that thread alone, so the frame threads do no work for it. At most 2; false when not taken
+bool add_thread(long tid, const char* tag);
+// a thread the sampler follows already
+bool sampled(long tid);
 }

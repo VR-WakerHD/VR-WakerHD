@@ -1,0 +1,2 @@
+# The actors' culling and the shadow cascades with the shadow map off (runtime/src/hooks_cull.cpp)
+02799920  # the shadow view's cascade test: the cascades holding an actor's box (fopAcM_cullingCheck's second chance)

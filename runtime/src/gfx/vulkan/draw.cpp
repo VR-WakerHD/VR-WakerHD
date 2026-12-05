@@ -2919,21 +2919,66 @@ uint64_t descriptor_hash(VkDescriptorSetLayout layout, const VkWriteDescriptorSe
   }
   return hash;
 }
+// (2026-12-02, a Quest 3S player's profile: SubmissionDescriptorCache::find 4 % of the render thread, in the
+// std::unordered_map's division by a prime and walk of its nodes; the per-submission cache's clear freed every node)
+// hash -> the newest entry with that hash: an open-addressed table, a power of two in size (a mask), linear probing;
+// cleared in constant time by moving its generation on (a slot of another generation is empty)
+class DescriptorHeads {
+ public:
+  static constexpr uint32_t kNone = UINT32_MAX;
+  uint32_t find(uint64_t hash) const {
+    if (slots_.empty()) return kNone;
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = mix(hash) & mask;; i = (i + 1) & mask) {
+      const Slot& s = slots_[i];
+      if (s.gen != gen_) return kNone;
+      if (s.hash == hash) return s.head;
+    }
+  }
+  // the head for hash set to head; returns the one it replaces (kNone: none)
+  uint32_t set(uint64_t hash, uint32_t head) {
+    if ((live_ + 1) * 4 > slots_.size() * 3) grow();
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = mix(hash) & mask;; i = (i + 1) & mask) {
+      Slot& s = slots_[i];
+      if (s.gen != gen_) { s = {hash, head, gen_}; ++live_; return kNone; }
+      if (s.hash == hash) { const uint32_t was = s.head; s.head = head; return was; }
+    }
+  }
+  void clear() {
+    live_ = 0;
+    if (++gen_ == 0) { std::fill(slots_.begin(), slots_.end(), Slot{}); gen_ = 1; }  // (wrapped: every slot empty again)
+  }
+ private:
+  struct Slot { uint64_t hash = 0; uint32_t head = 0, gen = 0; };
+  static size_t mix(uint64_t h) { h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; return size_t(h ^ (h >> 29)); }
+  void grow() {
+    std::vector<Slot> old = std::move(slots_);
+    const uint32_t oldGen = gen_;
+    slots_.assign(std::max<size_t>(64, old.size() * 2), Slot{});
+    gen_ = 1;
+    live_ = 0;
+    for (const Slot& s : old) if (s.gen == oldGen) set(s.hash, s.head);
+  }
+  std::vector<Slot> slots_;
+  uint32_t gen_ = 1;
+  size_t live_ = 0;
+};
 struct SubmissionDescriptorCache {
   struct Entry {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t count = 0, first = 0, next = UINT32_MAX;
   };
-  std::unordered_map<uint64_t, uint32_t> heads;
+  DescriptorHeads heads;
   std::vector<Entry> entries;
   std::vector<DescriptorIdentity> identities;
   void clear() { heads.clear(); entries.clear(); identities.clear(); }
   VkDescriptorSet find(uint64_t hash, VkDescriptorSetLayout layout,
                        const VkWriteDescriptorSet *writes, uint32_t count) const {
-    auto head = heads.find(hash);
-    if (head == heads.end()) return VK_NULL_HANDLE;
-    for (uint32_t i = head->second; i != UINT32_MAX; i = entries[i].next) {
+    const uint32_t head = heads.find(hash);
+    if (head == DescriptorHeads::kNone) return VK_NULL_HANDLE;
+    for (uint32_t i = head; i != UINT32_MAX; i = entries[i].next) {
       const auto &entry = entries[i];
       if (entry.layout == layout && entry.count == count &&
           identities_match(identities.data() + entry.first, writes, count))
@@ -2946,11 +2991,7 @@ struct SubmissionDescriptorCache {
     Entry entry{layout, set, count, uint32_t(identities.size()), UINT32_MAX};
     identities.resize(identities.size() + count);
     store_identities(identities.data() + entry.first, writes, count);
-    auto [head, inserted] = heads.emplace(hash, uint32_t(entries.size()));
-    if (!inserted) {
-      entry.next = head->second;
-      head->second = uint32_t(entries.size());
-    }
+    entry.next = heads.set(hash, uint32_t(entries.size()));  // (the previous head with this hash, or none)
     entries.push_back(entry);
   }
   // a set here names one of these buffers (sorted)
@@ -3834,6 +3875,22 @@ BatchDraw*& batch_draw() {
   static thread_local BatchDraw* batch = nullptr;
   return batch;
 }
+// (gfx/draw_batch.h Pieces) a piece-indexed run of weather or particle quads joined into one draw, drawn with its
+// shaders' piece variants (batch_glsl.h rewrite_pieces_*); set by draw_stereo around that one draw (this thread). Null
+// variants: the pixel shader reads none of the per-piece blocks, so the base shaders draw it as they are
+struct PiecesDraw {
+  const draw_batch::Pieces* run = nullptr;
+  vk::Shader* vsBase = nullptr;
+  vk::Shader* vsVariant = nullptr;
+  vk::Shader* psBase = nullptr;
+  vk::Shader* psVariant = nullptr;
+  const vk::batch::PieceVariant* vsLayout = nullptr;  // (the variants' layouts: a per-piece support block, bind_stage)
+  const vk::batch::PieceVariant* psLayout = nullptr;
+};
+PiecesDraw*& pieces_draw() {
+  static thread_local PiecesDraw* pieces = nullptr;
+  return pieces;
+}
 // (docs/VR_SCENE_THREADS.md, "S6: batched runs on the drawing threads", render thread) a held run draw_stereo offers
 // the scene's drawing threads: scene_thread::draw hands it over whole (t_sceneRunTaken), or nothing is drawn of it
 constinit thread_local const draw_batch::Batch* t_sceneRun = nullptr;
@@ -4309,7 +4366,45 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     }
   }
   rprof::mark(rprof::kTextures);
-  if (batchSupport) {
+  // (a piece-indexed run, PiecesDraw: the support block per piece when a per-piece block's entries are remapped into it)
+  const PiecesDraw* piecesRun = pieces_draw();
+  const vk::batch::PieceVariant* pieceLayout =
+      piecesRun ? (sh == piecesRun->vsVariant ? piecesRun->vsLayout : sh == piecesRun->psVariant ? piecesRun->psLayout : nullptr)
+                : nullptr;
+  if (pieceLayout && pieceLayout->support && m.uniformVarsBufferBindingPoint >= 0) {
+    // each piece: piece 0's bytes as packed from the registers (each per-piece block's registers point at its pieces,
+    // piece 0 first: gx2_core.cpp weather_flush), with its own values of the per-piece blocks' remapped entries, read
+    // from its place in the block's pieces (no camera projection among them: pieces_accept)
+    const draw_batch::Pieces& run = *piecesRun->run;
+    const uint32_t stride = uint32_t((std::max(sh->uniforms.offset_endOfBlock, 16) + 15) & ~15);
+    const uint32_t count = std::min(run.count, pieceLayout->supportPieces);
+    const int remapped = sh->uniforms.offset_remapped;
+    const uint32_t blockBase = sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    const uint32_t perPiece = sh->vertex ? run.vsBlocks : run.blocks;
+    PER_THREAD_STATIC(supportPieces, std::vector<uint8_t>);
+    supportPieces.assign(size_t(pieceLayout->supportPieces) * stride, 0);
+    for (uint32_t k = 0; k < count; ++k) {
+      uint8_t* out = supportPieces.data() + size_t(k) * stride;
+      std::memcpy(out, supportUniforms.data(), std::min<size_t>(stride, supportUniforms.size()));
+      for (const auto& group : sh->dec->list_remappedUniformEntries_bufferGroups) {
+        const uint32_t i = group.kcacheBankIdOffset / 4 / 7;
+        if (i >= 16 || !(perPiece >> i & 1)) continue;
+        const uint32_t ring = r[blockBase + i * 7];
+        const uint32_t pieceStride = sh->vertex ? run.vsStride[i] : run.stride[i];
+        if (!ring || !pieceStride) continue;
+        for (const auto& entry : group.entries) {
+          const int at = remapped + entry.mappedIndexOffset;
+          if (at < 0 || size_t(at) + 16 > stride || entry.indexOffset + 16 > pieceStride) continue;
+          std::memcpy(out + at, ppc_ptr(ring + k * pieceStride + entry.indexOffset), 16);
+        }
+      }
+    }
+    uniform(m.uniformVarsBufferBindingPoint, supportPieces.data(), supportPieces.size(), 16);
+    stereo::EyeRows rows = supportRows;
+    rows.repeat = pieceLayout->supportPieces;
+    rows.stride = stride;
+    eyeUniform(m.uniformVarsBufferBindingPoint, supportPieces.data(), supportPieces.size(), rows);
+  } else if (batchSupport) {
     // each piece: piece 0's final bytes, with its own values of the batched blocks' remapped entries, copied as
     // pack_uniforms_into copies them (eye-shifted for this eye). The rest is the same in every piece: registers and
     // textures (the vertex stage's changes in place that could differ are refused, batch_accept)
@@ -4966,7 +5061,7 @@ struct MultiviewDraw {
 // (kMvState is split by its causes, for the Quest's logs: docs/VR_ANDROID.md, "Multiview falls back")
 enum MultiviewWhy : int { kMvDrawn, kMvState, kMvStage, kMvEyeTextures, kMvTargets, kMvEyeTargets, kMvBuilding,
                           kMvFailed, kMvUpload, kMvNotDynamic, kMvNoBase, kMvCompiling, kMvPath, kMvAo, kMvAtlasDepth,
-                          kMvEye1Held,
+                          kMvEye1Held, kMvComputed,
 #ifdef WWHD_MOBILE_GPU_PATHS
                           kMvMixed, kMvSkipBuilding, kMvStateScene, kMvAtlasJoined,
 #endif
@@ -4976,6 +5071,7 @@ const char* const multiviewWhyNames[kMvCount] = {"drawn for both eyes", "not now
     "uniform copy elsewhere", "not now (uniform blocks over the device's dynamic limit)", "not now (no multiview base)",
     "not now (pipeline compiling)", "not now (eye, thread or held stream)", "not now (AO at full size)",
     "not now (light atlas depth)", "not now (eye 1 held its lookups)",
+    "per eye (a per-view uniform array read at a computed index, on this driver)",
 #ifdef WWHD_MOBILE_GPU_PATHS
     "not now (its targets were drawn one eye at a time recently: no mixed passes on a tiled GPU)",
     "left out while its two-eye pipeline is built (both eyes)",
@@ -5028,6 +5124,9 @@ uint64_t multiviewWhy[kMvCount] = {}, multiviewFlushes = 0, multiviewFeedbackCop
 // string and updated a map shared by the drawing threads for each, about 1-2 us a draw on a Quest, until 2026-11-07),
 // listed every 10 s (multiview_log, take_multiview_target_stats)
 thread_local uint8_t t_mvLastWhy = 255;  // (this thread's last multiview_draw refusal: what a per-eye draw held, below)
+// (2026-12-04) that refusal was its two-eye pipeline's own build under way (Pipeline::Building), not a stage's words
+// still missing (which may never come): the skip below then holds longer than 30 frames
+thread_local bool t_mvTwinBuilding = false;
 const char* const kMvMissWhat[7] = {"?", "colour, no eye 1 twin", "colour, one eye's image", "colour, layered",
                                     "depth, no eye 1 twin", "depth, one eye's image", "depth, layered"};
 const char* const kProgramKindNames[8] = {"other", "depth downsample", "occlusion (pixel)", "occlusion (vertex)",
@@ -5140,6 +5239,7 @@ struct PerView {
 };
 bool per_view_blocks(const vk::Shader* sh, const StageReplay& stage, PerView& out) {
   out.variant = {};
+  out.variant.index = vk::multiview::ViewIndex(R.multiviewViewIndex);
   out.variant.vertex = sh->vertex;
   out.count = 0;
   for (uint32_t k = 0; k < stage.uniformCount; ++k) {
@@ -5244,8 +5344,15 @@ bool multiview_draw(const uint32_t* r, vk::Shader* vs, vk::Shader* ps, Pipeline&
       }
     }
     std::shared_ptr<vk::multiview::Pipeline> twin;
-    if (!text) {  // (translated before multiview draws kept the text)
+    // (backend.cpp multiviewComputedPerEye) a per-view array read at a computed index: per eye on this driver, decided
+    // once for the twin's key
+    bool computed = false;
+    if (text && R.multiviewComputedPerEye)
+      for (int st = 0; st < 2 && !computed; ++st)
+        computed = stages[st].any() && vk::multiview::reads_at_computed_index(*made[st].glsl, made[st].variant);
+    if (!text || computed) {  // (translated before multiview draws kept the text)
       twin = std::make_shared<vk::multiview::Pipeline>();
+      twin->computedIndex = computed;
       twin->state = vk::multiview::Pipeline::Failed;
     } else {
       auto base = std::make_shared<vk::multiview::Base>(*p.mvBase);
@@ -5257,8 +5364,8 @@ bool multiview_draw(const uint32_t* r, vk::Shader* vs, vk::Shader* ps, Pipeline&
   }
   const auto& twin = found->second;
   const int state = twin->state.load(std::memory_order_acquire);
-  if (state == vk::multiview::Pipeline::Building) return no(kMvBuilding);
-  if (state != vk::multiview::Pipeline::Ready) return no(kMvFailed);
+  if (state == vk::multiview::Pipeline::Building) return t_mvTwinBuilding = true, no(kMvBuilding);
+  if (state != vk::multiview::Pipeline::Ready) return no(twin->computedIndex ? kMvComputed : kMvFailed);
 #ifdef WWHD_MOBILE_GPU_PATHS
   // (mixed passes) checked after the draw's own reasons, so a refusal here is for that reason alone: a draw that could
   // never be multiview (no twin, its blocks) is per eye on its own account and marks its images (below, in draw), which
@@ -5413,7 +5520,7 @@ bool multiview_draw(const uint32_t* r, vk::Shader* vs, vk::Shader* ps, Pipeline&
   ++multiviewWhy[kMvDrawn];
   return true;
 }
-namespace scene_thread { extern std::atomic<uint64_t> g_threadDrawNs, g_threadDraws; }  // (below: diagnostics)
+namespace scene_thread { extern std::atomic<uint64_t> g_threadDrawNs, g_threadDraws, g_threadDrawTotalNs; }  // (below: diagnostics)
 void log_render_kinds(double frames);  // (below, draw_stereo_one's: the render thread's own draws by kind)
 // (docs/VR_SCENE_THREADS.md, "S6: the tail on the render thread") the tail: the part ends where the second drawing
 // thread's span does, and the render thread draws the rest of the frame itself (no new part until the next).
@@ -5615,6 +5722,30 @@ void scene_split_frame_end() {
     // (stage S6: the second drawing thread's draws are counted by number only)
     const uint64_t frameDraws = switches::kSceneTwo ? g.drawIndex : total;
     g.threadOn = frameDraws >= (g.threadOn ? min * 9 / 10 : min);
+    // (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md) the split checked live: every 90 frames it ran, the scene thread's
+    // draw time against the part of it the render thread waited out at the joins. 70 % or more waited: it overlaps too
+    // little to pay for its costs (forwarding every register write, the locks, the parts' joins and starts), and the
+    // render thread draws the scene itself for 900 frames, then the split is tried again. The owner's PC logs at sea:
+    // 1.20-1.31 ms waited of 1.57-1.64 ms drawn (75-80 %); the Quest has it off for the same reason (6.00 of 6.68 ms,
+    // stereo_switches.h). WWHD_VK_SPLIT_LIVE_CHECK=0: as before. Log: "[vulkan scene thread] split ..."
+    {
+      static const bool liveCheck = [] { const char* e = std::getenv("WWHD_VK_SPLIT_LIVE_CHECK"); return !(e && *e == '0'); }();
+      static uint64_t offUntil = 0, checkFrames = 0, drawn0 = 0, waited0 = 0;
+      if (liveCheck) {
+        if (R.frame < offUntil) g.threadOn = false;
+        else if (g.threadOn && ++checkFrames >= 90) {
+          const uint64_t drawn = scene_thread::g_threadDrawTotalNs.load(std::memory_order_relaxed),
+                         waited = stereo_part_busy_during_join_total_ns();
+          const double d = double(drawn - drawn0), w = double(waited - waited0);
+          if (d > 90 * 0.3e6 && w >= 0.7 * d) {
+            offUntil = R.frame + 900;
+            LOG("[vulkan scene thread] split off for 900 frames: the render thread waited out %.0f%% of the scene thread's "
+                "%.2f ms a frame of draws at the joins (last 90 frames it ran)", 100.0 * w / d, d / 90 / 1e6);
+          }
+          checkFrames = 0, drawn0 = drawn, waited0 = waited;
+        }
+      }
+    }
     if (g.threadOn) ++g.threadFrames;
   }
   if (switches::kSceneFront) scene_thread::front_frame_end(g.drawIndex);  // (stage S7: next frame's split)
@@ -5759,6 +5890,7 @@ void scene_split_frame_end() {
 // (docs/VR_SCENE_THREADS.md, stages S3 and S4) the scene's parts on a draw thread of their own, beside the render thread
 namespace scene_thread {
 std::atomic<uint64_t> g_threadDrawNs{0}, g_threadDraws{0};  // (diagnostics) the thread's draws and their time
+std::atomic<uint64_t> g_threadDrawTotalNs{0};  // (never reset: the split's live check)
 namespace {
 // (experiment, WWHD_VK_SCENE_THREAD_SAME_L3=1) both threads kept on the logical processors that share the L3 cache of
 // the one the render thread runs on when the first part begins: the renderer's shared caches are then in one L3
@@ -5786,7 +5918,19 @@ const bool kSameL3 = switches::env_on("WWHD_VK_SCENE_THREAD_SAME_L3");
 constinit thread_local bool onSceneThreadTls = false;
 constinit thread_local bool onSceneBTls = false;  // (stage S6) the second drawing thread
 enum : uint32_t { kPass = DrawThread::kUser, kDraw, kEndEye1, kState, kClearColor, kClearDepth, kCopy, kScan,
-                  kEndA1, kEndB, kDoneB, kDrawRun, kHandsOn, kHandsOff, kAwaitHands };
+                  kEndA1, kEndB, kDoneB, kDrawRun, kHandsOn, kHandsOff, kAwaitHands, kDrawPieces };
+// (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md) a joined particle or weather run handed to the scene's drawing thread
+// whole: the run and the variants pieces_accept chose on the render thread, copied with the job (words)
+struct PiecesJob {
+  draw_batch::Pieces run;
+  vk::Shader* vsBase = nullptr;
+  vk::Shader* vsVariant = nullptr;
+  vk::Shader* psBase = nullptr;
+  vk::Shader* psVariant = nullptr;
+  const vk::batch::PieceVariant* vsLayout = nullptr;
+  const vk::batch::PieceVariant* psLayout = nullptr;
+};
+constexpr uint32_t kPiecesJobWords = uint32_t((sizeof(PiecesJob) + 3) / 4);
 // (2026-11-25, a Quest 3S log: the second drawing thread drew 0 to 60 draws a frame of 900 to 1,300 in the main run,
 // 0 to 0.46 spans a frame, while the scene's thread drew 533 at 22 us and the render thread waited 12.5 ms at the join:
 // in first person Link's lists come early in the main pass, and any of his brackets in the part kept the second thread
@@ -5942,6 +6086,16 @@ private:
         ~Sampled() { if (on) rprof::end_thread_draw(); }
       } sampled{rprof::enabled() ? (++phaseCounter_ & 15) == 0 : rprof::light() && (++phaseCounter_ & 255) == 0};
       if (sampled.on) rprof::begin_thread_draw();
+      draw_one(j);
+      break;
+    }
+    case kDrawPieces: {  // (a joined particle or weather run: drawn here with the render thread's chosen variants)
+      t_drawIndex = j.a[6];
+      PiecesJob pj;
+      std::memcpy(&pj, words, sizeof pj);
+      PiecesDraw pd{&pj.run, pj.vsBase, pj.vsVariant, pj.psBase, pj.psVariant, pj.vsLayout, pj.psLayout};
+      struct Clear { ~Clear() { pieces_draw() = nullptr; } } clear;
+      pieces_draw() = &pd;
       draw_one(j);
       break;
     }
@@ -6110,8 +6264,10 @@ private:
     struct Timed {
       std::chrono::steady_clock::time_point t0;
       ~Timed() {
-        g_threadDrawNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+        const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        g_threadDrawNs.fetch_add(ns, std::memory_order_relaxed);
+        g_threadDrawTotalNs.fetch_add(ns, std::memory_order_relaxed);
         g_threadDraws.fetch_add(1, std::memory_order_relaxed);
       }
     } timed{t0};
@@ -6266,6 +6422,8 @@ stereo::LayoutState g_handed;
 bool g_handedClip = false;
 // (stage S6, render thread) the second drawing thread's span: the main geometry run's later half, last frame's
 bool g_bActive = false, g_bUsed = false;
+bool g_partSynced = false;
+std::atomic<uint64_t> g_piecesHanded{0};  // (log_b) joined particle runs drawn on the scene's thread  // (render thread) A's machine was the render thread's copy at its last part's end
 bool g_handsInPart = false;  // (docs/VR_HANDS_LAYER_PLAN.md) Link's brackets handed in this part (since 2026-11-25 the second thread starts after them: kAwaitHands)
 uint32_t g_runFirst = 0, g_runEnd = 0;
 // (docs/VR_SCENE_THREADS.md, "S6: the split balanced") where in the run the second drawing thread's span starts, as a
@@ -6279,11 +6437,21 @@ const bool kBStartFixed = [] {
   return e != nullptr;
 }();
 constexpr uint32_t kMinBDraws = 64;  // (a shorter span is not worth the switch)
+// (2026-12-04) a span the part's end cut before kMinBDraws draws: no other span that frame. The owner's PC logs in a
+// particle-heavy scene: each joined particle run (drawn on the render thread, never handed over) ends the part, and
+// g_bUsed is cleared at each part's end (finish), so every part after the run's middle opened a span of its own: 53-71
+// spans a frame of 2-3 draws each (106-160 draws), the render thread waiting 4.0-5.0 ms a frame at their joins and
+// copying the whole register file at each end, 15.7-18.6 ms a pass against 10-11, 50-64 fps. The design's one span a
+// frame, the run's later half, is kept; WWHD_VK_SPAN_CUT_STOP=0: as before
+uint32_t g_spanDraws = 0;           // (render thread) draws handed to the second drawing thread in the open span
+uint64_t g_spanStopFrame = ~0ull;   // the frame no other span opens in
+std::atomic<uint64_t> g_spansCut{0};  // (log_b) spans cut short, so no other that frame
 void switch_to_b() {
   auto& a = worker();
   auto& b = worker_b();
   a.hand();  // (A1: every job so far)
   draw_threads::stop_forwarding(&a);
+  gx2::span_tracking_begin();  // (the blocks written while A is not forwarded: A loads only those at switch_back)
   {
     std::lock_guard<std::mutex> lock(g_split.mutex);
     g_split.a1Done = false;
@@ -6305,6 +6473,7 @@ void switch_to_b() {
   pass.a[2] = g_handedClip;
   b.add(pass);
   g_bActive = g_bUsed = true;
+  g_spanDraws = 0;
   g_split.spans.fetch_add(1, std::memory_order_relaxed);
 }
 void switch_back() {
@@ -6315,7 +6484,23 @@ void switch_back() {
   b.add(DrawThread::Job{kEndB});
   b.finish_async(DrawThread::Job{kDoneB});
   a.add(DrawThread::Job{kEndA1});  // (A1's end; then A waits for B, and B's commands follow)
-  a.load_regs(gx2::render_regs());  // (A2 from the registers as they are now)
+  // A2 from the registers as they are now: only the blocks written during the span (gx2::span_blocks), else the whole
+  // file. (2026-12-04, the owner's PC log in a particle-heavy scene: 67 spans a frame, each a 256 KiB whole-file load
+  // copied on the render thread and again on A, the render thread 14.6 % in memcpy, 15.7 ms a pass, 57-64 fps.) Exact:
+  // a register A missed was written during the span, and every such write marks its block (gx2 touch_regs); a context
+  // load or a save state's load during it loads the whole file.
+  // OFF by default since 2026-12-04 22:2x: WWHD_VK_REG_BLOCKS_VERIFY=1 in the owner's run found A's registers wrong after
+  // the block loads in every window (1 to 450 registers per 10 s; the context loads' block loads alone had 0): some
+  // write during a span is not marked, A drew with stale registers, and the owner saw everything ghost from this build on.
+  // With the cut-short spans stopped (g_spanStopFrame) whole-file loads are 0.00 a frame there anyway. WWHD_VK_SPAN_BLOCKS=1
+  // turns the block load on (for finding the unmarked write; not for play)
+  static const bool spanBlocksOn = [] { const char* e = std::getenv("WWHD_VK_SPAN_BLOCKS"); return e && *e == '1'; }();
+  const uint32_t* spanBlocks = nullptr;
+  uint32_t spanCount = 0, spanBlockWords = 0;
+  if (gx2::span_blocks(spanBlocks, spanCount, spanBlockWords) && spanBlocksOn)
+    a.load_blocks(gx2::render_regs(), spanBlocks, spanCount, spanBlockWords);
+  else
+    a.load_regs(gx2::render_regs());
   a.note_full_state_change();
   draw_threads::forward_to(&a);
   a.hand();
@@ -6427,7 +6612,7 @@ void hands_span_end() {
 bool hands_span_draw(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, uint32_t baseVertex,
                      uint32_t instances) {
   using namespace hands_span;
-  if (!g_spanOpen) return false;
+  if (!g_spanOpen || pieces_draw()) return false;  // (a piece-indexed run: drawn here, PiecesDraw)
   DrawThread::Job j{kDraw};
   j.a[0] = prim; j.a[1] = count; j.a[2] = indexType; j.a[3] = indexAddr; j.a[4] = baseVertex; j.a[5] = instances;
   j.a[6] = t_drawIndex;
@@ -6694,8 +6879,10 @@ void log_b(double frames, double runDraws) {
       draws / frames, runDraws, double(g_bStart) * 100.0, kBStartFixed ? ", fixed" : "", bWait / 1e6 / frames,
       inPlace / frames, undone / frames, aWait / 1e6 / frames, conflicts / frames);
   LOG("[vulkan scene thread] second drawing thread's waits for A1 per frame, before: a layout %.2f, an upload %.2f, an "
-      "image destroyed %.2f, other %.2f; %.1f textures made ready at the parts' starts", layouts / frames,
-      uploads / frames, images / frames, others / frames, prepared / frames);
+      "image destroyed %.2f, other %.2f; %.1f textures made ready at the parts' starts; %.2f spans cut short by a "
+      "part's end (no other that frame); %.1f joined particle runs drawn on the scene's thread", layouts / frames,
+      uploads / frames, images / frames, others / frames, prepared / frames, take(g_spansCut) / frames,
+      take(g_piecesHanded) / frames);
   {
     const double awaits = take(g_handsAwaits), awaitNs = take(g_handsAwaitNs), timeouts = take(g_handsAwaitTimeouts);
     if (awaits)
@@ -6720,6 +6907,19 @@ void begin(DeferredCommands* stream, DeferredCommands* eye1Stream) {
 #endif
   // (S6 tuning) the second drawing thread's textures of last time, ready before the part (its eye 0 pass ends first)
   if (switches::kSceneTwo && !g_split.off.load(std::memory_order_relaxed)) prepare_b_textures();
+  // (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md) A's machine was the render thread's copy when its last part ended
+  // (forwarded until then): only the blocks written since are loaded, not the whole 256 KiB file. A perf profile at sea:
+  // DrawThread::begin's whole-file copy 10 % of the render thread, 32-77 parts a frame (each joined particle run ends
+  // one). A context load or a save state's load since: the whole file. WWHD_VK_PART_BLOCKS=0: the whole file always;
+  // WWHD_VK_PART_BLOCKS_VERIFY=1: each such load compared with the whole file (logged; the whole file after a difference)
+  static const bool partBlocksOn = [] { const char* e = std::getenv("WWHD_VK_PART_BLOCKS"); return !(e && *e == '0'); }();
+  {
+    const uint32_t* blocks = nullptr;
+    uint32_t count = 0, blockWords = 0;
+    if (g_partSynced && gx2::span_blocks(blocks, count, blockWords) && partBlocksOn && blockWords == 256)
+      w.next_begin_blocks(blocks, count);
+    g_partSynced = false;
+  }
   w.pass = pass_state();
   w.eye1Stream = eye1Stream;
   // (stage S6) the layout state as it is now, before any is handed over (the second drawing thread's copy follows it)
@@ -6746,15 +6946,43 @@ bool draw(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
       }
     }
     // (2026-11-25) and not before where Link's last bracket ended last frame: a bracket after B's start ends its span
-    if (!g_bActive && !g_bUsed && !hands_layer::dispatch_inside() &&
+    static const bool cutStop = [] { const char* e = std::getenv("WWHD_VK_SPAN_CUT_STOP"); return !(e && *e == '0'); }();
+    if (!g_bActive && !g_bUsed && !hands_layer::dispatch_inside() && !(cutStop && R.frame == g_spanStopFrame) &&
         !g_split.off.load(std::memory_order_relaxed) && g_runEnd >= g_runFirst + 2 * kMinBDraws &&
         t_drawIndex >= g_runFirst + uint32_t(g_bStart * float(g_runEnd - g_runFirst)) && t_drawIndex >= g_handsEndLast &&
         t_drawIndex + kMinBDraws <= g_runEnd)
       switch_to_b();
   }
-  // (a chunk of a held run drawn here, draw_stereo's: never handed over without its run)
+  // (a chunk of a held run drawn here, draw_stereo's: never handed over without its run; nor a piece-indexed run, whose
+  // variants are this thread's: PiecesDraw)
+  // (2026-12-04, docs/VR_SEA_FULL_FIDELITY_PLAN.md) a joined particle or weather run (PiecesDraw, accepted on this thread
+  // by draw_stereo) handed to the scene's drawing thread whole, the run and its variants copied with the job, instead of
+  // ending the part: a perf profile at sea had the runs' draws 35 % of the render thread and each run ending a part
+  // (28-82 parts a frame, each a join and a new part's start). Not into the second drawing thread's span (its draws are
+  // undoable, draw_b). The run's vertices and blocks are in gx2's rings, which wrap only after many frames' runs; their
+  // register writes reach the thread in order (forwarded). WWHD_VK_PIECES_ON_THREAD=0: drawn here as before
+  if (PiecesDraw* pd = pieces_draw()) {
+    static const bool onThread = [] { const char* e = std::getenv("WWHD_VK_PIECES_ON_THREAD"); return !(e && *e == '0'); }();
+    if (!onThread || g_bActive || batch_draw()) return false;
+    PiecesJob pj;
+    pj.run = *pd->run;
+    pj.vsBase = pd->vsBase, pj.vsVariant = pd->vsVariant, pj.psBase = pd->psBase, pj.psVariant = pd->psVariant;
+    pj.vsLayout = pd->vsLayout, pj.psLayout = pd->psLayout;
+    uint32_t words[kPiecesJobWords] = {};
+    std::memcpy(words, &pj, sizeof pj);
+    DrawThread::Job j{kDrawPieces};
+    j.a[0] = prim; j.a[1] = count; j.a[2] = indexType; j.a[3] = indexAddr; j.a[4] = baseVertex; j.a[5] = instances;
+    j.a[6] = t_drawIndex;
+    auto& w = worker();
+    w.add(j, words, kPiecesJobWords);
+    g_piecesHanded.fetch_add(1, std::memory_order_relaxed);
+    g_partOverlapping = true;
+    w.hand();
+    return true;
+  }
   if (batch_draw()) return false;
   auto& w = g_bActive ? worker_b() : worker();
+  if (g_bActive) ++g_spanDraws;
   DrawThread::Job j{t_sceneRun ? kDrawRun : kDraw};
   j.a[0] = prim; j.a[1] = count; j.a[2] = indexType; j.a[3] = indexAddr; j.a[4] = baseVertex; j.a[5] = instances;
   j.a[6] = t_drawIndex;
@@ -6838,9 +7066,17 @@ void finish() {
   if (!g_running) return;
   struct End { ~End() { g_running = false; } } end;
   g_handsInPart = false;
+  if (g_bActive && g_spanDraws < kMinBDraws) {  // (the part's end cut the span short: no other this frame)
+    g_spanStopFrame = R.frame;
+    g_spansCut.fetch_add(1, std::memory_order_relaxed);
+  }
   switch_back();  // (stage S6: A1 ends, A waits for the second drawing thread, its commands follow)
   worker().add(DrawThread::Job{kEndEye1});
   worker().finish();
+  // (A forwarded until here, its machine now the render thread's registers: the blocks written from here to the next
+  // part's begin are marked, gx2 touch_regs)
+  gx2::span_tracking_begin();
+  g_partSynced = true;
   if (g_bUsed) {
     g_bUsed = false;
     worker_b().complete();  // (done before A was: A waited for it)
@@ -6973,7 +7209,7 @@ bool front_overlapping() { return g_front.overlap; }
 bool front_draw(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
                 uint32_t baseVertex, uint32_t instances) {
   auto& f = g_front;
-  if (draw_threads::on_draw_thread()) return false;
+  if (draw_threads::on_draw_thread() || pieces_draw()) return false;  // (a piece-indexed run: drawn here, PiecesDraw)
   // next frame's split: the frame's longest stretch of draws into the same targets (front_frame_end)
   if (const uint64_t key = front_targets_key(r); key != f.stretchKey) {
     if (t_drawIndex - f.stretchFirst > f.bestEnd - f.bestFirst) f.bestFirst = f.stretchFirst, f.bestEnd = t_drawIndex;
@@ -7253,6 +7489,207 @@ void batch_log() {
   g_batchPieces = 0;
   g_batchDraws = 0;
 }
+// ---- piece-indexed runs (gfx/draw_batch.h Pieces, PiecesDraw above): the vertex and pixel shaders' piece variants,
+// compiled together on a thread of their own the first time a run of theirs is wanted (until then, or if they fail,
+// gx2 draws the run's quads one by one, as before). WWHD_VK_PIECE_RUNS=0 turns them off
+bool piece_runs_on() {
+  static const bool on = [] { const char* e = std::getenv("WWHD_VK_PIECE_RUNS"); return !(e && !std::strcmp(e, "0")); }();
+  return on;
+}
+struct PieceVariants {
+  std::atomic<int> state{0};  // 0 being made, 1 ready, 2 failed
+  const vk::Shader* vsBase = nullptr;
+  const vk::Shader* psBase = nullptr;
+  const LatteDecompilerShader* vsDec = nullptr;
+  const LatteDecompilerShader* psDec = nullptr;
+  std::unique_ptr<vk::Shader> vs, ps;
+  vk::batch::PieceVariant vsLayout, psLayout;
+};
+std::map<std::array<uint64_t, 4>, std::shared_ptr<PieceVariants>> g_pieceVariants;  // (render thread)
+std::atomic<uint64_t> g_pieceVariantsFailed{0};
+std::unique_ptr<vk::Shader> piece_shader(const vk::Shader* base, uint64_t salt) {
+  auto sh = std::make_unique<vk::Shader>();
+  sh->key = base->key ^ salt;
+  sh->pipelineId = base->pipelineId ^ salt;
+  sh->kind = base->kind;
+  sh->vertex = base->vertex;
+  sh->gatherUnits = base->gatherUnits;
+  sh->dec = base->dec;
+  sh->mapping = base->mapping;
+  sh->descriptorRanks = base->descriptorRanks;
+  sh->uniforms = base->uniforms;
+  return sh;
+}
+// layout / vsLayout: the per-piece blocks each shader reads (blocks), their strides and the run's capacity
+PieceVariants* piece_variants(vk::Shader* vs, vk::Shader* ps, uint32_t verticesPerPiece, const vk::batch::PieceVariant& layout,
+                              const vk::batch::PieceVariant& vsLayout) {
+  uint64_t strides = 1469598103934665603ull;
+  for (uint32_t i = 0; i < 16; ++i) strides = (strides ^ layout.vec4s[i]) * 1099511628211ull;
+  for (uint32_t i = 0; i < 16; ++i) strides = (strides ^ vsLayout.vec4s[i]) * 1099511628211ull;
+  strides = (strides ^ vsLayout.blocks) * 1099511628211ull;
+  strides = (strides ^ (uint64_t(layout.support) << 40 | uint64_t(layout.supportPieces) << 20 | uint64_t(vsLayout.support) << 41 |
+                        vsLayout.supportPieces)) * 1099511628211ull;
+  const std::array<uint64_t, 4> key{vs->key, ps->key, uint64_t(verticesPerPiece) | uint64_t(layout.blocks) << 32,
+                                    strides ^ uint64_t(layout.capacity | vsLayout.capacity) << 48};
+  auto& slot = g_pieceVariants[key];
+  // (a shader cache cleared since: made from another translation; the old ones kept, unused)
+  if (slot && (slot->vsBase != vs || slot->psBase != ps || slot->vsDec != vs->dec || slot->psDec != ps->dec)) slot.reset();
+  if (slot) return slot.get();
+  slot = std::make_shared<PieceVariants>();
+  slot->vsBase = vs, slot->psBase = ps, slot->vsDec = vs->dec, slot->psDec = ps->dec;
+  const uint64_t salt = 0x9A1EC3D500000000ull ^ (0x9E3779B97F4A7C15ull * (key[2] ^ key[3] ^ (key[1] << 1)));
+  slot->vs = piece_shader(vs, salt);
+  slot->ps = piece_shader(ps, salt);
+  slot->vsLayout = vsLayout;
+  slot->psLayout = layout;
+  std::thread([v = slot, vsText = vs->retainedSource, psText = ps->retainedSource, verticesPerPiece, layout, vsLayout,
+               maxOut = R.properties.limits.maxVertexOutputComponents,
+               maxIn = R.properties.limits.maxFragmentInputComponents] {
+    host::set_thread_name("Vulkan variant");
+    std::string vsGlsl, psGlsl, why;
+    bool ok = false;
+    try {
+      vk::batch::PieceVariant l = layout, lv = vsLayout;
+      const uint32_t location = vk::batch::piece_location(*vsText, *psText);
+      const bool pixel = l.blocks || l.support;
+      if (pixel && ((location + 1) * 4 > maxOut || (location + 1) * 4 > maxIn)) why = "no varying location left for the piece";
+      else ok = vk::batch::rewrite_pieces_vertex(*vsText, verticesPerPiece, lv, pixel, location, vsGlsl, &why) &&
+                vk::batch::rewrite_pieces_pixel(*psText, l, location, psGlsl, &why);
+      if (ok) {
+        auto cv = vk::compile_shader(vsGlsl, vk::ShaderStage::Vertex, ~uint64_t{0}, 0, {}, false);
+        auto cp = cv.words.empty() ? decltype(cv){} : vk::compile_shader(psGlsl, vk::ShaderStage::Fragment, ~uint64_t{0}, 0, {}, false);
+        ok = !cv.words.empty() && !cp.words.empty();
+        if (ok) {
+          v->vs->spirvWords = std::make_shared<const std::vector<uint32_t>>(std::move(cv.words));
+          v->vs->retainedSource = std::make_shared<const std::string>(std::move(vsGlsl));
+          v->ps->spirvWords = std::make_shared<const std::vector<uint32_t>>(std::move(cp.words));
+          v->ps->retainedSource = std::make_shared<const std::string>(std::move(psGlsl));
+        } else why = !cv.error.empty() ? cv.error : !cp.error.empty() ? cp.error : "an empty compile";
+      }
+    } catch (const std::exception& e) {
+      ok = false;
+      why = e.what();
+    }
+    if (!ok && g_pieceVariantsFailed.fetch_add(1) < 5)
+      LOG("[vulkan pieces] a weather or particle run's shader variants failed (its quads drawn one by one): %s", why.c_str());
+    v->state.store(ok ? 1 : 2, std::memory_order_release);
+  }).detach();
+  return slot.get();
+}
+// (2026-12-03, the owner's log: every run with per-quad blocks drawn quad by quad, no reason logged) why runs were not
+// drawn as one: counted (one addition each), logged every 600 frames from draw_stereo
+enum PieceWhy { kPieceDrawn, kPieceOff, kPieceThread, kPieceAtlas, kPieceEyeThread, kPieceUi, kPieceHands, kPieceShape,
+                kPieceFetch, kPieceShader, kPieceStride, kPieceRemapped, kPieceProjection, kPieceNoSource, kPieceMaking,
+                kPieceFailed, kPieceFront, kPieceWhys };
+std::atomic<uint64_t> g_pieceWhy[kPieceWhys]{};
+void pieces_log() {
+  static uint64_t frame0 = 0;
+  if (R.frame < frame0 + 600) return;
+  const double f = frame0 ? double(R.frame - frame0) : 600.0;
+  frame0 = R.frame;
+  static const char* const names[kPieceWhys] = {"drawn as one", "off", "a drawing thread", "the sun atlas",
+      "eye 1's thread", "the game's UI image", "Link's hands span", "its shape (count, capacity)", "no fetch shader",
+      "a shader not ready", "a block's stride", "a block remapped into the support block",
+      "a vertex block with a camera projection", "no shader text kept", "variants being made", "variants failed",
+      "the second drawing thread's span"};
+  std::string line;
+  for (int i = 0; i < kPieceWhys; ++i) {
+    const uint64_t n = g_pieceWhy[i].exchange(0, std::memory_order_relaxed);
+    if (!n && i) continue;
+    char b[96];
+    std::snprintf(b, sizeof b, "%s%s %.1f", line.empty() ? "" : ", ", names[i], double(n) / f);
+    line += b;
+  }
+  LOG("[vulkan pieces] runs of weather or particle quads with per-quad blocks, per frame: %s", line.c_str());
+}
+// may this piece-indexed run be drawn as one draw here (render thread, its registers r)? out: its variants
+bool pieces_accept(const uint32_t* r, const draw_batch::Pieces& run, PiecesDraw& out) {
+  auto no = [](PieceWhy w) { g_pieceWhy[w].fetch_add(1, std::memory_order_relaxed); return false; };
+  if (!piece_runs_on() || !R.device) return no(kPieceOff);
+  if (draw_threads::on_draw_thread()) return no(kPieceThread);
+  if (sun_atlas_target(r)) return no(kPieceAtlas);
+  if (eye_thread::enabled()) return no(kPieceEyeThread);
+  if (ui_layer::candidate()) return no(kPieceUi);
+  if (hands_layer::dispatch_inside()) return no(kPieceHands);
+  if (run.count < 2 || !run.verticesPerPiece || run.count > run.capacity) return no(kPieceShape);
+  uint64_t fsKey = 0;
+  LatteFetchShader* fs = vk::get_fetch_shader(r, &fsKey, R.frame);
+  if (!fs) return no(kPieceFetch);
+  vk::Shader* vs = vk::translate(r, true, fs, fsKey, R.frame, gx2::shader_state_gen());
+  vk::Shader* ps = vs && vs->ready() ? vk::translate(r, false, fs, fsKey, R.frame, gx2::shader_state_gen(), vs) : nullptr;
+  if (!vs || !vs->ready() || !ps || !ps->ready()) return no(kPieceShader);
+  // the per-piece blocks the pixel shader reads as blocks; one remapped into its support block can't be per piece
+  vk::batch::PieceVariant layout;
+  for (uint32_t i = 0; i < 16; ++i)
+    if ((run.blocks >> i & 1) && ps->mapping.uniformBuffersBindingPoint[i] >= 0) {
+      if (!run.stride[i] || run.stride[i] % 16) return no(kPieceStride);
+      layout.blocks |= 1u << i;
+      layout.vec4s[i] = run.stride[i] / 16;
+    }
+  // (2026-12-03, a Quest 3S player's log: every run refused here, "a block remapped into the support block": the
+  // translator reads those quads' blocks through the support block there) a per-piece block remapped into the support
+  // block makes the support block per piece too: each piece's own copy, its entries from that piece's block (bind_stage)
+  const uint32_t psSupportBytes = uint32_t((std::max(ps->uniforms.offset_endOfBlock, 16) + 15) & ~15);
+  const uint32_t vsSupportBytes = uint32_t((std::max(vs->uniforms.offset_endOfBlock, 16) + 15) & ~15);
+  if (ps->uniforms.offset_remapped >= 0 && ps->mapping.uniformVarsBufferBindingPoint >= 0)
+    for (const auto& group : ps->dec->list_remappedUniformEntries_bufferGroups) {
+      const uint32_t i = group.kcacheBankIdOffset / 4 / 7;
+      if (i < 16 && (run.blocks >> i & 1)) {
+        if (!run.stride[i]) return no(kPieceStride);
+        layout.support = true;
+      }
+    }
+  // the vertex shader's per-piece blocks likewise; never one holding a camera projection (each eye's own copy of it,
+  // bind_stage: a block of pieces is not projected piece by piece)
+  vk::batch::PieceVariant vsLayout;
+  for (uint32_t i = 0; i < 16; ++i)
+    if ((run.vsBlocks >> i & 1) && vs->mapping.uniformBuffersBindingPoint[i] >= 0) {
+      if (!run.vsStride[i] || run.vsStride[i] % 16) return no(kPieceStride);
+      vsLayout.blocks |= 1u << i;
+      vsLayout.vec4s[i] = run.vsStride[i] / 16;
+      const uint32_t size = std::min<uint32_t>(r[mmSQ_VTX_UNIFORM_BLOCK_START + i * 7 + 1] + 1, 0x10000);
+      const uint32_t addr = r[mmSQ_VTX_UNIFORM_BLOCK_START + i * 7];
+      if (!addr || stereo::has_camera_projection(static_cast<const unsigned char*>(mem::ptr(addr)), size))
+        return no(kPieceProjection);
+    }
+  if (vs->uniforms.offset_remapped >= 0 && vs->mapping.uniformVarsBufferBindingPoint >= 0)
+    for (const auto& group : vs->dec->list_remappedUniformEntries_bufferGroups) {
+      const uint32_t i = group.kcacheBankIdOffset / 4 / 7;
+      if (i < 16 && (run.vsBlocks >> i & 1)) {
+        if (!run.vsStride[i]) return no(kPieceStride);
+        // (never a camera projection in a per-piece block: each eye's copy is projected whole)
+        const uint32_t addr = r[mmSQ_VTX_UNIFORM_BLOCK_START + i * 7];
+        const uint32_t size = std::min<uint32_t>(r[mmSQ_VTX_UNIFORM_BLOCK_START + i * 7 + 1] + 1, 0x10000);
+        if (!addr || stereo::has_camera_projection(static_cast<const unsigned char*>(mem::ptr(addr)), size))
+          return no(kPieceProjection);
+        vsLayout.support = true;
+      }
+    }
+  // the support block's pieces: as many as the device's uniform range holds (each run within them)
+  const uint32_t maxRange = std::min<uint32_t>(R.properties.limits.maxUniformBufferRange, 65536);
+  if (layout.support) {
+    layout.supportPieces = std::min<uint32_t>(run.capacity, maxRange / psSupportBytes);
+    if (layout.supportPieces < run.count) return no(kPieceShape);
+  }
+  if (vsLayout.support) {
+    vsLayout.supportPieces = std::min<uint32_t>(run.capacity, maxRange / vsSupportBytes);
+    if (vsLayout.supportPieces < run.count) return no(kPieceShape);
+  }
+  out = {&run, vs, nullptr, ps, nullptr, nullptr, nullptr};
+  if (!layout.blocks && !vsLayout.blocks && !layout.support && !vsLayout.support) return true;  // (they read none of them: the base shaders draw it as it is)
+  if (!vs->retainedSource || !ps->retainedSource) return no(kPieceNoSource);
+  layout.capacity = run.capacity;
+  vsLayout.capacity = run.capacity;
+  PieceVariants* v = piece_variants(vs, ps, run.verticesPerPiece, layout, vsLayout);
+  const int state = v->state.load(std::memory_order_acquire);
+  if (state == 0) return no(kPieceMaking);
+  if (state != 1) return no(kPieceFailed);
+  out.vsVariant = v->vs.get();
+  out.psVariant = v->ps.get();
+  out.vsLayout = &v->vsLayout;
+  out.psLayout = &v->psLayout;
+  return true;
+}
 }  // namespace
 static void draw_stereo_one(const uint32_t *r,uint32_t prim,uint32_t count,uint32_t indexType,
                             uint32_t indexAddr,uint32_t baseVertex,uint32_t instances);
@@ -7350,6 +7787,21 @@ void draw_stereo(const uint32_t *r,uint32_t prim,uint32_t count,uint32_t indexTy
   } motionNote{motionStats && !draw_threads::on_draw_thread(), r, prim, count, indexType, indexAddr, baseVertex,
                instances, run};
   hands_layer::before_dispatch(r);  // (docs/VR_HANDS_LAYER_PLAN.md: the eye's depth with or without Link, native_depth)
+  // a piece-indexed run of weather or particle quads (gfx/draw_batch.h Pieces): one draw with its shaders' piece
+  // variants here, or (not taken: consumed() stays false) nothing drawn, and gx2 draws its quads one by one. Not while
+  // the second drawing thread's front span runs (gx2 hands it the quads, as a held run's pieces)
+  if (const draw_batch::Pieces* pr = draw_batch::pieces()) [[unlikely]] {
+    pieces_log();
+    if (switches::kSceneFront && scene_thread::front_span()) { ++g_pieceWhy[kPieceFront]; return; }
+    PiecesDraw pd;
+    if (!pieces_accept(r, *pr, pd)) return;
+    ++g_pieceWhy[kPieceDrawn];
+    draw_batch::consumed() = true;
+    struct Clear { ~Clear() { pieces_draw() = nullptr; } } clear;
+    pieces_draw() = &pd;
+    draw_stereo_one(r,prim,count,indexType,indexAddr,baseVertex,instances);
+    return;
+  }
   if (!run) [[likely]] {
     draw_stereo_one(r,prim,count,indexType,indexAddr,baseVertex,instances);
     return;
@@ -8132,9 +8584,10 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
   // (the game's UI into its own image, ui_layer: its targets and blend are not the registers' alone, so neither continued
   // from a draw before it nor continued by one after)
   const bool uiDraw = ui_layer::candidate() || hands_layer::candidate() || hands_layer::g_inShadowPass;
-  const bool fastPathDraw = fastPath.on && !aoPrivateReplay() && !replay && !batch && !uiDraw &&
+  PiecesDraw* const piecesRun = pieces_draw();  // (a piece-indexed run: its variants, below; continues nothing either)
+  const bool fastPathDraw = fastPath.on && !aoPrivateReplay() && !replay && !batch && !piecesRun && !uiDraw &&
                             !(backdropOn && gamepad_backdrop_replaying());
-  if (replay || batch || uiDraw) {
+  if (replay || batch || piecesRun || uiDraw) {
     continued.valid = false;
     continued.invalidReason = kNoState;
     recentEyes()[stereoEye() & 1] = {};
@@ -8252,6 +8705,10 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
                            vs && vs->ready() ? vs : nullptr);
   }
   if (batch && vs == batch->base) vs = batch->variant;  // (a batched run: its vertex shader's variant)
+  if (piecesRun) [[unlikely]] {  // (a piece-indexed run: its shaders' piece variants, PiecesDraw)
+    if (piecesRun->vsVariant && vs == piecesRun->vsBase) vs = piecesRun->vsVariant;
+    if (piecesRun->psVariant && ps == piecesRun->psBase) ps = piecesRun->psVariant;
+  }
   rprof::mark(rprof::kShader);
   if (shadersOut && vs && vs->ready() && ps && ps->ready()) {
     shadersOut->fs = fs;
@@ -8711,6 +9168,7 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
   if (mvTried) {
 #ifdef WWHD_MOBILE_GPU_PATHS
     t_mvLastWhy = uint8_t(kMvDrawn);  // (no stale reason: kMvSkipBuilding below reads this draw's)
+    t_mvTwinBuilding = false;
 #endif
     multiview_draw(r, vs, ps, p, targets, vres, pres, sunShadow, *shadersOut, mv);
   }
@@ -8741,7 +9199,13 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
       const uint64_t prev = last.load(std::memory_order_relaxed);
       if (!prev || R.frame > prev + 2) first.store(R.frame, std::memory_order_relaxed);
       last.store(R.frame, std::memory_order_relaxed);
-      capped = R.frame > first.load(std::memory_order_relaxed) + 30;
+      // (2026-12-04, a Quest 3S player's log: 107-138 draws a frame per eye in two windows, the scene's depth "held by a
+      // other draw (pipeline building)", 33 pipelines made in the window before, the GPU driver's compiler threads at
+      // 1.5 cores of the game's 3 all session: a twin's build there can outlast 30 frames, about a second at 27 fps; past
+      // the cap its draw went per eye and held the scene's depth per eye for kMixHoldFrames, 90 frames). A twin whose
+      // build is under way (Pipeline::Building: it ends Ready or Failed, and Failed draws per eye) is waited for up to 300
+      // frames; the 30-frame cap stays for a stage whose words are missing (they may never come)
+      capped = R.frame > first.load(std::memory_order_relaxed) + (t_mvTwinBuilding ? 300 : 30);
     }
     if (twoEye && !held && !capped) {
       // (nothing of this draw is in a stream yet: its sets are bound with the pass, below; the state bind_stage left
@@ -9345,8 +9809,10 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
     rprof::guest_read(rprof::kUpVertex, addr, copied);
     const uint64_t windowBegin=uint64_t(extent.minimum)*stride;
     const uint64_t windowEnd=uint64_t(extent.maximum)*stride+attributeEnd;
+    // Converted indices (quads) too: a buffer drawn in consecutive chunks otherwise copies its
+    // whole prefix once per chunk; their extent is the memoized scan of the converted bytes.
     const bool copyWindow=vertex_copy_window_enabled() &&
-        (nativeIndices || !indices.empty()) && supported && rate &&
+        (nativeIndices || convertedEntry || !indices.empty()) && supported && rate &&
         attributeEnd && stride && extent.valid && vertexExtent.valid &&
         windowEnd<=copied && windowBegin<windowEnd && windowBegin!=0;
     UploadSlice b;
@@ -9471,7 +9937,7 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
   draw_counters().drawCount++;
   // (docs/VR_DLSS.md, stage D2b 2d) a depth-writing draw, again in its eye's motion pass (motion_pass.h): eye 0's, a
   // multiview draw's second view against eye 1's layer of the depth, and eye 1's replay of eye 0's draw
-  if (motion_pass::active() && !aoPrivateReplay() && !batch_draw()) [[unlikely]] {
+  if (motion_pass::active() && !aoPrivateReplay() && !batch_draw() && !pieces_draw()) [[unlikely]] {
     const auto packetStarted = std::chrono::steady_clock::now();
     struct PacketTime {
       std::chrono::steady_clock::time_point t;

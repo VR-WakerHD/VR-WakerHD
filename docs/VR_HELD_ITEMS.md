@@ -665,6 +665,13 @@ the hand and throws it with the arm). A bomb Link carries (`fpcNm_BOMB_e` 0x126,
   `kThrowSpeed` (2.2 m/s), at least `kThrowAcross` (1 m/s) of it not straight up or down, throws it as letting go
   does, with that velocity. `[vr] bomb: a throwing motion` logs it.
 Tried in the headset (2026-11-03): held in the hand, "bombs are good"; the throwing motion not yet tried.
+- **Bomb flowers' bombs** (2026-12-03, asked for: "you can't throw them with your hand like you can with regular
+  bombs"): the throw pressed the Bomb Bag's button, which throws only a bag bomb; the owner's log had every bomb
+  flower's bomb go off in his hands, the first throws while Link still lifted it (action 0x6E). A bomb that took no
+  bomb from the Bomb Bag's count (within 2 s before it was carried, or since) is a bomb flower's: the same release or
+  throwing motion presses A for two logic steps once A reads "Throw" (waiting up to a second, through the lift), the
+  hand's velocity applied at the game's throw as before. `[vr] bomb: a bomb flower's ...` logs the release, the throw
+  and a throw not taken (with what A read).
 
 **Other carried things thrown with the same motion (2026-11-06).** Asked for: "when Link is holding pots or nuts or
 anything that asks press A to throw, lets allow the same throw motion from the bombs to throw the item". Whatever else

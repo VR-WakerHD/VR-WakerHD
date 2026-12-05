@@ -220,15 +220,20 @@ static std::atomic<bool> g_vr_gamepad_unseen{false};
 void display_vr_gamepad_unseen(bool on) { g_vr_gamepad_unseen.store(on, std::memory_order_relaxed); }
 bool display_vr_gamepad_is_unseen() { return g_vr_gamepad_unseen.load(std::memory_order_relaxed); }
 bool display_vr_gamepad_panel_open() {
-    const unsigned ui = g_gamepad_ui.load();
-    return (ui & (1u << 1)) != 0 || ((ui & (1u << 4)) != 0 && g_vr_baton_panel.load());
+    const unsigned bits = g_gamepad_ui.load();
+    GamePadUiState s;
+    s.menu = bits & (1u << 1), s.baton = bits & (1u << 4);
+    return SongPanelGate{(bits & (1u << 5)) != 0}.panel(s, g_vr_baton_panel.load());
 }
 bool display_gamepad_state_needed() {
     return g_mode == kDrcAuto || (g_pause_view && (g_plus_at >= 0 || g_pause_restore >= 0)) || g_vr_gamepad_state.load();
 }
 void display_gamepad_ui(GamePadUiState state) {
+    static SongPanelGate songs; // (guest thread only)
+    songs.update(state);
     g_gamepad_ui = unsigned(state.available) | (unsigned(state.menu) << 1) |
-        (unsigned(state.off_tv) << 2) | (unsigned(state.switching) << 3) | (unsigned(state.baton) << 4);
+        (unsigned(state.off_tv) << 2) | (unsigned(state.switching) << 3) | (unsigned(state.baton) << 4) |
+        (unsigned(songs.held) << 5);
     const double now = display_now();
     if (g_mode == kDrcAuto) {
         AutoPipDecision decision{g_auto_until.load()};

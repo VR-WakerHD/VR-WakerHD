@@ -143,7 +143,12 @@ there, not the action prompt either (`vr_ui.h` `State::boatView`, asked for 2026
 - **The start.** 300 behind and 250 above are estimates of a little higher than the game's sailing camera; adjust
   `kFreeRoam`.
 - **Speeds.** 600 units a second zoom and 400 slide are first guesses; adjust `kFreeRoam`.
-- **Leaving for any interruption** (a menu, talking to the King of Red Lions, the Wind Waker) drops to third person by
+- **Conducting on the boat** (2026-11-29, the owner: "when we play it on the boat the camera is reversed") keeps the King
+  of Red Lions' view and the Free Roam Camera (`vr_sail_view.h` `conducting_on_boat`, `boat_view_kept`). They had gone to
+  third person, the game's camera in front of Link (the log: "the boat's views end: a menu", the song list). Meanwhile the
+  stick and triggers do not move the view and the Cyclos Hands take nothing. Third person is unchanged. Not yet tried in
+  the headset.
+- **Leaving for any other interruption** (a menu, talking to the King of Red Lions, a song's effect) drops to third person by
   design, and the Free Roam Camera starts again from its first place when you click back.
 
 ## Headset checklist (Capped 90, `WWHD_VR_FRAME_RATE=full`)

@@ -1723,10 +1723,23 @@ void tab_vr() {
              "optimal (below), else drawn at 60, as the line above says. Unlocked: as many frames as the headset shows evenly and this computer "
              "draws. Auto Mode: capped at the refresh rate while its frames fit, else at half, trying the full rate again "
              "now and then. The game itself runs at 30 steps a second in every mode; changes apply at once.");
-        changed |= ImGui::Checkbox("Streaming optimal", &c.streamingOptimal);
-        ImGui::BeginDisabled(!c.streamingOptimal);
-        changed |= ImGui::Checkbox("Depth for Virtual Desktop", &c.vdxrDepth);
-        ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Automatic streaming settings", &c.streamingAuto);
+        help("On: a headset known to be streamed to this computer (a Quest or Pico, Virtual Desktop, ALVR) gets Streaming "
+         "optimal when the game starts, and on Virtual Desktop's own runtime (VDXR) Depth for Virtual Desktop too. "
+         "Changing either of the two below turns this off, and your choice is kept. No effect on a wired headset.");
+        {
+            // (as in effect: with Automatic on, what it turned on; changed by hand, both as shown)
+            bool optimal = vr::streaming_optimal(c);
+            bool depth = c.vdxrDepth || vr::vdxr_depth(c);
+            bool chosen = ImGui::Checkbox("Streaming optimal", &optimal);
+            ImGui::BeginDisabled(!optimal);
+            chosen |= ImGui::Checkbox("Depth for Virtual Desktop", &depth);
+            ImGui::EndDisabled();
+            if (chosen) {
+                vr::choose_streaming(c, optimal, depth);
+                changed = true;
+            }
+        }
         help("With Streaming optimal, on Virtual Desktop's own runtime (VDXR): each eye's depth is sent, so Virtual "
              "Desktop's frame smoothing and reprojection follow head movement and depth when a frame is late or "
              "the network stalls. Not sent while text, menus, the GamePad screen or the item wheel show. "
@@ -1938,11 +1951,6 @@ void tab_vr() {
         help("On (the default): with Smooth Camera while Turning, Link's hands, sword, shield and what he holds are sent to the "
              "headset as a layer of their own, so they stay steady while the world turns. Only at 30 and 45 fps; nothing "
              "runs at a real 90. Off: his hands turn with the world. Applies at once.");
-        changed |= ImGui::Checkbox("Head movement smoothing", &c.headSmoothing);
-        help("Off by default (experimental). At 45 or 36 fps (below the headset's refresh rate), every refresh between the "
-             "game's frames gets the last frame moved by how far your eyes moved, using its depth, so near things (Link's "
-             "arms, the sword, close walls) no longer step back and forth as you look around. For any headset, wired or "
-             "streamed; it does not need Streaming optimal. Nothing at the full refresh rate. Applies at once.");
         changed |= ImGui::SliderFloat("Body turns after", &c.bodyFollowDegrees, 10, 90, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
         help("Standing still in first person, Link turns to face where you look once your head turns this far from his body.");
         changed |= ImGui::SliderFloat("Movement speed", &c.moveSpeed, 0.2f, 1, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
@@ -1999,6 +2007,38 @@ void tab_vr() {
         changed |= ImGui::Checkbox("Sword follows the controller", &c.trackedSword);
         changed |= ImGui::Checkbox("Physical sword", &c.physicalSword);
         help("While your sword hand swings, the blade hits along its path without Link's attack animation.");
+        changed |= ImGui::SliderFloat("Swing counts from", &c.physicalSwordSpeed, 2, 15, "%.1f m/s", ImGuiSliderFlags_AlwaysClamp);
+        help("How fast the blade (near its tip) must move for a swing to count and hit. Lower: gentler swings hit; higher: small wrist flicks don't.");
+        changed |= ImGui::Checkbox("Upward swings", &c.swordUpwardSwings);
+        help("Swings from down to up cut when fast with the blade's edge leading; slower, or with the flat leading, they don't cut (the blade still pushes). Off: upward swings never cut.");
+        if (c.swordUpwardSwings) {
+            changed |= ImGui::SliderFloat("Upward swing cuts from", &c.swordUpwardHitSpeed, 2, 15, "%.1f m/s", ImGuiSliderFlags_AlwaysClamp);
+            help("How fast an upward swing must be (the blade near its tip) to cut, with the edge leading.");
+            changed |= ImGui::SliderFloat("Edge leads within", &c.swordEdgeDegrees, 10, 80, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
+            help("How far the blade may be turned from edge-on to the swing and still count as the edge (0: the edge straight into the swing; 90: the flat facing it).");
+        }
+        changed |= ImGui::Checkbox("Hands push", &c.handPush);
+        help("Link's hands are solid like the blade: pressed or swung into an enemy or a pot they push it with the same physics and settings below, and pressed into a push block's face they push it the game's way. The sword's hand while it holds the sword is the blade's.");
+        changed |= ImGui::Checkbox("Blade pushes", &c.swordPush);
+        help("The blade is solid: held, pressed, dragged or swung into an enemy, it pushes, turns and unbalances it, whether the swing hits or not, and the blade drawn stops at the body. Heavy enemies resist; the immovable don't move. Each enemy kind can be tuned in vr_enemy_physics.ini.");
+        if (c.swordPush || c.handPush) {
+            changed |= ImGui::SliderFloat("Push strength", &c.swordPushStrength, 0, 100, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            help("How strong you are in the push (0: no push, 100 the most and the default; ctrl+click to type a value): your press's force and your swing's weight. Enemies keep the game's own weights: light ones follow the blade, heavier ones resist and the blade sinks in, the heaviest hold against a press below about 60.");
+            changed |= ImGui::SliderFloat("Push vibration", &c.swordPushHaptic, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            help("A light vibration in the sword hand while the blade pushes an enemy, a little stronger with a harder push (0: off).");
+            changed |= ImGui::SliderFloat("Push softness", &c.swordPushSoftness, 0, 0.9f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            help("How far the blade sinks in before the enemy follows it (0: each kind's own, 0.9: very soft).");
+            changed |= ImGui::SliderFloat("Push slide (ground friction)", &c.swordPushSlide, 0.5f, 15, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            help("How quickly a pushed enemy stops sliding on the ground. Higher: shorter slides, and a harder press is needed to start it moving.");
+            changed |= ImGui::SliderFloat("Swing impact", &c.swordPushImpact, 0.2f, 5, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            help("How heavy your sword arm is in a swing (times a light enemy): how hard a swing that strikes an enemy shoves it.");
+            changed |= ImGui::SliderFloat("Upward swing lift", &c.swordPushLift, 0, 2, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            help("How much an upward swing lifts a grounded enemy (0: never). It always comes back down onto the floor.");
+            changed |= ImGui::SliderFloat("Pressed blade cuts from", &c.swordPressCutSpeed, 2, 15, "%.1f m/s", ImGuiSliderFlags_AlwaysClamp);
+            help("With the blade pressed into an enemy, a swing cuts only this fast; slower, it keeps pushing.");
+            changed |= ImGui::Checkbox("Show blade contacts", &c.swordPushDebug);
+            help("Debug: at the blade's deepest contact, the force applied on the blue beam (longer: stronger; bright: the enemy moved) and the blade's velocity against the enemy on the red one; every contact's numbers as [vr push debug] lines in the log.");
+        }
         heading("Held items: positions in the controller (metres: +x right, +y up, +z towards you)");
         changed |= ImGui::SliderFloat3("Sword grip", &c.gripOffsetX, -0.3f, 0.3f, "%+.3f", ImGuiSliderFlags_AlwaysClamp);
         help("Where the blade's root sits in the sword hand.");
@@ -2117,7 +2157,11 @@ void tab_vr() {
         help("The Picto Box's frame and zoom gauge, smaller around the centre of the view. A photo is what is inside the frame.");
         changed |= ImGui::SliderFloat("Cutscene and dialogue text height", &c.textHeight, -0.5f, 0.5f, "%+.2f", ImGuiSliderFlags_AlwaysClamp);
         changed |= ImGui::Checkbox("Conversations in first person", &c.firstPersonTalk);
-        help("Talking in first person keeps the view at Link's eyes, and the text box stays where you looked when the conversation began.");
+        help("Talking in first person keeps the view at Link's eyes.");
+        if (c.firstPersonTalk) {
+            changed |= ImGui::Checkbox("First person conversations: the text follows your head", &c.talkTextFollow);
+            help("Off: the text box stays where you looked when the conversation began.");
+        }
         help("How much farther the game's camera is from what it shows (1.5 = 50 % farther). Gameplay is not affected.");
         changed |= ImGui::Checkbox("Wrist: hearts (top of the left wrist)", &c.armHearts);
         changed |= ImGui::Checkbox("Wrist: item buttons (under the left wrist)", &c.wristItems);
@@ -3664,13 +3708,13 @@ void controls_controller_page(input_map::Mapping& m, bool pro) {
 #ifndef __ANDROID__
     // issue #267 (not on Android: the app is in front or paused there). Saved with the controls; the host
     // applies it at once (input_sdl.cpp, gfx/input.mm); beside Skip, or below it in a narrow window
-    flow::next(flow::check("Controller input when the game isn't focused"), 24);
-    if (check("Controller input when the game isn't focused", m.background_controllers, &v)) {
+    flow::next(flow::check("Controller input in the background"), 24);
+    if (check("Controller input in the background", m.background_controllers, &v)) {
         m.background_controllers = v;
         edit_set(m);
     }
-    help("For a second screen, streaming or remote play. Keyboard and mouse still only work while the "
-         "game is focused.");
+    help("Controllers always work while the TV or the GamePad window is in front. Turn this on to keep them\n"
+         "working while another app is in front (streaming, remote play). Keyboard and mouse still need a game window in front.");
 #endif
 }
 

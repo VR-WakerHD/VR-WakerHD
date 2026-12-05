@@ -183,7 +183,12 @@ inline bool find_camera_projection(const unsigned char* bytes, size_t size, floa
 }
 // Whether project_uniform_block would change the block (read in place: no copy without a camera).
 inline bool has_camera_projection(const unsigned char* bytes, size_t size) {
+    // (2026-12-04: 1.5-1.7 % of the render thread in the owner's PC logs, every vertex block of every draw scanned) the
+    // w row's -1 (p[14], bytes 56-59 of the candidate) read alone first: camera_projection rejects any other value at
+    // once, so the same answer without copying 64 bytes at every 16-byte step
     for (size_t at=0;at+64<=size;at+=16) {
+        float w;std::memcpy(&w,bytes+at+56,4);
+        if (w!=-1.0f) continue;
         float p[16];std::memcpy(p,bytes+at,64);
         if (camera_projection(p)) return true;
     }

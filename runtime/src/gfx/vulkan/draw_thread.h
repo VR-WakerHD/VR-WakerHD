@@ -38,7 +38,10 @@ public:
         uint64_t u = 0;  // (a derived class's: eye 1's draw's sequence number)
     };
     // the base's own kinds; a derived class's start at kUser
-    enum : uint32_t { kBegin, kRegs, kLoadRegs, kFull, kFinish, kLoadBlocks, kVerifyRegs, kUser = 16 };
+    // kRegsPacked (2026-12-04): consecutive register writes in one job, words [first, count, values...] each, applied in
+    // order (a perf profile at sea: forwarding the game's 12,000-14,000 writes a frame, a job each, to each drawing thread
+    // 4.8 % of the render thread)
+    enum : uint32_t { kBegin, kRegs, kLoadRegs, kFull, kFinish, kLoadBlocks, kVerifyRegs, kRegsPacked, kUser = 16 };
     // (diagnostics) WWHD_VK_REG_BLOCKS_VERIFY=1: after each load by blocks the whole file too, compared with the
     // thread's (g_verifyMismatches: registers that differed), then loaded
     static inline std::atomic<uint64_t> g_verified{0}, g_verifyMismatches{0};
@@ -51,6 +54,9 @@ public:
     // an overlap: the machine loaded from the render thread's registers, register writes forwarded, recording into
     // stream (a held one) from the next job on
     void begin(DeferredCommands* stream);
+    // (2026-12-04) the next begin loads only these blocks (ReplayMachine::load_blocks_from_render), not the whole file:
+    // for a thread whose machine was the render thread's copy when its forwarding stopped. Cleared by begin
+    void next_begin_blocks(const uint32_t* blocks, uint32_t count) { nextBlocks_ = blocks, nextCount_ = count, nextPartial_ = true; }
     // its pass ended at the end of the stream, forwarding stopped, every job done, its counters added to the
     // renderer's
     void finish();
@@ -92,6 +98,9 @@ private:
     bool stopping_ = false, idle_ = false, busy_ = false, waiting_ = false;
     std::exception_ptr error_;
     gx2::ReplayMachine machine_;
+    const uint32_t* nextBlocks_ = nullptr;
+    uint32_t nextCount_ = 0;
+    bool nextPartial_ = false;
     DrawCounters counters_;
     PassState pass_;
     bool running_ = false;  // (render thread)

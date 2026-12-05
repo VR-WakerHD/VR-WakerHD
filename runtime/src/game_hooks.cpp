@@ -19,6 +19,7 @@ bool hold_pass();        // this is an in-between (hold) pass: no game logic
 uint64_t logic_steps();  // logic steps so far
 bool zoom_ease(Cpu* c, void (*orig)(Cpu*));
 void fx_actor_draw(uint32_t proc, uint32_t exec, bool begin);
+void kankyo_draw(uint32_t proc, bool begin);  // interp_kankyo.cpp: the environment's draw-time state
 bool fx_hold_anim();
 }
 namespace test_aids {  // test_aids.cpp (debug dumps)
@@ -155,6 +156,10 @@ void f_02593B10_orig(Cpu* c);  // d_meter per-step update
 extern "C" void hook_025DF940(Cpu* c) {
     uint32_t proc = c->r[3];
     mods::DoorExecuteWrap door_wrap{proc};  // Quick doors' walk-through mode (mods/walk_doors.cpp)
+    if (mods::walk_doors_hold(proc)) {  // a new actor of a room a walk-through door just showed: it waits
+        c->r[3] = 1;
+        return;
+    }
     uint32_t rx_s0 = ld32(kRndSeeds);
     uint32_t wv = watch_val();
     const uint32_t fn = actor_execute_fn(proc);
@@ -179,13 +184,16 @@ extern "C" void hook_025DF940(Cpu* c) {
 }
 
 // fpcM_Draw(process): frame interpolation's actor draws that advance their own state, once per
-// logic step (interp_fx.cpp: replayed draws and fields blended between the steps)
+// logic step (interp_fx.cpp: replayed draws and fields blended between the steps; interp_kankyo.cpp: the
+// environment's draw)
 extern "C" void hook_025DF904(Cpu* c) {
     uint32_t proc = c->r[3];
     uint32_t wv = watch_val();
     const uint32_t keep_exec = interp::enabled() ? actor_execute_fn(proc) : 0;
     if (keep_exec) interp::fx_actor_draw(proc, keep_exec, true);
+    interp::kankyo_draw(proc, true);
     f_025DF904_orig(c);
+    interp::kankyo_draw(proc, false);
     if (keep_exec) interp::fx_actor_draw(proc, keep_exec, false);
     watch_link("draw", proc, wv);
 }
@@ -285,7 +293,18 @@ extern "C" void hook_02821448(Cpu* c) {
 PASS(02821448)
 #endif
 PASS(0200E240)  // cCcS::Set
-PASS(0253EC0C) PASS(0253ED80)  // dEvt_control_c::order, orderOld
+// dEvt_control_c::order: VR notes the actor ordering an event (r8), for a Poe's possession of Link (aspect.h poe_camera)
+#ifdef WWHD_VR
+namespace aspect { void event_ordered(uint32_t actor); }
+extern "C" void f_0253EC0C_orig(Cpu*);
+extern "C" void hook_0253EC0C(Cpu* c) {
+    aspect::event_ordered(c->r[8]);
+    f_0253EC0C_orig(c);
+}
+#else
+PASS(0253EC0C)
+#endif
+PASS(0253ED80)  // orderOld
 PASS(025F0658)  // mDoGph_gInf_c::fadeOut
 PASS(025B8AF4)  // dSv_event_c::setEventReg
 PASS(025B51DC)  // dSv_player_item_c::setBottleItemIn

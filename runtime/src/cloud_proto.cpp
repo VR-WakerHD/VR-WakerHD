@@ -177,7 +177,7 @@ static void state_log() {
 extern "C" void hook_02575B6C(Cpu* c) {
     state_log();
     // (VR fork, weather_quads.cpp) the sky clouds' quads are weather quads too
-    weather_quads::Scope weatherQuads;
+    weather_quads::Scope weatherQuads(0x02575B6Cu);  // (drawVrkumo)
     // inactive (bit-identical to the original) unless toon clouds or a reduced horizon haze are on
     if (!mode() && render::horizon_haze() >= 1.0f && !render::cloud_shadows()) { f_02575B6C_orig(c); return; }
     uint32_t seq = g_seq.load(std::memory_order_relaxed) + 1;

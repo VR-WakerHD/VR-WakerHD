@@ -100,6 +100,11 @@ Asked for in the headset: talking to a person in first person should stay in fir
 
 Still to check in the headset: a conversation with a person (Outset), a sign, a shop, and one whose talk turns into a cutscene (the camera should go to the game's when the mode changes to 2).
 
+**The text follows your head (2026-11-29, `vr.talkTextFollow`, on by default).** Asked for: "doesnt follow your head, can
+we allow it to follow your head". On, a first-person conversation's text is head-locked, where every other conversation's
+and cutscene's is (the UI layer's quad; its height `vr.textHeight`). Off: held in the world as above. F1 > VR, under
+"Conversations in first person"; a change takes effect at once. Not yet tried in the headset.
+
 ## No conversation text on Quest 3 through VDXR (2026-11-03)
 
 A player on a Quest 3 through Virtual Desktop (VDXR) saw no text in first-person conversations, and thought A did

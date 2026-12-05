@@ -174,6 +174,7 @@ std::vector<std::string> wrap(const std::string& s, float width, float height) {
 
 bool have_font() { return font().ok; }
 
+int icon_state() { return g_iconState.load(); }
 int with_icons(void (*use)(const std::vector<std::vector<uint8_t>>& icons, void* ctx), void* ctx) {
     ask_icons();
     const int state = g_iconState.load();

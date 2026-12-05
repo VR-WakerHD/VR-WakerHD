@@ -22,6 +22,7 @@
 
 #include "mods/item_icons.h"
 #include "runtime.h"
+#include "vr_async_picture.h"
 #include "vr_canvas.h"
 
 namespace vr {
@@ -254,7 +255,15 @@ bool wheel_view(WheelView& out) {
     return true;
 }
 
-const std::vector<uint8_t>& wheel_pixels(const WheelView& v, bool bgra) {
+namespace {
+struct Want {
+    WheelView v;
+    bool bgra = false;
+};
+// (the picture's thread only: g_drawn is its own)
+const std::vector<uint8_t>& draw_wheel(const Want& w) {
+    const WheelView& v = w.v;
+    const bool bgra = w.bgra;
     const int iconState = canvas::with_icons(nullptr, nullptr);
     const bool full = v.version != g_drawn.version || bgra != g_drawn.bgra || iconState != g_drawn.icons ||
                       g_drawn.pixels.empty();
@@ -267,6 +276,42 @@ const std::vector<uint8_t>& wheel_pixels(const WheelView& v, bool bgra) {
         draw(*x->v, icons, x->full);
     }, &ctx);
     return g_drawn.pixels;
+}
+// the same picture (its place and size do not change it)
+bool same_picture(const WheelView& a, const WheelView& b) {
+    return a.version == b.version && a.page == b.page && a.index == b.index && a.grow == b.grow && a.flash == b.flash &&
+           a.pointing == b.pointing && a.byTrigger == b.byTrigger && a.button == b.button;
+}
+}  // namespace
+
+// (render thread) the last finished picture; another asked for when it would differ (vr_async_picture.h). Just opened (not
+// asked for in the last 0.1 s) the old contents are not shown: nothing (empty) until the wheel's own are drawn
+const std::vector<uint8_t>& wheel_pixels(const WheelView& v, bool bgra) {
+    using clock = std::chrono::steady_clock;
+    static auto* picture = new AsyncPicture<Want>(draw_wheel);
+    static const std::vector<uint8_t> none;
+    static Want asked;
+    static bool any = false, opening = true;
+    static int icons = -1;
+    static clock::time_point askedAt{}, lastCall{};
+    const auto now = clock::now();
+    if (now - lastCall > std::chrono::milliseconds(100)) opening = true;
+    lastCall = now;
+    const int iconState = canvas::icon_state();
+    // (again every 5 s too: the icons not there yet are asked for by a drawing)
+    if (!any || bgra != asked.bgra || iconState != icons || !same_picture(v, asked.v) || now - askedAt > std::chrono::seconds(5)) {
+        asked = {v, bgra};
+        any = true;
+        icons = iconState;
+        askedAt = now;
+        picture->want(asked);
+    }
+    const std::vector<uint8_t>& p = picture->picture();
+    const Want& f = picture->shown_for();
+    if (p.empty() || f.bgra != bgra) return none;
+    if (opening && f.v.version != v.version) return none;
+    opening = false;
+    return p;
 }
 
 }  // namespace vr

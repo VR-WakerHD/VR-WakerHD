@@ -44,12 +44,22 @@ void link_executing(uint32_t link, Cpu* cpu);
 // the start of a 30 Hz logic step, the pad read and before any actor runs (interp.cpp's fpcEx_Handler hook): B leaves
 // command mode (a partner controlled) as the game's own return button does
 void logic_step_starting();
+// the Skull Hammer in the tracked hand in first person, its face the one VR gives the game (hooks_hammer.cpp): game thread
+bool hammer_tracked(uint32_t link);
 // the display time of the frame being built (ns, the runtime's clock: the camera's own prediction, display_time) and the
 // headset's refresh period (ns); false outside a VR session (interp.cpp's display-time blend)
 bool frame_display_time(int64_t& displayNs, int64_t& periodNs);
 // dCcS::ChkShield's answer for an attack's collider (atInf) on another's (tgInf), dCcD_GObjInf addresses: 1 on the
 // tracked shield's front (blocked), 0 not, -1 the game's own (third person, no tracked shield, not Link's body)
 int shield_check(uint32_t atInf, uint32_t tgInf);
+// dCcS::Move (02518798): before the original, with the collision (cCcS) holding every body entered this step, the
+// tracked blade's contacts with the push bodies are found; after it, their pushes are added as the game adds its own
+// (vr_blade_push.h). Game thread
+void blade_push_before(Cpu* cpu, uint32_t ccs);
+void blade_push_after(Cpu* cpu);
+// the step's start (logic_step_starting): the lean drawn last step put back before any actor's logic
+void blade_push_step_start();
+
 // daPy_lk_c::changeRopeSwingProc (0241D5F0), before the original: true when the rope Link's body touches is the one he
 // let go of within the last 1.5 s in first person (not caught again: the rope's jump always takes him off it)
 bool rope_catch_blocked(Cpu* cpu, uint32_t link);
@@ -72,6 +82,14 @@ bool link_hidden();
 void request_recenter();
 // dCam_getControledAngleY (024F8018), after the original: in VR gameplay the heading forward on the stick means
 int16_t controlled_angle_hook(int16_t original);
+// (hooks_tact.cpp, in Link's step) conducting on the boat in first person: the way he faces. False: the game's
+bool boat_tact_facing(uint32_t link, int16_t& facing);
+// (hooks_mirror.cpp, in Link's step) the shield model's base matrix, which the Mirror Shield's light is made from, set
+// where the player holds the shield
+void shield_light_base(uint32_t link);
+// (interp_fx.cpp, the light beam packet's update) `m` (3x4), made from that base, moved with the shield as drawn this
+// pass. False: not Link's beam or not the tracked shield (m unchanged)
+bool shield_light_pass(uint32_t packet, float m[12]);
 // daPy_lk_c::jointCB1 (02403150), after the original: Link's arms posed towards the controllers
 void link_arms(uint32_t link);
 // dCamera_c::CalcSubjectAngle's result (pitch and yaw, s16 at the guest addresses): an aimed item aims where the sword
@@ -110,6 +128,10 @@ bool bomb_in_hand();
 // daArrow_c::setKeepMatrix (0205244C), after the game's: the arrow on the bow (VR first person) given the place and
 // angles of the line it is drawn along (frame_correct), which its shot flies along
 void arrow_kept(uint32_t arrow);
+// the effect on a fire, ice or light arrow kept on the arrow as VR has it (hooks_arrow.cpp)
+void arrow_glow_base(uint32_t arrow);
+void arrow_glow_shot(uint32_t arrow);
+void arrow_glow_placed(uint32_t glow, uint32_t arrow);
 // J3DModel::viewCalc (interp.cpp), each pass, for every model it draws: Link's arms aimed at the controllers as they are
 // this frame (docs/VR_ARM_ANIMATION.md, "Hands every frame"): his body's arms re-solved from the drawn pose to where
 // the controllers are now, and his hands model and what he holds moved with the hands. `w` is the model's joint

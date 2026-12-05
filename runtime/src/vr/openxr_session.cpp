@@ -223,20 +223,14 @@ bool Session::init(const std::string& appName) {
         caps.standalone = true;
 #endif
         framesynth::Choice choice = framesynth::choose(config().frameSynthesis, caps);
-        // (movement smoothing, vr.movementSmoothing) depth for the runtime's reprojection where nothing else sends it and
-        // the runtime takes it: without it a runtime moves a frame shown again as if everything were far away
-        if (choice.backend == framesynth::Backend::None && !choice.depth && caps.depth && config().movementSmoothing) {
-            choice.depth = true;
-            choice.why = "depth alone (XR_KHR_composition_layer_depth), for movement smoothing (vr.movementSmoothing)";
-        }
         synthBackend_ = int(choice.backend);
         synthExt_ = choice.backend == framesynth::Backend::ExtFrameSynthesis;
         spaceWarpExt_ = choice.backend == framesynth::Backend::FbSpaceWarp;
         depthOnly_ = choice.depth;
         // (Depth for Virtual Desktop, vr.vdxrDepth: the runtime is known only after the instance, so on a PC with
-        // Streaming optimal the extension is enabled whenever offered and used only on VDXR, below)
+        // Streaming optimal, or with Automatic streaming settings, the extension is enabled whenever offered and used only on VDXR, below)
         vdxrDepthOffered_ = kPcVrBuild && caps.depth && choice.backend == framesynth::Backend::None &&
-                            config().streamingOptimal && config().vdxrDepth;
+                            (config().streamingAuto || (config().streamingOptimal && config().vdxrDepth));
         depthExt_ = choice.depth || vdxrDepthOffered_;
         if (synthExt_) enabled.push_back(XR_EXT_FRAME_SYNTHESIS_EXTENSION_NAME);
         if (spaceWarpExt_) enabled.push_back(XR_FB_SPACE_WARP_EXTENSION_NAME);
@@ -508,6 +502,13 @@ bool Session::init(const std::string& appName) {
                                          : wired_           ? "no (a wired headset)"
                                          : !kPcVrBuild      ? "no"
                                                             : "not known: its display times are measured for up to a minute");
+        // Automatic streaming settings (vr.streamingAuto, vr_config.h): what the names say, for this session
+        set_stream_named({kPcVrBuild && streamed_.load(), kPcVrBuild && has(runtimeName_, "virtualdesktop")});
+        LOG("[vr] streaming settings: automatic %s; Streaming optimal %s%s, Depth for Virtual Desktop %s",
+            config().streamingAuto ? "on" : "off (chosen by hand)",
+            streaming_optimal(config()) ? "on" : "off",
+            streaming_optimal(config()) && !config().streamingOptimal ? " (automatic)" : "",
+            !vdxr_depth(config()) ? "off" : stream_named().vdxr ? "on" : "chosen (not VDXR: not sent)");
         // vr.frameSynthesis auto on a PC with a Quest (VDXR, Link, Steam Link): no depth either (user, 2026-11-03; a
         // Quest 3 through VDXR showed no conversation text with depth sent). Chosen with the instance, before the
         // headset is known: the extension stays enabled, unused. On sends it as chosen
@@ -520,7 +521,7 @@ bool Session::init(const std::string& appName) {
         // Depth for Virtual Desktop (vr.vdxrDepth, docs/VR_STREAMING.md): VDXR with Streaming optimal sends depth for
         // its reprojection and frame smoothing, whatever vr.frameSynthesis says (held while text, menus, the GamePad
         // screen or the item wheel show: end_frame)
-        if (vdxrDepthOffered_ && !depthOnly_ && !synthBackend_ && has(runtimeName_, "virtualdesktop")) {
+        if (vdxrDepthOffered_ && vdxr_depth(config()) && !depthOnly_ && !synthBackend_ && has(runtimeName_, "virtualdesktop")) {
             depthOnly_ = true;
             const char* why = "depth for Virtual Desktop (VDXR, Streaming optimal: its reprojection and frame "
                               "smoothing get each eye's depth; not while text, menus or panels show)";
@@ -1783,9 +1784,16 @@ void Session::declare_worker_thread() {
     // (2026-11-26) the result logged, once a thread and session: the end-frame thread's declaration was refused
     // (-1000003001) in a Quest 3S player's logs, and these were not logged at all
     const uint32_t tid = uint32_t(gettid());
-    const XrResult r = xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, tid);
-    LOG("[vr] XR thread scheduling: a drawing thread (renderer worker), thread %u: %s (%d)", tid,
+    XrResult r = xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, tid);
+    LOG("[vr] XR thread scheduling: a renderer worker (a drawing thread or the record worker), thread %u: %s (%d)", tid,
         XR_SUCCEEDED(r) ? "declared" : "refused", int(r));
+    // (2026-12-02) refused as a renderer worker (Meta's runtime refused the end-frame thread so, -1000003001, in every
+    // Quest 3S log): an application worker instead
+    if (!XR_SUCCEEDED(r)) {
+        r = xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, tid);
+        LOG("[vr] XR thread scheduling: thread %u as an application worker instead: %s (%d)", tid,
+            XR_SUCCEEDED(r) ? "declared" : "refused", int(r));
+    }
 #endif
 }
 void Session::declare_thread(XrThread kind) {
@@ -1800,9 +1808,14 @@ void Session::declare_thread(XrThread kind) {
     static const char* const kNames[3] = {"the game thread (application main)", "the render thread (renderer main)",
                                           "the end-frame thread (renderer worker)"};
     const uint32_t tid = uint32_t(gettid());
-    const XrResult r = xrSetAndroidApplicationThreadKHR_(session_, kTypes[k], tid);
+    XrResult r = xrSetAndroidApplicationThreadKHR_(session_, kTypes[k], tid);
     LOG("[vr] XR thread scheduling: %s, thread %u: %s (%d)", kNames[k], tid, XR_SUCCEEDED(r) ? "declared" : "refused",
         int(r));
+    if (!XR_SUCCEEDED(r) && kTypes[k] == XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR) {  // (as declare_worker_thread)
+        r = xrSetAndroidApplicationThreadKHR_(session_, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, tid);
+        LOG("[vr] XR thread scheduling: thread %u as an application worker instead: %s (%d)", tid,
+            XR_SUCCEEDED(r) ? "declared" : "refused", int(r));
+    }
 #else
     (void)kind;
 #endif
@@ -1978,8 +1991,8 @@ void Session::cpu_boost(bool on) {
     if (cpuBoostSession_ != begins) {
         cpuBoostSession_ = begins, cpuBoost_ = false;
         // (docs/VR_PERFORMANCE.md, "GPU clock") the GPU's level asked for once a session: Sustained High, the top of
-        // what a session may hold (Boost is no more on a Quest, Meta's docs). Its top levels on a Quest 3 come from the
-        // manifest's com.oculus.trade_cpu_for_gpu_amount (one level traded from the CPU)
+        // what a session may hold (Boost is no more on a Quest, Meta's docs). Its top level on a Quest 3 also depends
+        // on the manifest's com.oculus.trade_cpu_for_gpu_amount (-1 since 2026-12-01: one level traded from the GPU to the CPU)
         const XrResult g = xrPerfSettingsSetPerformanceLevelEXT_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
                                                                  XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
         LOG("[vr] GPU level: Sustained High (%s)", XR_SUCCEEDED(g) ? "accepted" : "refused");

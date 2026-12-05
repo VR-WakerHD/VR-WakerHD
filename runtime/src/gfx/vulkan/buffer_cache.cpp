@@ -2,6 +2,7 @@
 // buffer_cache_core.h).
 #include "buffer_cache.h"
 #include "interp.h"
+#include "host_rings.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -173,10 +174,15 @@ void buffer_cache_mismatch(const char* what, const bufcache::Entry& e, uint32_t 
         what, e.addr, size, e.size, (unsigned long long)e.uploadFrame, (unsigned long long)s.cache.frame(), firstDiff);
 }
 
+// (host_rings.h) ranges of the runtime's own rings copied uncached, counted for the 10 s line
+static std::atomic<uint64_t>& ringBypasses() { static std::atomic<uint64_t> n{0}; return n; }
 bool cached_guest_range(uint32_t addr, uint32_t size, int uploadKind, UploadSlice& out) {
     thread_check::note(thread_check::Area::BufferCache);  // (diagnostics: thread_check.h)
   draw_threads::CacheLock bufferLocked(draw_threads::buffer_mutex());  // (stage 2.8: the buffer cache is shared)
   if (!addr || size < 16 || size > kMaxCachedRange || uint64_t(addr) + size > 0x100000000ull) return false;
+  // (host_rings.h) a range of the runtime's own rings, rewritten before each draw: copied uncached, never armed (arming
+  // them made our own writes fault: 110 faults a frame in a particle-heavy scene, 2026-12-04)
+  if (host_rings::overlaps(addr, size)) [[unlikely]] { ringBypasses().fetch_add(1, std::memory_order_relaxed); return false; }
   auto& cache = state().cache;
   cache.set_step(interp::logic_steps());  // (stepScoped: the game step the frame's data belongs to)
   bufcache::Entry* e;
@@ -231,6 +237,33 @@ void buffer_cache_end_frame() {
   if (!s) return;
   s->cache.set_frame(R.frame);
   s->cache.end_frame(s->backing.budget);
+  // (2026-12-04) always on, every 900 frames (10 s at 90): what the write watch costs and what the cache learns; counters
+  // it keeps anyway (the detailed line below needs profiling on)
+  static uint64_t lastFrame = 0;
+  static bufcache::Stats last;
+  static uint64_t lastFaults = 0, lastCalls = 0, lastPages = 0;
+  if (!lastFrame) lastFrame = R.frame;
+  if (R.frame - lastFrame >= 900) {
+    const double frames = double(R.frame - lastFrame);
+    const auto& c = s->cache.stats;
+    uint64_t faults = 0, calls = 0, pages = 0;
+    wwatch::totals(faults, calls, pages);
+    const double lookups = double(c.lookups - last.lookups);
+    LOG("[vulkan buffer cache] (10 s) per frame: %.0f lookups, %.1f%% hits; %.1f new ranges (%.1f copied unarmed on first "
+        "sight, %.1f used again later and armed); %.1f uploads (%.2f MiB); %.1f stale by writes, %.1f grows; %llu became "
+        "dynamic; write watch: %.1f protecting calls (%.1f pages), %.1f write faults; %zu entries, %.1f MiB; %.1f ranges of "
+        "our own rings copied uncached (never armed)",
+        lookups / frames, lookups ? 100.0 * double(c.hits - last.hits) / lookups : 0.0, (c.newEntries - last.newEntries) / frames,
+        (c.firstSight - last.firstSight) / frames, (c.firstSightKept - last.firstSightKept) / frames,
+        (c.uploads - last.uploads) / frames, (c.uploadBytes - last.uploadBytes) / frames / (1 << 20),
+        (c.staleWrites - last.staleWrites) / frames, (c.grows - last.grows) / frames,
+        (unsigned long long)(c.becameDynamic - last.becameDynamic), (calls - lastCalls) / frames, (pages - lastPages) / frames,
+        (faults - lastFaults) / frames, s->cache.entries(), s->cache.resident_bytes() / double(1 << 20),
+        ringBypasses().exchange(0, std::memory_order_relaxed) / frames);
+    last = c;
+    lastFaults = faults, lastCalls = calls, lastPages = pages;
+    lastFrame = R.frame;
+  }
 }
 
 void buffer_cache_invalidate_all() {

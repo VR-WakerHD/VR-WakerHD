@@ -28,6 +28,7 @@
 #include "vr/vr_game.h"
 #include "vr/vr.h"
 #include "gfx/stereo.h"
+#include "gfx/renderer.h"
 #endif
 
 extern "C" void f_027F10CC_orig(Cpu* c);  // J3DDrawBuffer::drawHead(this, context)
@@ -237,7 +238,69 @@ struct CensusBracket {
         gx2::emit(gx2::OP_DRAW_CENSUS, {0u});
     }
 };
+// (VR fork, 2026-12-01, a Quest 3S player's log: 3,000 to 4,300 draws a frame issued, about 860 drawn; the owner: "if we
+// arent using the shadow map why is it coming on the thread and trying to draw that wastes cpu usage") with Disable shadow
+// map (vr.sunShadows off) the renderer left the sun atlas's draws out, but the game still walked its draw lists into each
+// of the three cascades: every caster's packets, materials and draws built on the game's thread and decoded on the
+// render thread, then dropped. The cascade's draw (02737D54, hdLayerShadow's cascade packet, reached only through its
+// packet's pointer: ppc_dispatch) is wrapped at start-up; while it runs on a thread, that thread's list walks are left
+// out when the shadow map is off. The cascade's clears are not in the walks: the map stays empty, every lookup lit, as
+// before. WWHD_VR_SHADOW_WALKS=1 walks them as before
+namespace {
+thread_local int t_cascade = 0;
+PpcFunc g_cascadeOrig = nullptr;
+std::atomic<uint64_t> g_walksSkipped{0}, g_cascades{0};
+void cascade_draw(Cpu* c) {
+    ++t_cascade;
+    g_cascades.fetch_add(1, std::memory_order_relaxed);
+    try { g_cascadeOrig(c); } catch (...) { --t_cascade; throw; }
+    --t_cascade;
+}
+bool skip_cascade_walk() {
+#ifdef WWHD_VR
+    if (!t_cascade || !render::sun_shadows_off()) return false;
+    g_walksSkipped.fetch_add(1, std::memory_order_relaxed);
+    static auto since = std::chrono::steady_clock::now();
+    static std::atomic<bool> logging{false};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since >= std::chrono::seconds(10) && !logging.exchange(true)) {
+        since = now;
+        LOG("[vr] shadow map off (10 s): %llu draw list walks into the cascades left out (%llu cascades): no caster drawn",
+            (unsigned long long)g_walksSkipped.exchange(0), (unsigned long long)g_cascades.exchange(0));
+        logging = false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+}  // namespace
+namespace j3d_draw_guard {
+void install_cascade_wrap() {
+#ifdef WWHD_VR
+    const char* e = getenv("WWHD_VR_SHADOW_WALKS");
+    if (e && *e == '1') {
+        LOG("[vr] shadow map off: the cascades' draw lists walked as before (WWHD_VR_SHADOW_WALKS=1)");
+        return;
+    }
+    const uint32_t at = GC(0x02737D54);
+    g_cascadeOrig = dispatch::lookup(at);
+    if (!g_cascadeOrig) {
+        LOG("[vr] shadow map off: the cascade's draw (%08X) not found: its draw lists walked as before", at);
+        return;
+    }
+    dispatch::set(at, cascade_draw);
+    if (dispatch::lookup(at) != cascade_draw) {
+        LOG("[vr] shadow map off: the cascade's draw (%08X) could not be wrapped: its draw lists walked as before", at);
+        g_cascadeOrig = nullptr;
+        return;
+    }
+    LOG("[vr] shadow map off: the cascades' draw lists not walked (no caster built; WWHD_VR_SHADOW_WALKS=1: as before)");
+#endif
+}
+}  // namespace j3d_draw_guard
 extern "C" void hook_027F10CC(Cpu* c) {
+    if (skip_cascade_walk()) return;
     const CensusBracket census(c->r[3]);
     cut_loops(c->r[3], "drawHead");
     if (sky_list(c->r[3])) { draw_sky_list(c, f_027F10CC_orig); return; }
@@ -245,6 +308,7 @@ extern "C" void hook_027F10CC(Cpu* c) {
     f_027F10CC_orig(c);
 }
 extern "C" void hook_027F1174(Cpu* c) {
+    if (skip_cascade_walk()) return;
     const CensusBracket census(c->r[3]);
     cut_loops(c->r[3], "drawTail");
     if (sky_list(c->r[3])) { draw_sky_list(c, f_027F1174_orig); return; }

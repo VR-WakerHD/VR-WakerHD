@@ -2,6 +2,7 @@
 #include "vr_handheld_draw.h"
 #include "vr_god_hands_draw.h"
 #include "vr_laser_draw.h"
+#include "vr_window_layers.h"
 #include "vr/vr_laser.h"
 #include "mods/content.h"
 #endif
@@ -1832,6 +1833,75 @@ int renderer_smoke_test() {
         drawnPx,differ,outside,leaked,d1&&d2&&d3?"":" (not drawn: its pipeline not ready)");
    }
    partOk=partOk&&raysOk;
+   // (2026-11-29) the headset's layers into the desktop window (vr_window_layers::draw_in): a half covered premultiplied
+   // red over black, flat and bent, nothing outside the scissor
+   bool layersOk=false;
+   {
+    Image flat(W,H,0x1a);
+    std::vector<uint8_t> px(64*64*4);
+    for(int i=0;i<64*64;++i){const bool top=i<64*32;px[i*4]=top?188:100;px[i*4+3]=top?255:128;}  // (opaque above, half below)
+    vr::xr::EyeView eye;eye.fov={-0.7854f,0.7854f,0.7854f,-0.7854f};
+    const float black[4]={0,0,0,1};
+    const VkRect2D sc{{0,0},{W/2,H}};
+    auto run=[&](float radius) {
+     std::vector<uint8_t> out;bool d=false;
+     for(int tries=0;tries<200&&!d;++tries) {
+      clear_image(flat.s,black);
+      transition_image(&flat.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      vr_window_layers::Layer l;
+      l.view=vr_window_layers::wheel_picture(command_buffer(),px,64,false);
+      l.pose.position={0,0,-1};l.width=l.height=1;l.radius=radius;
+      d=vr_window_layers::draw_in(command_buffer(),flat.s.image,flat.s.view,VK_FORMAT_R8G8B8A8_UNORM,{W,H},
+                                  VkViewport{0,0,float(W),float(H),0,1},sc,eye,&l,1);
+      mark_gpu_written(&flat.s);
+      out=read_image(flat.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+      if(!d)std::this_thread::sleep_for(std::chrono::milliseconds(25));
+     }
+     const auto red=[&](uint32_t x,uint32_t y){return int(out[(size_t(y)*W+x)*4]);};
+     size_t leaked=0;
+     for(uint32_t y=0;y<H;++y)for(uint32_t x=W/2;x<W;++x)if(red(x,y))++leaked;
+     const int up=red(W*45/100,H*35/100),down=red(W*45/100,H*65/100);
+     const bool ok=d&&std::abs(up-188)<=3&&std::abs(down-100)<=3&&!leaked&&!red(W/10,H/2);
+     LOG("[renderer smoke] %s: the headset's layers into the desktop window (%s): %d above (want 188), %d below (want 100), "
+         "%zu outside the scissor",ok?"PASS":"FAIL",radius>0?"bent":"flat",up,down,leaked);
+     return ok;
+    };
+    const bool a=run(0),b=run(1.5f);
+    // (the real ones: an sRGB window, and the UI layer's sRGB picture into either kind: the same bytes where opaque,
+    // the half covered wheel blended in linear light as the compositor does: 146)
+    Image srgbWindow(W,H,0x41a),uiPicture(64,64,0x41a);
+    auto centre_red=[&](Image& into,VkFormat fmt,bool ui,uint32_t y) {
+     std::vector<uint8_t> out;bool d=false;
+     const float half[4]={0.5f,0,0,1};  // (linear: 188 encoded)
+     for(int tries=0;tries<200&&!d;++tries) {
+      clear_image(into.s,black);
+      transition_image(&into.s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      vr_window_layers::Layer l;
+      if(ui) {
+       clear_image(uiPicture.s,half);
+       transition_image(&uiPicture.s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+       l.view=uiPicture.s.view;l.linear=true;
+      } else l.view=vr_window_layers::wheel_picture(command_buffer(),px,64,false);
+      l.pose.position={0,0,-1};l.width=l.height=1;
+      d=vr_window_layers::draw_in(command_buffer(),into.s.image,into.s.view,fmt,{W,H},VkViewport{0,0,float(W),float(H),0,1},
+                                  VkRect2D{{0,0},{W,H}},eye,&l,1);
+      mark_gpu_written(&into.s);
+      out=read_image(into.s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+      if(!d)std::this_thread::sleep_for(std::chrono::milliseconds(25));
+     }
+     return d?int(out[(size_t(y)*W+W*45/100)*4]):-1;
+    };
+    const VkFormat SR=VK_FORMAT_R8G8B8A8_SRGB,UN=VK_FORMAT_R8G8B8A8_UNORM;
+    const int v[4]={centre_red(srgbWindow,SR,false,H*35/100),centre_red(srgbWindow,SR,false,H*65/100),
+                    centre_red(srgbWindow,SR,true,H/2),centre_red(flat,UN,true,H/2)};
+    const int want[4]={188,146,188,188};
+    bool c=true;
+    for(int i=0;i<4;++i)c=c&&std::abs(v[i]-want[i])<=3;
+    LOG("[renderer smoke] %s: the headset's layers, sRGB: wheel %d (188) and half covered %d (146) into an sRGB window, the UI "
+        "%d (188) into it and %d (188) into a plain one",c?"PASS":"FAIL",v[0],v[1],v[2],v[3]);
+    layersOk=a&&b&&c;
+   }
+   partOk=partOk&&layersOk;
    // WWHD_VK_HANDHELD_DUMP=<file>: the whole front picture as raw RGBA (W x H), once the face's picture is painted
    if(const char* dump=std::getenv("WWHD_VK_HANDHELD_DUMP")) {
     for(int i=0;i<40;++i){uint8_t px[4];centre(false,px);std::this_thread::sleep_for(std::chrono::milliseconds(100));}

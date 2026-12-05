@@ -37,6 +37,9 @@ struct Pipeline {
     VkDescriptorSetLayout sets[2]{};  // a per-view stage's own layout, else the guest pipeline's
     bool ownSet[2]{};
     std::string error;
+    // (backend.cpp multiviewComputedPerEye) never built: a per-view uniform array read at a computed index, on a driver
+    // that draws those wrongly in a multiview pass; its draws stay per eye
+    bool computedIndex = false;
 };
 // WWHD_VK_MULTIVIEW_DRAWS=1 with WWHD_VK_MULTIVIEW=1 (and dynamic rendering, and the dynamic indexing the variants need):
 // a draw both eyes can share is drawn once, with view mask 0b11, into both eyes' layers of its targets (stage M2b)

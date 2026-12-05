@@ -10,6 +10,8 @@ struct GamePadUiState {
     bool off_tv = false;
     bool switching = false;
     bool baton = false; // Wind Waker conducting: the game lists the songs on the GamePad
+    bool songs = false; // the scene is in one of the Wind Waker's states (gamepad_song_state)
+    bool menu_scene = false; // the scene is in a menu's own state, the Wind Waker's left out
 };
 // Descriptors are data pointers in the running regional build, never canonical IDs.
 // Map every entry separately: a regional map may split the descriptor range.
@@ -86,6 +88,30 @@ inline bool gamepad_menu_state(uint32_t descriptor, uint32_t routing, uint32_t c
 inline bool gamepad_baton_state(uint32_t descriptor, bool metronome, uint32_t controller) {
     return controller == 1 && (metronome || gamepad_scene_kind(descriptor) == GamePadSceneKind::Baton);
 }
+// The scene's Wind Waker states, by the game's own names: ToTakt, Takt, ToTaktSignList, TaktSignList,
+// ReturnTaktForProMode, TaktPlayDemo, ControlWind, ToWarp, Warp. The GamePad keeps the song list through all of
+// them: the Ballad of Gales goes from Takt to ToWarp and Warp (its map is on the TV picture) with the list still there.
+inline bool gamepad_song_state(uint32_t descriptor) {
+    for (uint32_t s : {GD(0x1049EDB8), GD(0x1049EDE4), GD(0x1049EE10), GD(0x1049EE3C), GD(0x1049EE68),
+                       GD(0x1049EE94), GD(0x1049EEC0), GD(0x1049EEEC), GD(0x1049EF18)})
+        if (s == descriptor) return true;
+    return false;
+}
+// VR's floating panel and the song list (a player's video, 2026-11-29: the list came up by itself as the Ballad of
+// Gales was recognised, ToWarp and Warp being counted as menus, and covered the map until it closed). The list is
+// shown only when asked for (the menu button, while conducting). Held off from the conducting until the GamePad shows
+// no menu again, or another menu opens, so the routing that closes late does not bring it up either.
+struct SongPanelGate {
+    bool held = false;
+    void update(const GamePadUiState& s) {
+        if (s.menu_scene) held = false;
+        else if (s.songs || s.baton) held = true;
+        else if (!s.menu) held = false;
+    }
+    bool panel(const GamePadUiState& s, bool asked) const {
+        return (s.menu && !held) || ((s.baton || held) && asked);
+    }
+};
 inline bool gamepad_switch_state(uint32_t descriptor) {
     return gamepad_scene_kind(descriptor) == GamePadSceneKind::Switch;
 }

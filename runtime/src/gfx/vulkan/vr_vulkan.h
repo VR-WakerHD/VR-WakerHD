@@ -37,6 +37,17 @@ void frame_end();                      // swap(), after the TV present (its work
 // a VR frame begun whose eyes the TV present did not record: Android in a headset has no window surface to present
 // (docs/VR_ANDROID.md); swap() then records and submits them itself before frame_end
 bool eyes_pending();
+// (backend.cpp present, 2026-12-01) a VR frame's eyes sent to the GPU ahead of the desktop window's image (true) or with
+// it (false): counted for the log
+void note_eyes_first(bool first);
+// WWHD_VR_EYES_FIRST=0: the eyes recorded with the desktop window's image, as before
+bool eyes_first_wanted();
+// the frame ended right after the eyes are sent, before the desktop window (WWHD_VR_END_FIRST=0: after it)
+bool end_before_window();
+// (2026-12-02) the runtime on the game's graphics queue (Windows: no queue of its own, xr_queue): the frame's writes into
+// the eye images must be on that queue before the images are released (OpenXR orders the runtime's work after them only
+// there). False with a queue of its own: the end waits for the writes' timeline value itself (xr_queue::wait_written)
+bool runtime_shares_queue();
 bool skip_desktop_gamepad();           // swap(): a VR session runs and the GamePad window is not wanted beside it
 bool skip_window_tv();                 // the TV present (Android): a VR session runs; the app's window is not seen
 // render thread, between frames: the headset's last frame shown again while the game has no new one ready (a shader

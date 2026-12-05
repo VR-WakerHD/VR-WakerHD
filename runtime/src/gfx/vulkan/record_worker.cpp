@@ -5,6 +5,7 @@
 #include "render_prof.h"
 #include "platform/r5_slow_render.h"
 #include "platform/perf_hint.h"
+#include "draw_threads.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -108,6 +109,11 @@ void RecordWorker::run() {
             trace::emit(Lane::Worker, Kind::Dequeued, job.serial, job.producerFrame, jobs_.size(), job.bytes.size());
             changed_.notify_all();
         }
+        // (VR on a Quest, 2026-12-02: a Quest 3S player's logs, the three cores the game has at about 95 %; the game and
+        // render threads, declared to the runtime, waited for a core 6 to 12 % of the time, this worker, not declared,
+        // 35 to 52 %, and the render thread's publish waits for it when its queue is full) declared a renderer worker
+        // as the drawing threads are: once a session, before its next job (draw_threads::g_declare_worker; null outside VR)
+        if (auto declare = draw_threads::g_declare_worker) declare();
         if (trace::enabled()) trace::set_worker_job(job.serial, job.producerFrame);
         trace::emit(Lane::Worker, Kind::ReplayBegin, job.serial, job.producerFrame);
         const uint64_t cpuStart = trace::enabled() ? rprof::thread_cpu_ns() : 0;

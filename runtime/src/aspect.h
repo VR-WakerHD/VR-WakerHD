@@ -31,6 +31,14 @@ bool gameplay_or_conducting();
 // a conversation (the event control's mode 1, dEvtMode_TALK: talking to a person or reading a sign), Link in the
 // play as in normal play, no menu, pause or scene change: game thread (VR keeps first person through it)
 bool talk_camera();
+// a ReDead's shriek holding Link still or its grab (the game's events DEFAULT_RD_CRY and DEFAULT_RD_ATTACK, each with a
+// camera of its own), no menu, pause or scene change: game thread and the drawing threads (VR keeps first person through it)
+bool redead_camera();
+// a Poe entering Link (the event it orders, with the camera stopped where it was), until the game gives the camera back; no
+// menu, pause or scene change: game thread and the drawing threads (VR keeps first person through it)
+bool poe_camera();
+// the actor ordering an event (dEvt_control_c::order): game thread
+void event_ordered(uint32_t actor);
 // VR: the wind compass after the Wind's Requiem (ControlWind_00) is drawn: any thread (vr_game.cpp: the right stick
 // points it)
 bool wind_compass_shown();

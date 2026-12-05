@@ -390,7 +390,7 @@ private:
     bool perfSettingsExt_ = false;
     // (docs/VR_PERFORMANCE.md, "GPU clock") XR_META_recommended_layer_resolution: asked each frame for the projection
     // layer's recommended size (not followed: the eye pictures stay at the Headset resolution); taking part in Meta's
-    // dynamic resolution is what lets a Quest 3's GPU reach level 5, and with the manifest's CPU-for-GPU trade level 6
+    // dynamic resolution is what lets a Quest 3's GPU reach level 5 (level 6 also needs the manifest's trade: off)
     bool layerResolutionExt_ = false;
     PFN_xrGetRecommendedLayerResolutionMETA xrGetRecommendedLayerResolutionMETA_ = nullptr;
     uint64_t layerResolutionAsks_ = 0;

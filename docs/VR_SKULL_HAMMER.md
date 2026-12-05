@@ -86,6 +86,18 @@ reads at the next step, so the quake comes where the real hammer meets Link's gr
 All of this runs in Link's execute, once per logic step. Interpolated frames only draw: they place the model and
 swing nothing.
 
+## Easier hits (2026-11-29, a tester's video and log of the Helmaroc King)
+
+27 of 35 swings there had an attack of 2 steps, and 1 of those 27 hit (6 of the 8 longer ones did): a swing is known when
+most of it is over, the game ends the attack once the face is under the ground, and its first step had no path behind it.
+A front swing made by the hand now: counts the way down it already came at its first step (`hammer_arc`), holds its attack
+for 5 steps unless it hit (`hammer_hold`), with capsules of 75 (the game's 50). A side swing made by the hand has the
+larger capsules too. The controller's own button, third person and the sword are unchanged. The log says what each took and whether it hit. **Not tried in the headset yet.**
+
+The Helmaroc King with his mask broken is hurt only by one sphere (radius 80, on one bone of his head), so a swing from
+his side landed on his head's large sphere (120) and did nothing. In VR the hammer on that one counts as the weak spot's
+hit (`hooks_helmaroc.cpp`; `WWHD_VR_HELMAROC_ASSIST=0` the game's own). **Not tried in the headset yet.**
+
 ## Tested (desktop, no headset)
 
 - `vr_test`, `test_skull_hammer`: the button lookup, the side-swing stick, the windup skip (which procedures, which
@@ -120,3 +132,11 @@ Those need the headset.
   - The quake needs the face below Link's ground; whether a natural downward swing reaches it at the game's scale is
     to be seen.
 - Tracking loss mid-swing, recentring, menus and events.
+
+## The floor (2026-11-30)
+
+A front strike with the face 122.6 under the floor stopped the game (`d_bg_s.cpp:1274`): the search for the ground it struck
+begins 100 above the face, found none, and the game asked what it is. `hooks_hammer.cpp`: the face is at most 50 under the
+floor when the game looks for it (@0243CB7C; it must be under to strike), and a ground not found is searched for from above
+Link, or the strike makes no dust (@0243C1AC). The hits are the attack's capsules, unchanged. The hammer as drawn still
+follows the hand through the floor. The game code has to be regenerated.

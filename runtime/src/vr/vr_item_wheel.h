@@ -288,7 +288,7 @@ struct WheelInput {
     bool shoulderOpens = true;
     // the sword hand's trigger, while Link holds nothing (asked for in the headset): a press opens the wheel, the right
     // stick chooses, letting go takes the choice out. triggerHand: that controller is tracked; emptyHanded: Link holds
-    // nothing (no sword, item or carried thing out), needed to open it
+    // nothing or only the sword (no other weapon, item or carried thing out; the sword since 2026-12-02), needed to open it
     bool trigger = false, triggerHand = false, emptyHanded = false;
     // choosing by hand (vr.itemWheelHand, the default): the hand that opened it (the sword hand for the trigger, the off
     // hand for the shoulder) at its controller-estimated fingertip, in the wheel's own frame (metres from its middle:

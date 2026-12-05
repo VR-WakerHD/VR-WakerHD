@@ -10,6 +10,7 @@
 #include "../mods/story_notebook.h"
 #include "../mods/story_bag.h"
 #include "../mods/game_settings_page.h"
+#include "../mods/link_appearance.h"
 #include "../mods/menu_sounds_port.h"
 #include "../mods/player_name.h"
 #include "../mods/long_name.h"
@@ -149,6 +150,7 @@ HLE(vpad, VPADRead) {
     pad_fault_guard::run("story scenes", [&] { story_scenes::mute(p); });
     pad_fault_guard::run("Delivery Bag pages", [&] { story_bag::pad(p, c); });  // then the Delivery Bag's extra pages (mod items), while open
     pad_fault_guard::run("settings page", [&] { game_settings_page::pad(p, c); });  // the settings page in the item menu (left of the items), while open
+    pad_fault_guard::run("Link's look", [&] { link_appearance::pad(p, c); });  // the colour page of Link's look (mods/link_appearance.h), while open
     if (!repeat) pad_fault_guard::run("menu sounds", [&] { menu_sounds::service(c); });  // the Settings overlay's menu sounds, through the game (menu_sounds.h)
     pad_fault_guard::run("Link's name", [&] { player_name::service(c); });  // a new name for Link (settings page or Settings window) goes in here, on the game's thread
     pad_fault_guard::run("long save names", [&] { long_name::service(c); });    // save file names over 8 characters (mods/long_name.h)

@@ -32,4 +32,28 @@ struct Variant {
 // maxRange: the device's largest uniform buffer range (each batched block's pieces fit in one binding)
 bool rewrite(const std::string& glsl, Variant& variant, uint32_t maxRange, std::string& out, std::string* why = nullptr);
 
+// ---- piece-indexed runs (gfx/draw_batch.h Pieces: the weather's and particles' quads joined into one draw, each
+// quad with its own pixel-shader uniform blocks). The vertex shader's variant passes the piece each vertex belongs to
+// (its vertex number over the run's vertices per piece: each piece's vertices follow the one before's) to the pixel
+// shader as a flat varying `ww_piece` at a location neither uses; the pixel shader's variant makes each per-piece
+// block an array of the run's pieces indexed by it (`#define uf_blockPS2 uf_blockPS2_in[ww_piece].v`), each piece
+// the block's register size (std140 vec4s). Every use in the code stays as the translator wrote it
+struct PieceVariant {
+    uint32_t blocks = 0;        // bit i: the stage's uniform buffer i is per piece
+    uint32_t vec4s[16] = {};    // each per-piece block's size in vec4s (a piece's stride)
+    uint32_t capacity = 0;      // the array size every per-piece block is given
+    // the support block (ufBlock) per piece: the shader reads a per-piece block's entries remapped into it (the
+    // translator's remapped uniform mode); an array of supportPieces, each the block's std140 size
+    bool support = false;
+    uint32_t supportPieces = 0;
+};
+// the first location after every `layout(location = N)` in both shaders: the piece's varying
+uint32_t piece_location(const std::string& vs, const std::string& ps);
+// the vertex shader's: its own per-piece blocks (layout) indexed by its vertex's piece, and (pixel: the pixel shader has
+// per-piece blocks) the piece passed on at `location`
+bool rewrite_pieces_vertex(const std::string& glsl, uint32_t verticesPerPiece, PieceVariant& layout, bool pixel,
+                           uint32_t location, std::string& out, std::string* why = nullptr);
+bool rewrite_pieces_pixel(const std::string& glsl, PieceVariant& variant, uint32_t location, std::string& out,
+                          std::string* why = nullptr);
+
 }  // namespace gfxvk::vk::batch

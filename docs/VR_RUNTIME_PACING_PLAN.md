@@ -44,3 +44,50 @@ Fast Forward and the other game-clock speed modes keep the old timer while they 
    the title; SteamVR with the Monado driver and Sony's, native Monado, Windows SteamVR. Before/after from the frame
    log: off-slot frames, missed refreshes, smoothing switches, frames a step at the title.
 6. Docs (`docs/VR_FRAME_RATE.md`, "Paced by the runtime"), release note, commits per phase (local only).
+
+## Auto dropped to 45 after a hitch and stayed (2026-12-04, the owner: "check my logs why did my fps drop at the end fix it")
+
+The log: 90 fps held (89.7 frames/s, 3 late in 10 s), then Auto "capped at 45 fps (unlocked drew 69% of its in-between
+frames)", then 36-40 frames/s and the logic at 16-27 steps/s for 50 s until "the work fits the full rate: tried now".
+Two causes:
+1. Auto counted every late frame in its 3 s window, those of no normal play too (15 in that window: a shader made, a load,
+   the menu). Capped has left those out since 2026-12-02 (note_vr_missed_refresh's `fallback`); Auto had not. Now Auto's
+   share counts only normal play's misses (`g_vr_miss_play`), and the steps within half a second of a miss of no normal
+   play are not judged at all (their in-between frames were held back by the same hitch).
+2. At 45 fps the slow-state detector (the last 20 real frames' xrEndFrame on average, `state_recovery`) read half's own
+   frames, each followed by a refresh fill and its frame end longer, as SteamVR's slow state, on and off throughout; Auto
+   is not judged in the slow state, so its "half not held" check (AutoHalf: under 85 % of 45 fps for 3 s, the full rate
+   instead) never ran while it drew 36-40. At half the slow state no longer stops the judging (`runtimeSlow` only at the
+   full rate, where its purpose was).
+3. (the owner: "if fps was ready 90 no issues should have come up anyways") The hitch itself: a pipeline made for its
+   first use ("frame 49512 repeated while a shader or pipeline is made") and the new textures uploaded behind it, 56
+   frames past their deadline, the longest render batch 75 ms; only 15 of the 70 late frames flagged as of no normal play.
+   One 3 s window took it to 69 % and Auto left a full rate that held. Now (interp_pacing.h auto_rate_step) the full rate
+   is judged in slices of a third of its window (1 s wired, 2 s streamed optimal) and left only when 4 of the last 6
+   slices fall short of 90 %: a hitch of a second or two spoils two or three slices wherever it falls; a scene that does
+   not fit still drops it within 6 s. A trial of the full rate is still judged on its one 2 s window. Harness: a 1.5 s
+   burst at 20 % and a 2 s total stall, at every offset across the slices, keep the full rate; a scene at 60 % from a
+   given step goes to half 4 s later; a trial at 90 % goes back to half; 95 % throughout stays.
+
+## Busy spots: the frame overlap on by default in PC VR (2026-12-04)
+
+The owner's 16:01 log, Capped 90, after the buffer cache's first-sight fix (write watch 3-28 protecting calls a frame,
+mprotect 1-8 % of the render thread): busy spots (2,000-3,150 draws a frame, the actors' lists +0x5D78 and +0x5D80 full)
+still at 60-66 fps. Not the render thread's CPU (about 6 ms a frame of work), nor the GPU (29 %): the game thread worked
+41 % of the time and the frame planner drew 2.15 of a step's 3 frames, 224 refreshes in 10 s filled. The logic pass (8 to
+10.5 ms there) and each in-between pass (4 to 6 ms) each had to finish within their own refresh: the game waits at every
+frame-end GX2DrawDone for the render thread, which waits in xrWaitFrame for that frame's refresh. The frame overlap
+(gx2_core.cpp, 2026-11-20; on by default on a Quest since 2026-11-27) is now on by default in PC VR builds too: GX2DrawDone
+returns at once and the game goes on to the next frame while the render thread finishes the last (one frame ahead at
+most; it waits where it must: a hint, a write fault on a page the renderer reads, the next frame end). The camera's
+prediction already counts the queued swap. `WWHD_GX2_DRAWDONE_OVERLAP=0` turns it off. To check in the next log:
+`[gx2] frame overlap ... on by default`, its 10 s line, `[perf split]` (the game's wait a pass), the planner's frames a
+step and the refresh fills at the busy spots, and the picture (anything drawn with the next frame's data: flicker, a
+jumping model).
+- (the same day, the owner after a run with it: "screen was locked 90fps but i was getting screen jitters and
+  ghosting", then "ok go") Off again in PC VR. The evidence: in windows holding 85+ fps, frames submitted after their
+  display time 0.05 % and 0.19 % with the overlap off (15:22, 16:01 logs), 0.68 % and 0.72 % with it on (16:13, 16:29);
+  the runtime's frame smoothing followed the late frames window by window (0 late: 1 %, 2 switches; 17: 9 %, 81; 166:
+  16 %, 165): the ghosting and the jitter. The camera's prediction stayed one frame ahead in every frame of every log
+  while, with the overlap, the game ran a frame ahead in 50-70 % of them. SteamVR's slow state B and the turn evenness
+  were the same in the logs before. Capped 90 staying at 90 is kept.

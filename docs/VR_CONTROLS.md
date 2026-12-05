@@ -39,6 +39,9 @@ them (the sword is then in the left hand; sticks keep their roles).
 | Map / Minus | sword hand stick click | − |
 | Recentre | hold **both** stick clicks for 0.6 s | — (not sent to the game) |
 | Aim bow, hookshot, boomerang | point the hand that holds it (the right stick still turns, on land and on the boat) | the game's aim, set from the hand (docs/VR_AIMING.md) |
+| Command mode (Medli, Makar, stone heads): Return to Link | sword hand trigger, or right stick down | ZR; Medli holding up her harp keeps holding it |
+| Command mode: B | sword hand secondary button | Medli holding up her harp puts it away; else back to Link |
+| Command mode: turn the camera | right stick left / right | the game's camera turns round the partner (2026-12-01; the stick's down push stays Return) |
 | Wind Waker: notes / beat | left stick or left hand held up/down/left/right; right stick or right hand held left/right | left stick / right stick, as on the GamePad (no moving or turning while conducting; [VR_WIND_WAKER.md](VR_WIND_WAKER.md)) |
 
 **The GamePad screen in the headset.** WWHD draws its pause/collection, item, map/sea chart and bag menus (and the

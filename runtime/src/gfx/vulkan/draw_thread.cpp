@@ -12,6 +12,8 @@
 #include "platform/host.h"
 #include "gx2/gx2_regs.h"
 #include "render_prof.h"
+#include "runtime.h"  // (log_msg: the part-start check)
+#include <atomic>
 
 namespace gfxvk {
 
@@ -68,7 +70,26 @@ void DrawThread::begin(DeferredCommands* stream) {
     // the submission's command buffer is begun here, on the render thread: a draw thread finding none would begin it
     // itself, in the renderer's own stream, while the render thread records (right after a submission joined it)
     command_buffer();
-    machine_.load();  // (the thread is idle: no overlap of its runs)
+    // (the thread is idle: no overlap of its runs) the whole file, or (next_begin_blocks) the blocks written since its
+    // forwarding stopped. (diagnostics) WWHD_VK_PART_BLOCKS_VERIFY=1: compared with the whole file after, logged
+    if (nextPartial_) {
+        machine_.load_blocks_from_render(nextBlocks_, nextCount_);
+        static const bool verify = [] { const char* e = std::getenv("WWHD_VK_PART_BLOCKS_VERIFY"); return e && *e == '1'; }();
+        if (verify) {
+            static std::atomic<uint64_t> checked{0}, differing{0}, loads{0};
+            static std::atomic<uint32_t> lastFirst{0};
+            uint32_t first = 0;
+            const uint32_t n = machine_.differences_from_render(&first);
+            ++checked;
+            if (n) differing += n, lastFirst = first;
+            if (++loads % 2000 == 0)
+                log_msg("[vulkan scene thread] part-start block loads checked: %llu, registers that differed %llu (last "
+                        "first %04X)", (unsigned long long)checked.load(), (unsigned long long)differing.load(), lastFirst.load());
+            if (n) machine_.load();  // (the whole file after a difference: the check never changes the picture)
+        }
+    } else
+        machine_.load();
+    nextPartial_ = false;
     if (draw_threads::running_threads() == 0) draw_threads::set_second_thread_active(true);
     running_ = true;
     draw_threads::forward_to(this);
@@ -114,9 +135,26 @@ void DrawThread::complete() {
 }
 
 void DrawThread::apply(uint32_t first, const uint32_t* values, uint32_t count) {
-    Job j{kRegs};
-    j.a[0] = first;
-    add(j, values, count);
+    // (kRegsPacked) appended to the open batch's last job when it is a packed write, else a new one: the same writes in
+    // the same order, one job for a stretch of them. WWHD_VK_PACK_REG_WRITES=0: a job a write as before
+    static const bool pack = [] { const char* e = std::getenv("WWHD_VK_PACK_REG_WRITES"); return !(e && *e == '0'); }();
+    if (!pack) {
+        Job j{kRegs};
+        j.a[0] = first;
+        add(j, values, count);
+        return;
+    }
+    if (open_.jobs.empty() || open_.jobs.back().kind != kRegsPacked) {
+        Job j{kRegsPacked};
+        j.off = uint32_t(open_.words.size());
+        j.n = 0;
+        open_.jobs.push_back(j);
+    }
+    Job& j = open_.jobs.back();
+    open_.words.push_back(first);
+    open_.words.push_back(count);
+    open_.words.insert(open_.words.end(), values, values + count);
+    j.n += 2 + count;
 }
 void DrawThread::load_regs(const uint32_t* regs) { add(Job{kLoadRegs}, regs, gx2::kNumRegs); }
 // (docs/VR_SCENE_THREADS.md, "register loads by block") each block's index, then its words: a few kilobytes, where the
@@ -162,6 +200,18 @@ void DrawThread::execute_base(const Job& j, const uint32_t* words) {
         g_writeWords.fetch_add(j.n, std::memory_order_relaxed);
         machine_.apply(j.a[0], words, j.n);
         break;
+    case kRegsPacked: {
+        uint64_t writes = 0, values = 0;
+        for (uint32_t at = 0; at + 2 <= j.n;) {
+            const uint32_t first = words[at], count = words[at + 1];
+            machine_.apply(first, words + at + 2, count);
+            at += 2 + count;
+            ++writes, values += count;
+        }
+        g_writes.fetch_add(writes, std::memory_order_relaxed);
+        g_writeWords.fetch_add(values, std::memory_order_relaxed);
+        break;
+    }
     case kLoadRegs: g_loads.fetch_add(1, std::memory_order_relaxed); machine_.load_regs(words); break;
     case kLoadBlocks: machine_.load_blocks(words, j.a[0], j.a[1]); break;
     case kVerifyRegs: {

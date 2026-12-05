@@ -226,13 +226,71 @@ Now (`docs/VR_RUNTIME_PACING_PLAN.md`; `WWHD_VR_RUNTIME_PACING=0` keeps the old 
   the network and do not steer it. The half-refresh move above is off in this mode.
 - The frame planner times each pass by its work (the game thread's waits for the vsync and the render thread left
   out), so the title and menus no longer measure the headset's rhythm as work and drop to 2 frames a step. A real
-  frame shown a refresh late is noted: three within a second hold one in-between frame back for a second (Capped
-  rates); Auto Mode counts each as an in-between frame not drawn and decides the rate itself.
+  frame shown a refresh late is noted: three within a second hold one in-between frame back for a second (Unlocked);
+  Capped at the full rate goes to an even half instead (below, 2026-12-01); Auto Mode counts each as an in-between
+  frame not drawn and decides the rate itself.
 - Gameplay, game speed and the game's own clock (OSGetTime) are unchanged; Fast Forward keeps the old timer.
 
 The log, every 10 s: `[vr] paced by the runtime (10 s)` (the grid's moves, real frames a refresh late) and `[vr] frame
 deadlines (10 s)` (each xrEndFrame's margin before its own display time, on the game's clock: the runtime's
 XR_KHR_convert_timespec_time / XR_KHR_win32_convert_performance_counter_time).
+
+## Frame delivery audit: the desktop window, Capped's fallback, misses (2026-12-01)
+
+The owner's audit after a PS VR2 player's judder (SteamVR on Windows, RTX 4090, Capped 90, the Earth Temple's fog: 61 to
+64 fps, the CPU and GPU partly idle) and drops on the owner's own machine (Monado, PS VR2, RTX 5080) with the GPU 14 to
+35 % busy.
+
+- **The eye copies go to the GPU ahead of the desktop window's image** (`backend.cpp` present, `WWHD_VR_EYES_FIRST=0`:
+  as before). They were recorded in the window's submission, which waits on the GPU, at every stage, for the window's
+  image. Until 0.7.0 the window almost never got one during VR; since the VR View fixes (874156f1, 41bd87ef) it gets
+  one every frame, so every headset frame's last work waited for the desktop compositor. In the owner's log the
+  window's present time rose with the late frames (0.26 ms in smooth windows, 1.6 in the worst; correlation 0.65 against
+  0.29 for the GPU's time). Now the eyes go in a submission of their own first (as swap already did when the window had
+  no image), and the window is composed after from the same pictures.
+- **Capped at the full rate: an even half when misses repeat** (`interp.cpp` `note_vr_missed_refresh`,
+  `WWHD_VR_CAPPED_FALLBACK=0`: the hold as before). The hold drew 2 frames a step, 60 fps on a 90 Hz headset shown 1 and
+  2 refreshes in turn, uneven by construction; its last step left misses of its own (the hold is decided on the game
+  thread's clock, the misses noted on the render thread's), so it began again at once and held throughout (2.1 to 2.2
+  frames a step in every slow window of the player's log). Now three misses within a second at Capped (full rate)
+  take the game to half the rate, every frame two refreshes, filled as at Capped 45 (`low_rate_repeats`), for 5 s,
+  then the full rate again; coming back within 30 s doubles the stay, up to 60 s. Unlocked keeps the hold.
+- **A miss is a frame late against its own content** (`note_display`): a gap the game planned (an in-between frame left
+  out, half the rate: its game time moved as many refreshes as its display time) no longer counts.
+- **The log, every 10 s**: `[vr] late frames (10 s)` (late frames and planned gaps, Capped's even half, and the first 12
+  late frames: refreshes and game steps moved, the render thread's work, its xrWaitFrame, its wait for the last
+  frame's end, the time left to its display), `[vr] refresh fills (10 s)` (each fill's wait for the last frame's end,
+  xrWaitFrame and xrEndFrame, which no line timed) and `[vr] eye copies (10 s)` (with the time the window's
+  composition still takes on the render thread between the eyes sent and the frame's end: the headset's only wait
+  left for the window; its GPU work no longer comes before the eyes').
+
+Built on Linux; not yet run in a headset. Not explained yet: the backward jumps in the player's video.
+
+**The frame's end before the window (later the same day).** The owner: the VR View must not hold headset frames. With
+the runtime on the game's queue (Windows: the end-frame thread off, so no queue of its own), what the runtime submits at
+the images' release and in xrEndFrame went behind the window's submission, which waits on the GPU for the window's
+image. Now the frame ends right after the eyes are sent, before the window is composed (`vrvk::end_before_window`,
+backend.cpp `present`); with the end-frame thread (Linux) the frame goes to that thread sooner. Log: `[vr] frame ends
+(10 s): N ended before the desktop window's image`. `WWHD_VR_END_FIRST=0`: after the window, as before. The owner's runs:
+SteamVR (regular mode) and native Monado (23 minutes) at 89.9 fps, no change in late frames; Windows not run. A head-turn
+shake in the same SteamVR session was the PS VR2 driver's direct mode (its label fix re-warping some frames from a pose a
+refresh off; SteamVR: 0 dropped, 0 reprojected), not the game: none in regular mode.
+
+**Windows: the shake, and the even half's triggers (2026-12-02).** A PS VR2 player on Windows (SteamVR 2.19.6) saw the
+picture shake at a clean 90 and 45 after this build; `WWHD_VR_END_FIRST=0` took it away. Sharing the game's queue, the
+early end released the eye images while the eyes' submission was still with the record worker (`flush_async` returns
+before it is on the queue), so the runtime's work went on the queue first and SteamVR showed an eye image before this
+frame's copy was in it. The window's submission had made the worker submit before the frame ended. Now, sharing the
+queue, the eyes' own submission is seen onto it first (`resolve_retained_submission`, the worker's submit only, no GPU
+wait), then the frame ends, still before the window; while the sun atlas's thread holds the flush back, after the window
+as before. Linux (a queue of its own, `wait_written`) is unchanged.
+
+The even half began 3 to 5 times a session in the same logs, each right after a shader or pipeline made, a save state
+loaded, the menu or an event starting, for 5, 10 then 20 s. A late frame of no normal play (its game steps 0 or not
+known, within 1 s of a frame repeated while a shader is made or of the VR menu) no longer counts toward it
+(`note_vr_missed_refresh(false)`; the late frames line counts them). And the even half now runs as Capped 45 in every
+part (`fixed_low_rate`): Turn smoothing's time correction and span and steady hands had kept Capped 90's rules there
+(104 to 176 frames uneven in 10 s at the even half, none at Capped 45). Built on Linux; not run on Windows.
 
 ## SteamVR's slow state, Auto Mode and the recovery's skips (2026-11-20)
 

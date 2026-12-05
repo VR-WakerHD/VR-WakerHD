@@ -193,4 +193,24 @@ inline bool pointing_aim(Vec3 dir, int pitchLimit, int16_t& pitch, int16_t& yaw)
     return true;
 }
 
+// The grappling hook's aim (a player's report, 2026-11-29, Ice Ring Isle): the game holds its pitch to 70 degrees
+// (12743), but the claw follows the hand past that, so the beam, drawn to the game's sight, left the claw (13 degrees at
+// 83, 15 at 85). Held to 85 degrees instead; nearer straight up or down than that the yaw is kept (`keptYaw`), for there
+// a small movement of the hand swings it right round
+constexpr int kGrapplePitchLimit = 15474;  // 85 degrees
+struct GrappleAim {
+    int16_t keptYaw = 0;
+    bool have = false;
+};
+inline bool grapple_aim(Vec3 dir, GrappleAim& g, int16_t& pitch, int16_t& yaw) {
+    int16_t full = 0, y = 0;
+    if (!pointing_aim(dir, 0x3F00, full, y)) return false;
+    if (g.have && std::abs(int(full)) > kGrapplePitchLimit) y = g.keptYaw;
+    g.keptYaw = y;
+    g.have = true;
+    pitch = int16_t(std::clamp(int(full), -kGrapplePitchLimit, kGrapplePitchLimit));
+    yaw = y;
+    return true;
+}
+
 }  // namespace vr
