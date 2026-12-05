@@ -104,10 +104,7 @@
   ],
   "developmentStatus": "Experimental, in active development",
   "latestRelease": {
-    "version": "0.6.0",
-    "title": "VR-WakerHD 0.6.0: Sword Play, Arrow Swapping and True Size",
-    "date": "2026-11-21",
-    "url": "https://github.com/VR-WakerHD/VR-WakerHD/releases/tag/v0.6.0"
+    "url": "https://github.com/VR-WakerHD/VR-WakerHD/releases/latest"
   },
   "documentation": {
     "readme": "https://github.com/VR-WakerHD/VR-WakerHD/blob/main/README.md",
