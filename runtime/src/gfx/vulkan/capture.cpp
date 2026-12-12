@@ -1,3 +1,4 @@
+#include "hidden_tv.h"
 #include "background_shaders.h"
 #include "deferred_dispatch.h"
 #include "../../exception_report.h"
@@ -5,6 +6,8 @@
 #include "runtime.h"
 #include "backend.h"
 #include "gx2/gx2.h"
+#include "platform/core_groups.h"
+#include "platform/host.h"
 #include <zlib.h>
 #include <algorithm>
 #include <cmath>
@@ -12,6 +15,10 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <cstdlib>
+#include <thread>
+#include <deque>
+#include <condition_variable>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,7 +87,7 @@ void peek_z(const uint32_t* cells, uint32_t n) {
 
 uint64_t frame_count();
 namespace {
-struct Request {uint64_t frame;std::string path;};
+struct Request {uint64_t frame;std::string path;bool background=false;};
 std::mutex captureMutex;
 std::vector<Request> captures;
 void be32(std::vector<uint8_t>& output,uint32_t value){for(int shift=24;shift>=0;shift-=8)output.push_back(uint8_t(value>>shift));}
@@ -105,7 +112,11 @@ float half(uint16_t value) {
  return value&0x8000?-magnitude:magnitude;
 }
 uint8_t quantize(float value) {if(std::isnan(value))return 0;return uint8_t(std::clamp(value,0.0f,1.0f)*255+0.5f);}
-std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
+// The TV picture as read back from the GPU: its raw texels and what is needed to convert them (convert_raw), so the
+// conversion and the PNG can be made away from the render thread (request_tv_dump_background)
+struct RawPicture { std::vector<uint8_t> raw; VkFormat format{}; uint32_t width=0,height=0,bytes=0; bool alreadySrgb=false,encodeSrgb=false; };
+std::vector<uint8_t> convert_raw(const RawPicture& p);
+RawPicture read_raw(Surface& source,bool encodeSrgb) {
  uint32_t bytes=0;bool alreadySrgb=false;
  switch(source.fmt.pixel) {
  case VK_FORMAT_R8G8B8A8_SRGB:case VK_FORMAT_B8G8R8A8_SRGB:alreadySrgb=true;[[fallthrough]];
@@ -124,7 +135,16 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
   VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,source.baseLayer,1};region.imageExtent={width,height,1};auto cmd=command_buffer();record::vkCmdCopyImageToBuffer(cmd,source.image,source.layout,buffer.buffer,1,&region);
   derive_dependency(buffer.use,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
   transition_buffer(buffer,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);flush();
-  const auto* raw=static_cast<const uint8_t*>(buffer.mapped);std::vector<uint8_t> rgba(count*4);
+  RawPicture p;p.format=source.fmt.pixel;p.width=width;p.height=height;p.bytes=bytes;p.alreadySrgb=alreadySrgb;p.encodeSrgb=encodeSrgb;
+  const auto* mapped=static_cast<const uint8_t*>(buffer.mapped);p.raw.assign(mapped,mapped+count*bytes);
+  defer_buffer(buffer);return p;
+ }catch(...){defer_buffer(buffer);throw;}
+}
+std::vector<uint8_t> convert_raw(const RawPicture& p) {
+ const size_t count=size_t(p.width)*p.height;const uint32_t bytes=p.bytes;const bool alreadySrgb=p.alreadySrgb,encodeSrgb=p.encodeSrgb;
+ struct { struct { VkFormat pixel; } fmt; } source{{p.format}};
+ const uint8_t* raw=p.raw.data();std::vector<uint8_t> rgba(count*4);
+ {
   for(size_t i=0;i<count;++i) {
    float color[3]{};const uint8_t* pixel=raw+i*bytes;
    switch(source.fmt.pixel) {
@@ -139,26 +159,96 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
    }
    for(unsigned c=0;c<3;++c){float v=color[c];if(encodeSrgb&&!alreadySrgb)v=v<=0.0031308f?v*12.92f:1.055f*std::pow(v,1/2.4f)-0.055f;rgba[i*4+c]=quantize(v);}rgba[i*4+3]=255;
   }
-  defer_buffer(buffer);return rgba;
- }catch(...){defer_buffer(buffer);throw;}
+ }
+ return rgba;
 }
+std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) { return convert_raw(read_raw(source,encodeSrgb)); }
+
+// (2026-12-06, the owner's save freezes: every save from the VR menu froze the headset's picture 280-315 ms, the render
+// thread's longest batch 273-278 ms in those windows) a save slot's picture made on a thread of its own: the render
+// thread only reads the picture back (the GPU copy and a copy of its bytes, a few ms); this worker converts it, makes
+// the PNG and writes it, to a temporary file renamed into place (never a half-written picture; two saves to one slot
+// in order). It touches nothing of the renderer's: its only lock is its own queue's, taken by the render thread just
+// to hand a picture over. Lower priority, on the game's other cores (not the game thread's or the render thread's).
+// Drained before the process exits
+struct PictureJob { RawPicture picture; std::vector<std::string> paths; };
+class PictureWorker {
+public:
+ void add(PictureJob job) {
+  {std::lock_guard lock(m_);start_locked();jobs_.push_back(std::move(job));}
+  cv_.notify_one();
+ }
+ void drain() {
+  std::unique_lock lock(m_);
+  if(!started_)return;
+  stop_=true;cv_.notify_one();lock.unlock();
+  if(thread_.joinable())thread_.join();
+ }
+private:
+ void start_locked() {
+  if(started_)return;
+  started_=true;
+  thread_=std::thread([this]{run();});
+  std::atexit([]{worker().drain();});
+ }
+ void run() {
+  host::set_thread_name("TV picture");
+  host::lower_thread_priority();
+  core_groups::place_current_thread(core_groups::Role::Other,"TV picture");
+  for(;;) {
+   PictureJob job;
+   {
+    std::unique_lock lock(m_);
+    cv_.wait(lock,[this]{return stop_||!jobs_.empty();});
+    if(jobs_.empty())return;  // (stopping, nothing left)
+    job=std::move(jobs_.front());jobs_.pop_front();
+   }
+   try {
+    const auto rgba=convert_raw(job.picture);
+    for(const auto& path:job.paths) {
+     try {
+      const std::string tmp=path+".tmp";
+      write_png(tmp,job.picture.width,job.picture.height,rgba);
+      if(std::rename(tmp.c_str(),path.c_str())!=0){std::remove(path.c_str());if(std::rename(tmp.c_str(),path.c_str())!=0)throw std::runtime_error("cannot rename "+tmp);}
+      fprintf(stderr,"[gfx] wrote %s (%ux%u, on its own thread)\n",path.c_str(),job.picture.width,job.picture.height);
+     }catch(const std::exception& e){fprintf(stderr,"[gfx] PNG capture failed: %s\n",e.what());}
+    }
+   }catch(const std::exception& e){fprintf(stderr,"[gfx] TV picture conversion failed: %s\n",e.what());}
+  }
+ }
+ static PictureWorker& worker();
+ friend PictureWorker& picture_worker();
+ std::mutex m_;std::condition_variable cv_;std::deque<PictureJob> jobs_;std::thread thread_;bool started_=false,stop_=false;
+};
+PictureWorker& PictureWorker::worker() { static PictureWorker* w=new PictureWorker; return *w; }  // (never destroyed: drained at exit)
+PictureWorker& picture_worker() { return PictureWorker::worker(); }
 }
 std::vector<uint8_t> read_surface_rgba(Surface& source,bool encodeSrgb) { return read_rgba(source,encodeSrgb); }
 void write_rgba_png(const std::string& path,uint32_t width,uint32_t height,const std::vector<uint8_t>& rgba) {
  write_png(path,width,height,rgba);
 }
 void request_tv_dump(const std::string& path,int frames_ahead) {
- std::lock_guard lock(captureMutex);captures.push_back({frame_count()+uint64_t(std::max(frames_ahead,0)),path});
+ std::lock_guard lock(captureMutex);captures.push_back({frame_count()+uint64_t(std::max(frames_ahead,0)),path,false});
+}
+// the next frame's TV picture made on the picture worker (a save slot's picture: nothing reads it at once)
+void request_tv_dump_background(const std::string& path) {
+ std::lock_guard lock(captureMutex);captures.push_back({frame_count(),path,true});
 }
 // Called by the GX2 renderer thread, before swapchain presentation.
 void service_captures() {
  if(!R.tv.scan||!R.tv.scan->image)return;
- std::vector<std::string> paths;
- {std::lock_guard lock(captureMutex);for(auto it=captures.begin();it!=captures.end();)if(it->frame<=frame_count()){paths.push_back(std::move(it->path));it=captures.erase(it);}else ++it;}
- if(paths.empty())return;
+ std::vector<std::string> paths,background;
+ {std::lock_guard lock(captureMutex);for(auto it=captures.begin();it!=captures.end();)if(it->frame<=frame_count()){(it->background?background:paths).push_back(std::move(it->path));it=captures.erase(it);}else ++it;}
+ if(paths.empty()&&background.empty())return;
+    hidden_tv_materialize("a TV capture");  // (hidden_tv.h)
  try {
-  auto& source=*R.tv.scan;auto rgba=read_rgba(source,R.tv.scanSrgb);
-  for(const auto& path:paths)try {write_png(path,source.extent.width,source.extent.height,rgba);fprintf(stderr,"[gfx] wrote %s (%ux%u)\n",path.c_str(),source.extent.width,source.extent.height);}catch(const std::exception& e){fprintf(stderr,"[gfx] PNG capture failed: %s\n",e.what());}
+  auto& source=*R.tv.scan;
+  RawPicture picture=read_raw(source,R.tv.scanSrgb);
+  if(!paths.empty()) {  // (test aids and tools read the file at once: made here, as before)
+   const auto rgba=convert_raw(picture);
+   for(const auto& path:paths)try {write_png(path,source.extent.width,source.extent.height,rgba);fprintf(stderr,"[gfx] wrote %s (%ux%u)\n",path.c_str(),source.extent.width,source.extent.height);}catch(const std::exception& e){fprintf(stderr,"[gfx] PNG capture failed: %s\n",e.what());}
+  }
+  if(!background.empty())picture_worker().add(PictureJob{std::move(picture),std::move(background)});
  }catch(const std::exception& e){fprintf(stderr,"[gfx] TV capture failed: %s\n",e.what());}
 }
 } // namespace gfxvk

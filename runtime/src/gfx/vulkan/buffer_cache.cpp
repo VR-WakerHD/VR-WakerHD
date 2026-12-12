@@ -272,6 +272,7 @@ void buffer_cache_invalidate_all() {
 }
 
 void buffer_cache_guest_invalidate(uint32_t flags, uint32_t addr, uint32_t size) {
+  draw_threads::CacheLock bufferLocked(draw_threads::buffer_mutex());  // (stage 2.8: the buffer cache is shared)
   // GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER (1), UNIFORM_BLOCK (4); in command order on the render thread
   if ((flags & 5) && g_state.load(std::memory_order_acquire)) wwatch::hint(addr, size);
 }

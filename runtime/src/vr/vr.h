@@ -55,6 +55,9 @@ bool telescope_looking();
 // from the view's centre to the picture's edges it is drawn at (vr.hudInset) and its size (vr.hudSize). false (1, 1)
 // everywhere else.
 bool hud_layout(float& inset, float& size);
+// the same share of the way to the edges and size as the edge HUD (vr.hudInset, vr.hudSize), wherever asked: the
+// mini-games' own displays brought into view (aspect.cpp calculate_minigame_ui), the minigame's camera or not
+void hud_inset_size(float& inset, float& size);
 }
 // game units per real metre in use: matched to Link's arm (vr.matchLinkBody) or vr.unitsPerMetre
 float world_scale();

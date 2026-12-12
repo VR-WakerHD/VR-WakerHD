@@ -17,10 +17,16 @@
 #include "mods/content.h"
 #include "gfx/texture_pack.h"
 #include <thread>
+#include "mods/text_merge.h"
+#include "randomizer_identity.h"
+#include "text_merge_fixture.h"
 #ifdef _WIN32
 #include <windows.h>
+#define wwhd_test_pid GetCurrentProcessId
 #else
 #include <sys/mman.h>
+#include <unistd.h>
+#define wwhd_test_pid getpid
 #endif
 // hle/fs.cpp reports opened language packs to the right-to-left text support (not under test)
 namespace rtl_text { void language_pack_opened(const std::string&) {} }
@@ -58,7 +64,8 @@ int main(int argc,char** argv){
  auto memory=mmap(address,memory_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
 #endif
  assert(memory==address);
- auto root=fs::temp_directory_path()/("wwhd-fs-content-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+ // the process ID too: ctest -j starts mod_content_fs_off and _on at the same moment
+ auto root=fs::temp_directory_path()/("wwhd-fs-content-"+std::to_string(wwhd_test_pid())+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
  config::game_dir=(root/"game").string();config::save_dir=(root/"save").string();
  auto original=root/"game"/"content"/"Common"/"model.bin",replacement=root/"mod"/"Common"/"model.bin";
  fs::create_directories(original.parent_path());fs::create_directories(replacement.parent_path());fs::create_directories(root/"game"/"code");fs::create_directories(root/"game"/"meta");fs::create_directories(root/"save"/"user");
@@ -105,7 +112,30 @@ int main(int argc,char** argv){
   assert(tp::stats().prefetched==1);
   tp::shutdown();
  }
- assert(text(original)=="original"&&text(replacement)=="replacement bytes");fs::remove_all(root);
+ assert(text(original)=="original"&&text(replacement)=="replacement bytes");
+ // #740: a text mod's 2D language pack is merged per message over the pack the game would read without it, here a
+ // randomized game's (its own dungeon-item message 00165). The game asks for it in Cafe/JP/Pack first (its "local"
+ // device, where only the mod has it), then in Common/Pack.
+ {
+  using text_fixture::msbt;
+  auto put=[](const fs::path& p,const text_fixture::Bytes& b){fs::create_directories(p.parent_path());std::ofstream(p,std::ios::binary).write(reinterpret_cast<const char*>(b.data()),std::streamsize(b.size()));};
+  auto pack_of=[](const text_fixture::Bytes& m){return text_fixture::pack({{"message_msbt.szs",text_fixture::archive("message",m)}});};
+  put(root/"game"/"content"/"Common"/"Pack"/"permanent_2d_UsEnglish.pack",pack_of(msbt({{"00122","small key"},{"01000","Hello, boy!"}})));
+  put(root/"seed"/"content"/"Common"/"Pack"/"permanent_2d_UsEnglish.pack",pack_of(msbt({{"00122","small key"},{"01000","Hello, boy!"},{"00165","DRC Small Key"}})));
+  put(root/"textmod"/"Common"/"Pack"/"permanent_2d_UsEnglish.pack",pack_of(msbt({{"01000","Hello, girl!"}})));
+  randomizer::overlay_root()=(root/"seed").string();
+  mods::text_merge::set_cache_dir(root/"cache");
+  if(on)mods::content::activate(mods::content::index(root/"textmod"));
+  auto read_pack=[&](const std::string& guest){auto h=guest_open(guest);std::string all,part;while(!(part=guest_read(h,4096)).empty())all+=part;guest_close(h);return text_fixture::texts(text_fixture::Bytes(all.begin(),all.end()),"message");};
+  for(auto guest:{"/vol/content/Cafe/JP/Pack/permanent_2d_UsEnglish.pack","/vol/content/Common/Pack/permanent_2d_UsEnglish.pack"}){
+   if(!on&&std::string(guest).find("Cafe/JP")!=std::string::npos)continue;  // only the mod has that one
+   auto t=read_pack(guest);
+   assert(t.size()==3&&t.at("00165")=="DRC Small Key"&&t.at("00122")=="small key");  // the seed's messages stay
+   assert(t.at("01000")==(on?"Hello, girl!":"Hello, boy!"));                       // the mod's line wins
+  }
+  randomizer::overlay_root().clear();
+ }
+ fs::remove_all(root);
 #ifdef _WIN32
  VirtualFree(memory,0,MEM_RELEASE);
 #else

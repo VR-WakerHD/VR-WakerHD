@@ -31,7 +31,21 @@
 #        variant: cd android && ./gradlew -PwwhdVr assembleVrRelease),
 #        TARGET (default none; steamframe-lepton: Steam Frame - Lepton, docs/VR_STEAM_FRAME.md: VR=1 for Lepton's
 #        Android 11, API 30, its own build folder (game-steamframe-lepton) and app/libs-steamframe-lepton, for
-#        ./gradlew -PwwhdVr assembleSteamframeLeptonRelease)
+#        ./gradlew -PwwhdVr assembleSteamframeLeptonRelease),
+#        DECOMP=1: the decomp build (docs/decomp-build.md; WWHD_DECOMP=ON) into OUT (default
+#        android/build-decomp) and android/app/libs-decomp, for Gradle -PwwhdLibsDir=libs-decomp (with
+#        -PwwhdDebugSuffix=.decomp it installs next to the normal build); GEN_DIR must then come from
+#        recomp.py --decomp-hooks; DECOMP_DIR (default decomp, the submodule) and DECOMP_GAME (default
+#        game: your USA game) as WWHD_DECOMP_DIR and WWHD_DECOMP_GAME; DECOMP_FAST=1 with DECOMP=1: the decomp
+#        build's fast mode (WWHD_DECOMP_FAST, cmake/Decomp.cmake); DECOMP_RUNTIME_ONLY=1 with DECOMP=1: only the
+#        runtime built for it, no game units and no game (WWHD_DECOMP_RUNTIME_ONLY: the release's decomp parts,
+#        tools/android/package_runtime.py --decomp-build), nothing copied into the app,
+#        STABLE_SRC=1: one build folder OUT for several worktrees: CMake reads the source tree through the link
+#        OUT/src (and DECOMP_DIR through OUT/decomp-src), which tools/decomp_build/stable_src.py points at this
+#        worktree first, setting the file times so that ninja rebuilds only files whose content differs from the
+#        last build's. Paths in commands and generated files are then the same for every worktree (no rehome
+#        step; ccache hits across worktrees, CCACHE_BASEDIR=OUT; gen.py / native_rules.py / the declaration table
+#        skip unchanged inputs). A build folder configured without it needs a new OUT once.
 # The game code in build/gen is generated from your own game (tools/recomp/recomp.py) and stays on
 # your machine; the APK built from it contains it and must not be distributed. CI builds this with
 # placeholder code (tools/recomp/stubgen.py) only to check that it compiles.
@@ -67,15 +81,23 @@ cmake="$(command -v cmake || true)"
 ninja="$(command -v ninja || true)"
 [ -n "$ninja" ] || ninja="$(dirname "$cmake")/ninja$exe"
 vr="${VR:-0}"
-out="${OUT:-$here/build}/game"
+decomp="${DECOMP:-0}"
+libdir=libs
+if [ "$decomp" = 1 ]; then
+    out_root="${OUT:-$here/build-decomp}"; libdir=libs-decomp
+else
+    out_root="${OUT:-$here/build}"
+fi
+out="$out_root/game"
 [ "$vr" = 1 ] && out="$out-vr"
-[ -n "$target" ] && out="${OUT:-$here/build}/game-$target"
+[ -n "$target" ] && out="$out_root/game-$target"
 pgo="${PGO:-}"
 [ "$pgo" = generate ] && out="$out-pgo-gen"
-# a standalone headset's VR build (Quest, Android XR; not a TARGET such as Lepton): tuned for the Quest 3 and ThinLTO
+# a standalone headset's VR build (Quest, Android XR, and Steam Frame - Lepton since 2026-12-09: the Quest's improvements
+# brought to the Steam Frame, the same mobile chip family; not other TARGETs): tuned for the Quest 3's cores and ThinLTO
 # by default (the user's choice, 2026-11-03), each turned off with CPU=generic or LTO=0
 vr_default=0
-[ "$vr" = 1 ] && [ -z "$target" ] && vr_default=1
+[ "$vr" = 1 ] && { [ -z "$target" ] || [ "$target" = steamframe-lepton ]; } && vr_default=1
 if [ "$vr_default" = 1 ]; then cpu="${CPU:-quest3}"; lto="${LTO:-1}"; else cpu="${CPU:-generic}"; lto="${LTO:-0}"; fi
 flags=()
 # (a VR build names its flags every time: CMake keeps them in the build folder's cache, so CPU=generic or LTO=0 there
@@ -85,6 +107,13 @@ if [ "$cpu" = quest3 ]; then
     # (the game code keeps -ffp-contract=off, CMakeLists.txt: the tuning never contracts its floating point)
     flags=("-DCMAKE_C_FLAGS=-march=armv8.2-a -mtune=cortex-a78" "-DCMAKE_CXX_FLAGS=-march=armv8.2-a -mtune=cortex-a78")
 elif [ "$cpu" != generic ]; then flags=("-DCMAKE_C_FLAGS=-mcpu=$cpu" "-DCMAKE_CXX_FLAGS=-mcpu=$cpu"); fi
+# MAP_SOURCE=1 (a release): this machine's folders are written as "." and "ndk" in the objects (file names in messages),
+# so the runtime package setup downloads holds no home folder. The packagers leave the maps out of their flags
+if [ "${MAP_SOURCE:-0}" = 1 ]; then
+    maps="-ffile-prefix-map=$root=. -ffile-prefix-map=$ndk=ndk"
+    if [ ${#flags[@]} = 0 ]; then flags=("-DCMAKE_C_FLAGS=" "-DCMAKE_CXX_FLAGS="); fi
+    flags=("${flags[0]} $maps" "${flags[1]} $maps")
+fi
 if [ "$lto" = 1 ]; then flags+=(-DWWHD_LTO=ON); elif [ "$vr_default" = 1 ]; then flags+=(-DWWHD_LTO=OFF); fi
 if [ "$vr" = 1 ]; then flags+=(-DWWHD_ANDROID_VR=ON); else flags+=(-DWWHD_ANDROID_VR=OFF); fi
 # (named every time, as LTO: the build folder's cache would keep the last profile)
@@ -95,22 +124,48 @@ elif [ -n "$pgo" ]; then
 else flags+=(-DWWHD_PGO_GENERATE=OFF "-DWWHD_PGO_USE="); fi
 [ "$target" = steamframe-lepton ] && flags+=(-DWWHD_STEAM_FRAME_LEPTON=ON)
 if [ -n "${WWHD_VERSION:-}" ]; then flags+=("-DWWHD_VERSION=$WWHD_VERSION"); fi
+src="$root"
+decomp_dir="${DECOMP_DIR:-$root/decomp}"
+if [ "${STABLE_SRC:-0}" = 1 ]; then
+    mkdir -p "$out_root"
+    out_root="$(cd "$out_root" && pwd)"; out="$out_root/$(basename "$out")"  # (VR fork: keeps -vr, game-<target>, -pgo-gen)
+    src="$out_root/src"
+    if [ -f "$out/CMakeCache.txt" ] && ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$src" "$out/CMakeCache.txt"; then
+        echo "STABLE_SRC=1: $out was configured from $(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$out/CMakeCache.txt"), not $src: use a new OUT"
+        exit 2
+    fi
+    links=("src=$root")
+    if [ "$decomp" = 1 ]; then links+=("decomp-src=$decomp_dir"); decomp_dir="$out_root/decomp-src"; fi
+    python3 "$root/tools/decomp_build/stable_src.py" "$out_root" "${links[@]}"
+    if [ "$decomp" = 1 ]; then flags+=("-DWWHD_DECOMP_CCACHE_BASEDIR=$out_root"); fi
+fi
+runtime_only="${DECOMP_RUNTIME_ONLY:-0}"
+if [ "$decomp" = 1 ] && [ "$runtime_only" = 1 ]; then
+    # the release's decomp parts (tools/android/package_runtime.py --decomp-build): the runtime built for the decomp
+    # build without game units and without the game (WWHD_DECOMP_RUNTIME_ONLY); nothing is copied into the app
+    flags+=(-DWWHD_DECOMP=ON "-DWWHD_DECOMP_DIR=$decomp_dir" -DWWHD_DECOMP_RUNTIME_ONLY=ON)
+    if [ "${DECOMP_FAST:-0}" = 1 ]; then flags+=(-DWWHD_DECOMP_FAST=ON); else flags+=(-DWWHD_DECOMP_FAST=OFF); fi
+elif [ "$decomp" = 1 ]; then
+    flags+=(-DWWHD_DECOMP=ON "-DWWHD_DECOMP_DIR=$decomp_dir" "-DWWHD_DECOMP_GAME=${DECOMP_GAME:-$src/game}")
+    if [ "${DECOMP_FAST:-0}" = 1 ]; then flags+=(-DWWHD_DECOMP_FAST=ON); else flags+=(-DWWHD_DECOMP_FAST=OFF); fi
+fi
 
-echo "== game (libmain.so), NDK $(basename "$ndk"), API $api, CPU $cpu$([ "$lto" = 1 ] && echo ", ThinLTO")$([ -n "$pgo" ] && echo ", PGO $pgo")$([ "$vr" = 1 ] && echo ", VR (OpenXR)")${target:+, target $target}"
+echo "== game (libmain.so$([ "$decomp" = 1 ] && echo ', decomp build')), NDK $(basename "$ndk"), API $api, CPU $cpu$([ "$lto" = 1 ] && echo ", ThinLTO")$([ -n "$pgo" ] && echo ", PGO $pgo")$([ "$vr" = 1 ] && echo ", VR (OpenXR)")${target:+, target $target}"
 mkdir -p "$out"
 # (2026-11-27) no C++20 module scanning: in a new build folder CMake made a target for the host's own libstdc++ module
 # (/usr/include/c++/16/bits/std.cc) inside the SDL build, which the NDK's compiler cannot build ("bits/stdc++.h" not
 # found); nothing here uses modules
-"$cmake" -S "$root" -B "$out" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+"$cmake" -S "$src" -B "$out" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
     "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" "-DANDROID_ABI=$abi" \
     "-DANDROID_PLATFORM=android-$api" -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release \
     -DWWHD_BUNDLED_DEPS=ON "-DWWHD_QUEST_THEATER=${QUEST_THEATER:-$([ "$vr" = 1 ] && echo OFF || echo ON)}" \
-    "-DGEN_DIR=${GEN_DIR:-$root/build/gen}" ${flags[@]+"${flags[@]}"} > "$out.log"
+    "-DGEN_DIR=${GEN_DIR:-$src/build/gen}" ${flags[@]+"${flags[@]}"} > "$out.log"
 # (the VR build opens its own OpenXR session: the Quest theater's is left out unless QUEST_THEATER=ON)
 targets=(wwhd wwhd_yaz0)
 [ "$vr" = 1 ] && targets+=(vrlauncher wwhd-extract)  # the VR launcher (the app's first screen) and its extractor
 "$cmake" --build "$out" -j "$jobs" --target "${targets[@]}" >> "$out.log" 2>&1 || { tail -40 "$out.log"; exit 1; }
-libs="$here/app/libs/$abi"
+if [ "$runtime_only" = 1 ]; then echo "decomp runtime parts in $out"; exit 0; fi
+libs="$here/app/$libdir/$abi"
 [ -n "$target" ] && libs="$here/app/libs-$target/$abi"  # (the flavor's own folder: android/app/build.gradle)
 mkdir -p "$libs"
 bin="$ndk/toolchains/llvm/prebuilt/$host"

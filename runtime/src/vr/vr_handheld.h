@@ -851,6 +851,14 @@ inline Pointer pick_pointer(const Pose& screen, const DeviceSize& d, Vec3 hand, 
 inline int touch_hand(int holding) { return holding < 0 ? -1 : 1 - holding; }
 
 constexpr int kScreenPixelsX = 854, kScreenPixelsY = 480;  // the GamePad screen
+// (2026-12-08) the overlay's close button (View::overlay): a disc in the screen's top right corner, its centre in screen
+// coordinates (0..1, v down) and its radius in screen heights; touched as the screen's other buttons are
+constexpr float kCloseU = 0.935f, kCloseV = 0.09f, kCloseR = 0.065f;
+inline bool close_button_hit(float u, float v) {
+    const float dx = (u - kCloseU) * float(kScreenPixelsX) / float(kScreenPixelsY), dy = v - kCloseV;
+    const float r = kCloseR * 1.3f;  // (a little larger than drawn: a fingertip's touch lands near, not on)
+    return dx * dx + dy * dy <= r * r;
+}
 
 // a point in tracking space on the device's screen: x, y across it (metres from its centre), depth in front of it
 inline Vec3 screen_local(const Pose& screen, Vec3 p) { return transform(inverse(screen), p); }
@@ -1079,6 +1087,10 @@ struct View {
     bool held = false;        // in the hand: the GamePad screen is on it (the floating panel is not shown meanwhile,
                               // except for the VR settings menu)
     bool docked = false;      // in no hand, in front of you (SongStand): its screen lit; the floating panel is as before
+    // (2026-12-09, the owner: "a copied overlay on to our tablet with the X button to close", "it should always be the
+    // full treasure map") the screen shows VR's own copy of the treasure chart (vr_chart_copy.h, composed from the game's
+    // pictures), with a close button in its top right corner (update_handheld). Never the game's TV picture
+    bool overlay = false;
     Pose pose;                // the device's frame (tracking space; origin the screen's centre on the front face)
     float scale = 1.0f;       // vr.gamepad.scale
     // feedback on the screen: the fingertip's dot (hover: faint, growing as it nears; touching: bright)

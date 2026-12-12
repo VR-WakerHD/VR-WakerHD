@@ -72,6 +72,10 @@ constexpr bool record_worker_default() { return false; }
 #endif
 bool producer_presentation_recording(); // producer-only scoped routing
 bool record_worker_active(); // producer only, under GX2 execution mutex
+#ifdef WWHD_VK_SMOOTH
+// MT recording stage 1 (record_mt.h): nothing pending and every published job replayed (render thread)
+bool record_worker_idle();
+#endif
 void start_record_worker();
 void stop_record_worker();
 PodCommands* record_worker_commands();

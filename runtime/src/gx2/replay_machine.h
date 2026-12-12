@@ -40,7 +40,7 @@ struct ChangeLog {
     // which changes without a log entry, a dynamic word; so the keyed bits always change through the log). Kept only
     // in a drawing thread's replay machine (keyed, ReplayMachine's constructor): the render thread's own log keeps none
     // (no work added there).
-    static constexpr uint32_t kGroups = 11;  // (kSgCount, static_assert in gx2_core.cpp)
+    static constexpr uint32_t kGroups = 13;  // (kSgCount, static_assert in gx2_core.cpp; 13 since upstream v0.6 split the output targets and shader-only output groups)
     uint64_t groupHash[kGroups] = {};
     uint64_t resets = 0;
     bool keyed = false;

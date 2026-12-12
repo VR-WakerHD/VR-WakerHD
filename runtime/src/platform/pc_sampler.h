@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // Where the threads that make the frames spend their CPU time (Android and Linux; nothing elsewhere), always on: a
 // Quest 3S player's logs had the game logic at 13 to 28 steps a second of 30 and the render thread at 25 to 38 us a
 // draw, and no log said which code took the time. (2026-11-27, the owner: "make the game logic run better".)
@@ -16,4 +17,15 @@ void add_current_thread(const char* tag);  // tag: "game", "render" (at most 4 t
 bool add_thread(long tid, const char* tag);
 // a thread the sampler follows already
 bool sampled(long tid);
+// (2026-12-06, the 90 fps investigation, plan B0) the game thread's frame type now (interp.cpp at each pass's start):
+// 0 a logic frame, 1 an in-between frame. Its samples are kept apart by it, and every 60 s the game thread's busiest
+// spots are logged for each type (named offline against the build's binary)
+void set_frame_kind(int kind);
+// (the heavy steps) the calling thread's sample count so far, and: its samples since `from` re-tagged as a slow logic
+// frame (a logic pass over its frame's time, known only at its end), logged apart from the other logic frames
+uint32_t sample_index();
+void mark_slow_since(uint32_t from);
+// (the spikes) the calling thread's samples since `from` as one log line (offsets in the game's binary, other
+// libraries by name): what it executed during one long frame
+void log_samples_since(uint32_t from, const char* what);
 }

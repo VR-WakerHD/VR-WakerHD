@@ -502,13 +502,20 @@ static void test_baton() {
         CHECK(go(t, c0, c0 + Vec3{0, 0.06f, 0}, 12) == D::None);
         CHECK(go(t, c0 + Vec3{0, 0.06f, 0}, c0 + Vec3{0, 0.09f, 0}, 6) == D::Up);
         CHECK(stay(t, c0 + Vec3{0, 0.09f, 0}, 60) == D::Up);
-        // straight back down to the middle: never down, the middle once there
+        // straight back down from a held Up (2026-12-05, Wind God's Aria's Up, Up, Down): down once it has gone a
+        // stroke's 8 cm, though it stops at the middle
         bool sawDown = false;
         for (int i = 1; i <= 18; ++i) {
             const D d = t.update(true, c0 + Vec3{0, 0.09f - 0.005f * float(i), 0}, 0, 0.102f, false, dt, false, {}, true);
             sawDown = sawDown || d == D::Down;
         }
-        CHECK(!sawDown && stay(t, c0, 40) == D::None);
+        CHECK(sawDown && stay(t, c0, 40) == D::Down);
+        // and straight back up from that Down, 9 cm: the middle, not up (a way back from a Down is unchanged: Earth God's
+        // Lyric's Down, Down, Middle)
+        go(t, c0, c0 + Vec3{0, 0.09f, 0}, 18);
+        CHECK(stay(t, c0 + Vec3{0, 0.09f, 0}, 40) == D::None);
+        go(t, c0 + Vec3{0, 0.09f, 0}, c0, 18);
+        stay(t, c0, 40);
         // a quick 9 cm flick in towards the body: left; out: right
         CHECK(go(t, c0, c0 + Vec3{-0.09f, 0, 0}, 4) == D::Left);
         stay(t, c0 + Vec3{-0.09f, 0, 0}, 30);
@@ -572,18 +579,15 @@ static void test_baton() {
         move(a, top, nearMid, 25);
         CHECK(hold(a, nearMid, 40) == D::None);
         CHECK(a.radius() > 0.12f);  // (the zone has grown with the moves)
-        // up again all the way, then straight back down: up held while the arm is still out past the zone, the
-        // middle once it is back in it
+        // up again all the way, then a swing straight back down that stops at the middle: Down (2026-12-05, Wind God's
+        // Aria at the fast beat: the swing down from a whole-arm raise had read as the middle)
         const Vec3 high = c0 + Vec3{0.02f, 0.45f, 0};
         CHECK(move(a, nearMid, high, 25) == D::Up);
-        bool upHeld = true;
-        for (int i = 1; i <= 25; ++i) {
-            const Vec3 at = high + (c0 - high) * (float(i) / 25.0f);
-            const D dd = a.update(true, at, 0, 0.102f, false, dt, false, {}, true);
-            if (at.y - c0.y > 0.20f && dd != D::Up) upHeld = false;
-        }
-        CHECK(upHeld);
-        CHECK(hold(a, c0, 40) == D::None);
+        CHECK(move(a, high, c0, 25) == D::Down);
+        CHECK(hold(a, c0, 40) == D::Down);
+        // from that Down a stroke out: the right sweep below gives its way
+        move(a, c0, c0 + Vec3{0, 0.005f, 0}, 2);
+        hold(a, c0 + Vec3{0, 0.005f, 0}, 20);
         // a long sweep out to the right, back, then down all the way
         const Vec3 right = c0 + Vec3{0.50f, 0.05f, 0};
         CHECK(move(a, c0, right, 25) == D::Right);
@@ -1141,6 +1145,20 @@ static void test_vr_ui() {
     CHECK(classify(menu, 2) == Area::Other && classify(nullptr, 0) == Area::Other);
     const Link deep[] = {{"L_CommandA_00", false, false}, {"N_TV_00", true, true}};  // not the root's child: not the prompt
     CHECK(classify(deep, 2) == Area::Hud);
+    {
+        // the Auction's A meter: an aspect HUD rule, shown all the same (the bid round's display)
+        const Link meter[] = {{"P_Meter_00", false, false}, {"N_Meter_00", false, true}, {"N_All_00", true, false}};
+        CHECK(classify(meter, 3) == Area::Other);
+    }
+    {
+        // the mini-games' displays in the main HUD: shown only while the game runs a mini-game (its type not 0)
+        CHECK(!minigame_display_shown("L_Time_00", 0, false) && !minigame_display_shown("L_RupySwordCounter_00", 0, false));
+        CHECK(minigame_display_shown("L_Time_00", 7, false) && minigame_display_shown("L_RupySwordCounter_00", 6, false));
+        // the rest of the HUD never, mini-game or not
+        CHECK(!minigame_display_shown("N_TV_00", 6, false) && !minigame_display_shown("L_Rupy_00", 1, false));
+        // the boat race's final time only in its result layout (BoatRaceResult_00 is the only layout with N_Time_00)
+        CHECK(minigame_display_shown("N_Time_00", 0, true) && !minigame_display_shown("N_Time_00", 1, false));
+    }
     // no VR session: everything as the game draws it
     const State off{};
     for (Area a : {Area::Hud, Area::ActionPrompt, Area::MessageAnchor, Area::Other}) CHECK(action(a, true, off) == UiAction::Game);
@@ -1195,6 +1213,7 @@ static void test_vr_ui() {
     // the haze's effects by id: o kagerou00, heatfloor00/01; not the fire hole's shimmer (0xC06B, taken out 2026-11-28)
     // nor the fire's own particles (0x805A/0x805B)
     CHECK(heat_haze_effect(0x4004) && heat_haze_effect(0x8120) && heat_haze_effect(0x814C));
+    CHECK(heat_haze_effect(0xC06C) && heat_haze_effect(0xC06D) && heat_haze_effect(0x445B));
     for (uint16_t id : {0xC06B, 0x805A, 0x805B, 0xC1D6, 0x0000}) CHECK(!heat_haze_effect(id));
     {
         HazeEmitters h;

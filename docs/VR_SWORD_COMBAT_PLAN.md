@@ -673,3 +673,64 @@ rocks 0x1C6 and 0x1C7, barrels 0x1C8), and never anything he can talk to (0x2 or
 as the project's own actors set them (mod_actor.cpp: 0xA a character with a prompt, 4 combat, 0x10 carry; lock_on.cpp
 picks enemies by 0x4). Extras have none of these: left alone. Push blocks keep the game's own push.
 `[vr push] actor ... left alone by the push: ...` logs each kind once with its flags.
+
+### Diagonal upward swings counted as upward (2026-12-05)
+
+The owner, with a video and a Windows log (c0d6cd5): "all my diagonal North East, and North west angled upward hits are
+all getting false hits": with Upward swings off, retracting the hand up and to the side still cut. The log's swing ends
+of those cuts: the blade's tip 0.36-0.71 m across for 0.53-0.82 m up (backward 0.12-0.82 m), 19 cuts; the straight
+upward swings caught had hand ratios of only 2.2-2.3 against the rule's 2. `upward_path` (vr_swing.h) asked up > 2 x
+|across| (within 27 degrees of straight up), so a diagonal was not upward and cut. Now up >= 0.7 x |across|
+(`kUpwardSlope`: rising at 35 degrees or steeper; a 45 degree diagonal is 1.0), the rest unchanged (at least 5 cm up, at
+most 10 cm forward). Upward swings on/off now decides the diagonals too. The cut line now logs the hand's path
+(`... ; the hand's path N m up, N across, N forward`), so the next log shows the path the rule judged for every cut.
+
+### The bat keeps its orientation when pushed (2026-12-05)
+
+The owner: pushing the bat enemy turns it upside down; for this enemy the push should not change its orientation. The
+log (c0d6cd5): kind 00D7, the only enemy pushed, staggered 104 times. Each stagger kicks the push's lean (up to
+`staggerLeanDeg`, 26 degrees), drawn into the actor's shape angle about x and z for the step and taken off at the next
+step's start only where the angle is still ours (`blade_push_step_start`); the bat's own code sets its body's tilt as it
+flies, so the lean stayed and each stagger added to it. Now kind 00D7 gets no turn and no lean from the push (it is
+still moved).
+
+### Medli never pushed (2026-12-05)
+
+The owner, with a log: "our do not push NPC logic isnt working, Medli still gets pushed". `push_allowed` lets in enemies,
+things Link can carry and throwables, unless the game lets him talk to them. Medli (kind 016F) was left alone at first
+(attention flags 0), then pushed (force 180, the game's weight 254) and lifted once Link could carry her in the Earth
+Temple: her carry flag let her in, with no talk flag then. A companion Link carries is now never pushed (kind 016F),
+whatever her flags; logged once as "a companion (Medli)". Makar too (asked for the same day): both are read from the game's own object name table at the first push step
+(dStage_searchName: Medli "Md1", Makar "Cb1"; logged as "companions never pushed: Medli (Md1) kind N, Makar (Cb1) kind N"),
+Medli also by the kind seen in the log.
+
+### Poes never pushed (2026-12-05)
+
+The owner, with a log: "ghost enemies like the poes can be pushed too, they are ghosts so we should put them on the
+ignore list". The Earth Temple log had 104 push lines on kind 00D4, the Poe (daPw_c, profile 0xD4, as aspect.cpp's
+possession code knows it). `push_allowed` now leaves it alone, whatever its flags; logged once as "a ghost (a Poe)".
+The sword's hits on it are the game's own and unchanged.
+
+### Flying enemies keep their orientation (2026-12-05)
+
+The owner: "the Kargaroc, Keese, Peahat, are all flying enemies, and we should make sure they don't rotate when we push
+them, see what we did for bats". The bat was the Keese (00D7). The push's turn and lean are now skipped for the Keese
+00D7 (normal and fire), the Peahat 00D1 (the Seahat is the same class) and the Kargaroc 00B5, the game's profiles from
+story_enemy_ownership.cpp's descriptors and story_enemies_more.h's Kargaroc row, and the Bubble 00CF (asked for: the Red
+Bubble; the Blue Bubble is the same class). The push still moves them.
+
+### Wizzrobes never pushed (2026-12-05)
+
+Asked for "like the ghost Poes": the Wizzrobe (profile 0xD0, story_enemies_more.h's Wizzrobe row) is left alone by the
+push, whatever its flags; its fireballs are the same class and are left alone with it. Logged once as "a Wizzrobe (or
+its fireball)". The sword's hits on it are the game's own and unchanged.
+
+### Frozen enemies pushed along the floor only (2026-12-06)
+
+A player's video and log: a Moblin frozen by an ice arrow (the game's "Pick Up" on it) was lifted by the push (9.4 units
+a step), given back to its own code mid-air, and its frozen self moved it down 10 units a step with no floor stop, three
+times; with four staggers and 27 degrees turned it tipped over and lay half under the floor. The push let it in by its
+carry flag, which freezing turns on. A frozen enemy (the carry flag with the enemy flag, or its kind seen as an enemy)
+is still pushed, along the floor only: never lifted, put back onto the floor when off it either way (up to 20 units a
+step), and never turned or tilted. Logged once per actor: "frozen (the game lets Link carry it) ... (attention flags N)",
+which shows the flags the next log has for it.

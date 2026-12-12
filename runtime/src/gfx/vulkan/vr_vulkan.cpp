@@ -769,6 +769,11 @@ namespace state_recovery {
 bool wanted() {
     static const bool v = [] {
         const char* e = std::getenv("WWHD_VR_STATE_LOG");
+#ifdef __ANDROID__
+        // (2026-12-11, a Quest 3S player's two logs: 10 switches each, xrEndFrame slow only because the cores were full)
+        // never on a Quest, whose runtime has no such state: the switches only stopped Auto Mode from judging its frames
+        if (quest_theater::device()) return e && *e == '1';
+#endif
         return !(e && *e == '0');
     }();
     return v;
@@ -1932,12 +1937,14 @@ void frame_begin() {
     // own clock there (runtime pacing PC-only since 2026-11-18, a scope choice), drifting against the headset's 90 Hz
     // frames (on PC 8.2-9.3 ms over 16 s); a Quest 3S log at Capped 30: real frames 4-6 refreshes apart 17-76 times per
     // 10 s, those frames 45-104 ms long with only 6-20 ms of render-thread work, the game at 19.5-29.4 steps/s.
-    // WWHD_VR_GRID_ANCHOR=0: the game's own clock as before
+    // WWHD_VR_GRID_ANCHOR=0: the game's own clock as before. (2026-12-09, the owner: the Quest's improvements brought to
+    // the Steam Frame) Steam Frame - Native too: runtime pacing is off there as on Android (runtime_pacing_wanted), so its
+    // grid ran on its own clock as the Quest's did; the anchor uses only the standard predicted display time
     static const bool questAnchor = [] {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(WWHD_STEAM_FRAME_NATIVE)
         const char* e = std::getenv("WWHD_VR_GRID_ANCHOR");
         const bool on = !(e && *e == '0');
-        LOG("[vr] the game's frame grid on a Quest: %s", on ? "anchored to the runtime's frames (each real frame's display "
+        LOG("[vr] the game's frame grid on a standalone headset: %s", on ? "anchored to the runtime's frames (each real frame's display "
             "time; WWHD_VR_GRID_ANCHOR=0: the game's own clock)" : "the game's own clock (WWHD_VR_GRID_ANCHOR=0)");
         return on;
 #else
@@ -2058,7 +2065,25 @@ void frame_begin() {
     vr::handheld::View handheldView;
     const bool handheldHeld = c.gamepadScreen == vr::GamePadScreen::Handheld && vr::handheld::view(handheldView) && handheldView.held;
     const bool menusPanel = c.gamepadScreen == vr::GamePadScreen::Menus || c.gamepadScreen == vr::GamePadScreen::Handheld;
-    const bool want = menu || c.gamepadScreen == vr::GamePadScreen::Always ||
+    // (2026-12-09, the owner: "I cannot see the save menu because i just see a giant paused screen infront of me ... you
+    // need to draw the tablet and save menu both OVER the paused screen") the save screen: the save menu is drawn on the
+    // GamePad picture (SequenceWindow_00), the TV picture shows the pause screen (Pause_00), which is the game's UI layer:
+    // the head-locked quad over the eyes (the handheld device among them). The GamePad panel is composited after the UI
+    // layer (openxr_session.cpp end_frame's order), so while the save screen is open (gfx::display_vr_tablet_overlay_
+    // wanted: scenes 1049ED08/ED34) the panel shows the GamePad picture over the pause screen: on the handheld device's
+    // screen while it is out (its place and size each frame, as drawn: the device's frame is the screen's centre on its
+    // front face, +z out), else where the menus' panel goes
+    const bool saveScreen = gfx::display_vr_tablet_overlay_wanted();
+    {
+        static bool was = false;
+        if (saveScreen != was) {
+            was = saveScreen;
+            g_panelShown = false;  // (placed again for it)
+            LOG("[vr] save screen %s", saveScreen ? "open: the GamePad picture (the save menu) shown over the pause screen"
+                                                  : "closed: the GamePad panel as before");
+        }
+    }
+    const bool want = menu || saveScreen || c.gamepadScreen == vr::GamePadScreen::Always ||
                       (menusPanel && !handheldHeld && gfx::display_vr_gamepad_panel_open());
     if (want && g_frame && v.valid && (!g_panelShown || c.menuPlacement == vr::MenuPlacement::Head)) {
         const float aspect = menu ? float(kMenuPanelHeight) / float(kMenuPanelWidth)
@@ -2073,6 +2098,22 @@ void frame_begin() {
         if (!g_panelShown)
             LOG("[vr] GamePad screen shown %.2f m ahead, %.2f m wide (%s)", double(c.menuDistance), double(g_panel.width),
                 c.menuPlacement == vr::MenuPlacement::Gaze ? "where you look" : c.menuPlacement == vr::MenuPlacement::Head ? "following the head" : "ahead");
+    }
+    // (the save screen with the handheld device out) the panel on the device's screen, each frame
+    if (saveScreen && !menu && v.valid && vr::handheld::view(handheldView) && handheldView.visible) {
+        const vr::handheld::View d = vr::handheld::as_drawn(handheldView, v.head.position);
+        const float aspect = R.drc.scan ? float(R.drc.scan->extent.height) / float(std::max(1u, R.drc.scan->extent.width)) : 480.0f / 854.0f;
+        g_panel.pose = d.pose;
+        g_panel.width = vr::handheld::DeviceSize{}.screenWidth * d.scale;
+        g_panel.height = g_panel.width * aspect;
+        g_panel.curvature = 0.0f;
+        g_panel.distance = vr::length(d.pose.position - v.head.position);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("[vr] save screen: the save menu on the handheld GamePad's screen, over the pause screen (%.2f m wide, %.2f m "
+                "away)", double(g_panel.width), double(g_panel.distance));
+        }
     }
     g_panelShown = want && (g_panelShown || v.valid);
     // (2026-11-21, a player: with the handheld GamePad out the menu did not appear on it) the GamePad screen counts as

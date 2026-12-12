@@ -291,7 +291,7 @@ ShaderCompileResult ShaderCompileTicket::consume() {
     return std::move(state_->result);
 }
 std::optional<ShaderCompileTicket> request_shader_compile(const std::string& source,
-    ShaderStage stage, uint64_t frame, uint64_t key, bool background) {
+    ShaderStage stage, uint64_t frame, uint64_t key, bool background, bool overflow) {
     if (source.size() > 4 * 1024 * 1024)
         throw std::runtime_error("shader compiler source exceeds 4 MiB");
     if (!background) {
@@ -305,7 +305,7 @@ std::optional<ShaderCompileTicket> request_shader_compile(const std::string& sou
     std::lock_guard lock(c.mutex);
     if (c.stopped && c.thread.joinable())
         throw std::runtime_error("shader compiler shutdown in progress");
-    if (c.queue.size() >= 8) return std::nullopt;
+    if (c.queue.size() >= 8 && !overflow) return std::nullopt;
     auto state = std::make_shared<ShaderCompileTicket::State>();
     auto job = std::make_shared<Job>(Job{source, stage, frame, key, state});
     if (!c.thread.joinable()) { c.stopped = false; c.thread = std::thread(run, std::ref(c)); }

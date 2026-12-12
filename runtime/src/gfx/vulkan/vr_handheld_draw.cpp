@@ -6,10 +6,16 @@
 // near with back faces culled (each part is convex), lit by one light from above. The screen samples the GamePad
 // picture as the panel's blit copies it (its values as they are); the body's colours are linear, encoded for a
 // non-sRGB target. A fingertip near the screen shows as a soft glow under it, stronger on contact.
+#ifdef WWHD_VR  // (the whole file: a VR build's renderer part)
 #include "vr_handheld_draw.h"
+#include "vr_mesh_buffer.h"
 #include "vr_god_hands_draw.h"
+#include "stereo.h"
+#include "aspect.h"
+#include "vr/vr.h"
 #include "vr/vr_canvas.h"
 #include "vr/vr_handheld_skin.h"
+#include "vr/vr_chart_copy.h"
 #include "mods/guest_png.h"
 #include "platform/host.h"
 
@@ -38,8 +44,8 @@ struct Params {
     float mvp[16];
     float light[4];   // xyz: towards the light in the device's frame
     float touch[4];   // u, v, state (0 none, 1 hover, 2 touching), how near (0..1)
-    float flags[4];   // srgb target, screen on, aligned (going back in), -
-    float uvs[4];     // the picture's part: u, v scale
+    float flags[4];   // srgb target, screen on (2: with the overlay's close button), aligned (going back in), face
+    float uvs[4];     // the picture's part: u, v scale, then its offset (the overlay's crop of the UI layer)
 };
 static_assert(sizeof(Params) == 128, "push constants: 128 bytes at most everywhere");
 
@@ -49,8 +55,10 @@ static_assert(sizeof(Params) == 128, "push constants: 128 bytes at most everywhe
 // lighting as runtime/tools/handheld_render.cpp, the offline render. flags.w: the face's picture is there
 std::string fragment_source() {
     const vr::handheld::DeviceSize d;
-    char head[160];
-    std::snprintf(head, sizeof head, "#version 450\nconst float SW = %.6f, SH = %.6f;\n", double(d.width), double(d.height));
+    char head[256];
+    std::snprintf(head, sizeof head, "#version 450\nconst float SW = %.6f, SH = %.6f;\nconst float XU = %.6f, XV = %.6f, XR = %.6f;\n",
+                  double(d.width), double(d.height), double(vr::handheld::kCloseU), double(vr::handheld::kCloseV),
+                  double(vr::handheld::kCloseR));
     return std::string(head) + R"glsl(
 layout(location=0) in vec3 n;
 layout(location=1) in vec2 uv;
@@ -68,7 +76,17 @@ float vn(vec2 p) {
 void main() {
  vec3 col;
  if (mat == 1) {
-  col = pc.flags.y > 0.5 ? texture(screenTex, uv * pc.uvs.xy).rgb : vec3(0.008, 0.01, 0.012);
+  col = pc.flags.y > 0.5 ? texture(screenTex, pc.uvs.zw + uv * pc.uvs.xy).rgb : vec3(0.008, 0.01, 0.012);
+  // (2026-12-08) the overlay's close button (vr_handheld.h kCloseU/V/R): a dark red disc with a white ring and a white X
+  if (pc.flags.y > 1.5) {
+   vec2 q = (uv - vec2(XU, XV)) * vec2(854.0 / 480.0, 1.0);
+   float r = length(q);
+   col = mix(col, vec3(0.32, 0.02, 0.02), 0.92 * smoothstep(XR, XR - 0.004, r));
+   col = mix(col, vec3(1.0), 0.85 * smoothstep(0.005, 0.0, abs(r - XR + 0.004)));
+   vec2 a = abs(q);
+   float x = (1.0 - smoothstep(0.006, 0.010, abs(a.x - a.y) * 0.7071)) * step(max(a.x, a.y), XR * 0.5);
+   col = mix(col, vec3(1.0), x);
+  }
   // the pointer under the fingertip (its distance in screen heights), red (the headset, 2026-11-22: "i can't see the
   // pointer on the touch screen make it red so its clearer"; it was a faint light-blue glow added to the picture):
   // hovering, a red ring that closes in and fills as the finger nears; touching, a solid red dot with a white core
@@ -124,6 +142,13 @@ void main() {
 
 // the vertex shader, with the mesh written in as constants (vr_handheld.h build_mesh at scale 1)
 std::string vertex_source() {
+    if (vr_mesh_buffer::wanted())  // (a Quest: from the vertex buffer, vertex_data)
+        return "#version 450\nlayout(push_constant) uniform P { mat4 mvp; vec4 light; vec4 touch; vec4 flags; vec4 uvs; } pc;\n"
+               "layout(location=0) in vec4 a;\nlayout(location=1) in vec4 b;\n"
+               "layout(location=0) out vec3 n;\nlayout(location=1) out vec2 uv;\nlayout(location=2) flat out int mat;\n"
+               "layout(location=3) out vec3 lp;\n"
+               "void main() {\n n = b.xyz;\n uv = vec2(mod(b.w, 2.0), floor(b.w * 0.5));\n mat = int(a.w + 0.5);\n lp = a.xyz;\n"
+               " gl_Position = pc.mvp * vec4(a.xyz, 1.0);\n}\n";
     const vr::handheld::Mesh m = vr::handheld::build_mesh();
     const size_t n = m.v.size();
     std::string s = "#version 450\nlayout(push_constant) uniform P { mat4 mvp; vec4 light; vec4 touch; vec4 flags; vec4 uvs; } pc;\n";
@@ -151,6 +176,18 @@ std::string vertex_source() {
     return s;
 }
 
+// (a Quest) the same mesh for the vertex buffer, 8 floats a vertex: point and material, normal and the picture's corner
+// (u + 2 v, whole numbers, rounded as the constants were written)
+std::vector<float> vertex_data() {
+    const vr::handheld::Mesh m = vr::handheld::build_mesh();
+    std::vector<float> out;
+    out.reserve(m.v.size() * 8);
+    for (const auto& v : m.v)
+        out.insert(out.end(), {float(v.p.x), float(v.p.y), float(v.p.z), float(v.material), float(v.n.x), float(v.n.y),
+                               float(v.n.z), std::round((v.u + 2.0f * v.v) * 10.0f) / 10.0f});
+    return out;
+}
+
 // the pass's depth (the touching hand's shape): one image, as large as the largest part drawn into, cleared each pass
 constexpr VkFormat kDepthFormat = VK_FORMAT_D16_UNORM;  // (required as a depth attachment everywhere; 0.2 mm at 30 cm)
 constexpr float kNear = 0.02f;  // (m) the projection's near end: nearer is clipped
@@ -174,6 +211,7 @@ vr::handheld::Mesh g_mesh;                            // (the parts' ranges and 
 // that 10 s window against 6 us after)
 std::mutex g_pipeMu;                      // g_pipelines, g_mesh and the words (the worker writes them)
 std::vector<uint32_t> g_vsWords, g_fsWords;
+VkBuffer g_vertices = VK_NULL_HANDLE;     // (a Quest) the mesh, made with the words
 std::atomic<int> g_warm{0};               // 0 not asked, 1 the worker making them, 2 done (or failed: made when needed)
 std::atomic<bool> g_warmWanted{false};    // (game thread) the handheld GamePad is in use: make them
 
@@ -186,6 +224,8 @@ bool compile_words() {
         LOG("[vr handheld] shader failed to compile: %s", (e1.empty() ? e2 : e1).c_str());
         return false;
     }
+    if (vr_mesh_buffer::wanted() && !g_vertices && !(g_vertices = vr_mesh_buffer::make(vertex_data(), "handheld GamePad")))
+        return false;
     g_vsWords = std::move(vs), g_fsWords = std::move(fs);
     return true;
 }
@@ -261,6 +301,8 @@ VkPipeline make_pipeline(VkFormat format, bool worker) {
             stages[i].pName = "main";
         }
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vr_mesh_buffer::Input input;
+        if (g_vertices) input.fill(vi, 4);
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -373,6 +415,7 @@ void start_skin() {
     int expect = 0;
     if (!g_skinState.compare_exchange_strong(expect, 1)) return;
     std::thread([] {
+        vr_mesh_buffer::name_worker("VR tablet face");
         const auto t0 = std::chrono::steady_clock::now();
         // (optional) the owner's plaque picture next to the executable (kept out of the repository: vr_handheld_skin.h)
         vr::handheld::PlaqueImage plaque;
@@ -394,6 +437,78 @@ void start_skin() {
         g_skinState.store(2, std::memory_order_release);
     }).detach();
 }
+// (2026-12-09, View::overlay) VR's copy of the treasure chart (vr/vr_chart_copy.h) in an image of its own, the screen's
+// shape, display-encoded values as the GamePad picture holds them (an sRGB format when the picture's is one); a new
+// chart picture copied in when its generation changes (render thread, before the pass). Its view once it holds one
+VkImage g_chartImage = VK_NULL_HANDLE;
+VkDeviceMemory g_chartMemory = VK_NULL_HANDLE;
+VkImageView g_chartView = VK_NULL_HANDLE;
+uint64_t g_chartGeneration = 0, g_chartRequest = 0;
+bool g_chartFailed = false, g_chartWritten = false;
+VkImageView chart_picture(VkCommandBuffer cmd, bool srgbPicture) {
+    if (g_chartFailed) return VK_NULL_HANDLE;
+    vr::chart_copy::Picture pic;
+    const bool fresh = vr::chart_copy::latest(pic, g_chartGeneration);
+    if (!fresh) return g_chartWritten ? g_chartView : VK_NULL_HANDLE;
+    auto fail = [](const char* why) {
+        LOG("[vr handheld] the chart copy's image not made (%s): the GamePad picture shown instead", why);
+        g_chartFailed = true;
+        return VkImageView(VK_NULL_HANDLE);
+    };
+    if (!g_chartImage) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = srgbPicture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {vr::chart_copy::kWidth, vr::chart_copy::kHeight, 1};
+        ii.mipLevels = ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateImage(R.device, &ii, nullptr, &g_chartImage) != VK_SUCCESS) return fail("image");
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(R.device, g_chartImage, &req);
+        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mi.allocationSize = req.size;
+        mi.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(R.device, &mi, nullptr, &g_chartMemory) != VK_SUCCESS ||
+            vkBindImageMemory(R.device, g_chartImage, g_chartMemory, 0) != VK_SUCCESS)
+            return fail("memory");
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = g_chartImage;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = ii.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(R.device, &vi, nullptr, &g_chartView) != VK_SUCCESS) return fail("view");
+    }
+    const UploadSlice up = allocate_upload(pic.rgba.size(), 16);
+    if (!up.mapped) return g_chartWritten ? g_chartView : VK_NULL_HANDLE;  // (no upload space this frame: the next one)
+    std::memcpy(up.mapped, pic.rgba.data(), pic.rgba.size());
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = g_chartWritten ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = g_chartWritten ? VK_ACCESS_SHADER_READ_BIT : 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = g_chartImage;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                 nullptr, 1, &b);
+    VkBufferImageCopy region{};
+    region.bufferOffset = up.offset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {vr::chart_copy::kWidth, vr::chart_copy::kHeight, 1};
+    record::vkCmdCopyBufferToImage(cmd, up.buffer, g_chartImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                                 nullptr, 1, &b);
+    g_chartWritten = true;
+    g_chartGeneration = pic.generation, g_chartRequest = pic.request;
+    return g_chartView;
+}
+
 // (render thread, before the pass) the painted face into its image, once: the copy recorded in cmd. True once it is there
 bool upload_skin(VkCommandBuffer cmd) {
     const int state = g_skinState.load(std::memory_order_acquire);
@@ -542,6 +657,7 @@ void prewarm(VkFormat format) {
     start_skin();  // (the face: painted on its own thread)
     vr_god_hands_draw::prewarm_depth(format, kDepthFormat);  // (the touching hand's shape in the pass's depth)
     std::thread([format] {
+        vr_mesh_buffer::name_worker("VR tablet pipe");
         const auto t0 = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(g_pipeMu);
@@ -593,6 +709,25 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
     if (!view) return false;
     start_skin();  // (the face's picture: painted once on its own thread)
     const bool skinReady = upload_skin(cmd);
+    // (2026-12-09, View::overlay: VR's copy of the treasure chart, decoupled from the game's screens) the chart picture
+    // VR composed (vr/vr_chart_copy.h) filling the screen, with the close button; the GamePad picture with the close
+    // button until the first one is ready (a few milliseconds after the tap)
+    float crop[4] = {0, 0, 0, 0};
+    bool overlay = false;
+    VkImageView screenView = screen->view;
+    if (device.overlay && (device.held || device.docked)) {
+        overlay = true;
+        const VkFormat pf = screen->fmt.pixel;
+        if (VkImageView chart = chart_picture(cmd, pf == VK_FORMAT_R8G8B8A8_SRGB || pf == VK_FORMAT_B8G8R8A8_SRGB ||
+                                                       pf == VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+            chart && g_chartRequest == vr::chart_copy::requested()) {  // (the chart now open, not the one before)
+            screenView = chart;
+            crop[0] = crop[1] = 1.0f;  // (the whole image)
+        } else {
+            const uint32_t sw0 = shown.width ? shown.width : screen->extent.width, sh0 = shown.height ? shown.height : screen->extent.height;
+            crop[0] = float(sw0) / float(std::max(1u, screen->extent.width)), crop[1] = float(sh0) / float(std::max(1u, screen->extent.height));
+        }
+    }
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = R.descriptorPool;
@@ -602,7 +737,7 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
     transition_image(screen, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                      VK_ACCESS_SHADER_READ_BIT);
     // (binding 1, the face's picture: the screen's image stands in until it is there, flags.w 0: not sampled)
-    VkDescriptorImageInfo info[2] = {{g_sampler, screen->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    VkDescriptorImageInfo info[2] = {{g_sampler, screenView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                      {g_sampler, skinReady ? g_skinView : screen->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet write[2]{};
     for (int i = 0; i < 2; ++i) {
@@ -677,6 +812,10 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
             ++g_stats.notReady;
     }
     record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    if (g_vertices) {
+        const VkDeviceSize offset = 0;
+        record::vkCmdBindVertexBuffers(cmd, 0, 1, &g_vertices, &offset);
+    }
     record::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
     Params params{};
     const Mat4 mvp = mul(eyeVp, pose_matrix(device.pose, device.scale));
@@ -687,12 +826,13 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
     params.touch[2] = device.touching ? 2.0f : device.hover ? 1.0f : 0.0f;
     params.touch[3] = std::clamp(1.0f - device.distance / vr::handheld::Touch::kHover, 0.0f, 1.0f);
     params.flags[0] = srgb(format) ? 1.0f : 0.0f;
-    params.flags[1] = device.held || device.docked ? 1.0f : 0.0f;  // (the screen lights once it is in the hand, or docked)
+    params.flags[1] = device.held || device.docked ? (overlay ? 2.0f : 1.0f) : 0.0f;  // (lit once in the hand, or docked)
     params.flags[2] = device.aligned ? 1.0f : 0.0f;
     params.flags[3] = skinReady ? 1.0f : 0.0f;
     const uint32_t sw = shown.width ? shown.width : screen->extent.width, sh = shown.height ? shown.height : screen->extent.height;
     params.uvs[0] = float(sw) / float(std::max(1u, screen->extent.width));
     params.uvs[1] = float(sh) / float(std::max(1u, screen->extent.height));
+    if (overlay) params.uvs[0] = crop[0], params.uvs[1] = crop[1], params.uvs[2] = crop[2], params.uvs[3] = crop[3];
     record::vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
     // the parts far to near from this eye (the slab's screen right after the slab)
     const vr::Vec3 eyeLocal = vr::transform(vr::inverse(device.pose), eye.pose.position) * (1.0f / std::max(device.scale, 0.01f));
@@ -754,3 +894,4 @@ void forget_views() {
 }
 
 }  // namespace gfxvk::vr_handheld_draw
+#endif  // WWHD_VR

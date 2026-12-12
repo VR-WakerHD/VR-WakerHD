@@ -12,6 +12,7 @@
 #include "spirv_precision.h"
 
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -28,6 +29,13 @@ std::mutex g_mutex;
 std::condition_variable g_wake;
 std::deque<Job> g_jobs;
 std::thread g_thread;
+// (2026-12-08, Quest 3S players' logs, the ghosting at 28-30 fps on 90 Hz: the GPU driver's shader-compiler threads,
+// libllvm-qgl.so, spinning at about 160 % of a core in all, the whole session, on the three cores the game may use,
+// in every log born right after this builder started; this builder and the twins builder (multiview_pipeline.cpp) were the only ones that made pipelines
+// without a pipeline cache, and the number of those threads followed the number of such builders) a pipeline cache of
+// this builder's own, as the demand compiler has (pipeline_demand.cpp): made when its thread starts, used only by it
+// (no other thread touches it: no lock), destroyed when it stops. WWHD_VK_BUILDER_CACHE=0: no cache, as before
+VkPipelineCache g_cache = VK_NULL_HANDLE;
 bool g_stopping = false;
 std::atomic<uint64_t> g_built{0}, g_failed{0}, g_noDepth{0};
 
@@ -146,8 +154,8 @@ bool make_views(Job& job, uint32_t views, std::string& error, VkPipeline& pipeli
     for (int st = 0; st < 2; ++st) state.set_stage_module(st, modules[st]);
     VkGraphicsPipelineCreateInfo info = *state.get();
     info.layout = layoutOut;
-    // (no pipeline cache: the renderer's is not synchronized for another thread)
-    const VkResult result = vkCreateGraphicsPipelines(R.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipelineOut);
+    // (this builder's own pipeline cache, g_cache: the renderer's is not synchronized for another thread)
+    const VkResult result = vkCreateGraphicsPipelines(R.device, g_cache, 1, &info, nullptr, &pipelineOut);
     if (result != VK_SUCCESS) {
         error = "vkCreateGraphicsPipelines " + std::to_string(int(result));
         pipelineOut = VK_NULL_HANDLE;
@@ -158,6 +166,14 @@ bool make_views(Job& job, uint32_t views, std::string& error, VkPipeline& pipeli
 
 void run() {
     host::set_thread_name("Vulkan motion");  // (2026-11-27: not the render thread's name it inherits)
+    static const bool ownCache = [] { const char* e = std::getenv("WWHD_VK_BUILDER_CACHE"); return !(e && *e == '0'); }();
+    if (ownCache) {
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (vkCreatePipelineCache(R.device, &ci, nullptr, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
+        LOG("[vulkan] motion builder: %s", g_cache ? "its own pipeline cache (WWHD_VK_BUILDER_CACHE=0: none)"
+                                                     : "no pipeline cache (its creation failed)");
+    }
+    struct DropCache { ~DropCache() { if (g_cache) vkDestroyPipelineCache(R.device, g_cache, nullptr), g_cache = VK_NULL_HANDLE; } } dropCache;
     for (;;) {
         Job job;
         {

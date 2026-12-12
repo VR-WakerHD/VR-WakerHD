@@ -5,6 +5,7 @@
 // Defined in every build: the recompiled code calls them whether or not VR is built in.
 #include "runtime.h"
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include "../j3d_draw_guard.h"
 #include "guest_addr.h"
@@ -606,9 +607,11 @@ extern "C" void hook_020C0E04(Cpu* c) {
 namespace vr::ui {
 namespace {
 HazeEmitters g_haze;
+GhostFireEmitters g_ghostFire;
 }
 void particle_emitter_made(uint32_t emitter, uint16_t id) {
     g_haze.made(emitter, id);
+    g_ghostFire.made(emitter, id);
     static int logged = 0;
     if (heat_haze_effect(id) && emitter && logged < 20) {
         ++logged;
@@ -618,11 +621,49 @@ void particle_emitter_made(uint32_t emitter, uint16_t id) {
 }
 }  // namespace vr::ui
 #endif
+#ifdef WWHD_VR
+// the ghost ship's fire on the sea (vr_ui.h GhostFireEmitters): its emitters' children list (JPABaseEmitter +0x1B8, a
+// JSUPtrList: head, tail, count) emptied for this group's draw, then put back as it was
+struct HiddenChildren {
+    static constexpr int kMax = 64;
+    uint32_t emitter[kMax], words[kMax][3];
+    int n = 0;
+    void hide(uint32_t group) {
+        constexpr uint32_t kManager = 0x1047B2D4, kGroupLists = 0x50, kNext = 0xC, kChildren = 0x1B8;
+        static const uint32_t kStage = GD(0x1046F0B0) + 0x5134;  // dStage_startStage_c's stage name (savestate.cpp)
+        if (!vr::ui::g_ghostFire.count || std::strncmp(reinterpret_cast<const char*>(mem::ptr(kStage)), "sea", 8) != 0) return;
+        const uint32_t manager = ld32(GD(kManager));
+        if (!manager) return;
+        for (uint32_t link = ld32(manager + kGroupLists + 12 * group), k = 0; link && k < 4096 && n < kMax;
+             link = ld32(link + kNext), ++k) {
+            const uint32_t e = ld32(link);
+            if (!e || !vr::ui::g_ghostFire.has(e) || !ld32(e + kChildren)) continue;
+            emitter[n] = e;
+            for (int w = 0; w < 3; ++w) words[n][w] = ld32(e + kChildren + 4 * w), st32(e + kChildren + 4 * w, 0);
+            ++n;
+        }
+        static bool logged = false;
+        if (n && !logged) {
+            logged = true;
+            LOG("[vr] ghost ship fire (effect 0x8306) on the sea: its orange child sparks left out of the draw (%d emitters "
+                "in particle group %u)", n, group);
+        }
+    }
+    void restore() {
+        for (int i = 0; i < n; ++i)
+            for (int w = 0; w < 3; ++w) st32(emitter[i] + 0x1B8 + 4 * w, words[i][w]);
+        n = 0;
+    }
+};
+#endif
 extern "C" void hook_025A83AC(Cpu* c) {
 #ifdef WWHD_VR
     const uint32_t group = c->r[5];
     const vr::ui::State s = vr::ui::state();
     if (!vr::ui::draws_particle_group(group, s)) return;
+    HiddenChildren children;
+    if (s.vr && group < 7) children.hide(group);
+    struct Restore { HiddenChildren& h; ~Restore() { h.restore(); } } restoreChildren{children};
     if (vr::ui::hides_heat_haze(s) && group < 7 && vr::ui::g_haze.count) {
         constexpr uint32_t kManager = 0x1047B2D4, kGroupLists = 0x50, kNext = 0xC, kStatus = 0x254, kStopDraw = 4;
         const uint32_t manager = ld32(GD(kManager));
@@ -651,3 +692,11 @@ extern "C" void hook_025A83AC(Cpu* c) {
 #endif
     f_025A83AC_orig(c);
 }
+
+#ifndef WWHD_VR
+// (a build without VR) hooks.txt lists these for the VR first person (vr_game.cpp): the game's own code here
+extern "C" void f_023EDD9C_orig(Cpu* c);
+extern "C" void hook_023EDD9C(Cpu* c) { f_023EDD9C_orig(c); }  // daPy_lk_c::procBottleSwing_init
+extern "C" void f_023EFF20_orig(Cpu* c);
+extern "C" void hook_023EFF20(Cpu* c) { f_023EFF20_orig(c); }  // daPy_lk_c::checkNextActionFromButton
+#endif

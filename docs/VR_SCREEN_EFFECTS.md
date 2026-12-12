@@ -131,7 +131,12 @@ rooms. They bend the picture behind them.
 **The skip.** With the setting on, only the haze's own emitters are left out of the draw in play: `o kagerou00`
 (0x4004), `heatfloor00` (0x8120) and `heatfloor01` (0x814C). The fire hole's shimmer `ID_AK_SP_O_FIREHOLEKAGEROU`
 (0xC06B) was left out too from 2026-11-26 to 2026-11-28; it is drawn again (the owner: "thats not the effect we want so
-take it out"). Each emitter's effect id is noted as the game makes it
+take it out"; it is not in Fire Mountain's particle file at all). From 2026-12-08 also `it_sp_magt_kagero` (0xC06C),
+`ak_sp_mtdragonkagerou` (0xC06D) and `it_jp_kakomi_kagero00` (0x445B): a clear blur in the view in GanonB when aiming
+the bow and grappling hook, and the heat waves on the face in Fire Mountain. 0xC06C and 0xC06D are the only distortion
+effects both rooms' particle files have besides kagerou00 (GanonB Pscene081, Fire Mountain Pscene201: the stage's file
+is its STAG record's field +0x0A >> 3); 0x445B is the shared file's haze around something. Names from the game's
+effect-name table (cking.rpx 0x101FB02C, one pointer per effect id's low 12 bits). Each emitter's effect id is noted as the game makes it
 (`JPAEmitterManager::createSimpleEmitterID`, `game_hooks.cpp`), and during each 3D particle group's draw those emitters
 get the game's own "stop draw" bit for that draw only (`vr_hooks.cpp` `hook_025A83AC`, `vr_ui.h` `HazeEmitters`).
 Only the draw is skipped: the particles keep running, so unchecking it brings the haze back at once. The desktop is

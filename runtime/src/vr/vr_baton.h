@@ -248,7 +248,17 @@ public:
                         const Vec3 n = dir_vec(note_);
                         const float a = -(sx * n.x + sy * n.y);  // (how far back the way the note went)
                         const float px = sx + a * n.x, py = sy + a * n.y;
-                        if (a > 0 && std::sqrt(px * px + py * py) < 0.6f * a) {
+                        if (a > 0 && std::sqrt(px * px + py * py) < 0.6f * a && note_ == BatonDir::Up) {
+                            // (2026-12-05, a player's video and log, Wind God's Aria Up, Up, Down at the fast beat: the
+                            // game showed Up, Up, Middle in all six tries. The ups were one raise 70-78 cm up, held two
+                            // beats; the swing down (15-17 cm) stopped near the middle, 6.6-12.6 cm above it, and as a
+                            // way back it gave down only 10.2 cm below the middle: the hand got 0.1-7.9 cm below. The
+                            // one try 12.4 cm below played Down) from a held Up, a stroke straight back down is Down at
+                            // once, as any 8 cm stroke gives its way. No song has the middle right after an Up (Wind's
+                            // Requiem, Ballad of Gales, Command Melody, Earth God's Lyric, Wind God's Aria, Song of
+                            // Passing); the middle after a Down or a Left (Earth God's Lyric, Command Melody) is kept
+                            nd = BatonDir::Down;
+                        } else if (a > 0 && std::sqrt(px * px + py * py) < 0.6f * a) {
                             backing_ = true;
                             backDir_ = reverse_dir(note_);
                         } else {

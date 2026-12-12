@@ -25,9 +25,16 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "recomp_table.h"
 #include "runtime.h"
+#include "log_queue.h"
+#include "rpx_relocs.h"
 #include "guest_module_entry.h"
 #include "mods/guest_mods.h"
 #include "native_text_startup_seal.h"
@@ -38,116 +45,120 @@ std::string game_dir = "game";
 std::string save_dir = "save";
 }  // namespace config
 
-static std::mutex g_log_mutex;
+static std::mutex g_log_mutex;  // WWHD_LOG_SYNC=1: lines written on the calling thread, under this lock
 
 // the last log lines, kept for crash logs (crash handlers read them without the lock)
 static constexpr int kLogRing = 200, kLogLine = 240;
 static char g_log_ring[kLogRing][kLogLine];
 static std::atomic<uint32_t> g_log_next{0};
-// the log file (main.cpp, captures/wwhd.log): every line in full
+// the log file (main.cpp, captures/wwhd.log): every line in full; called by the writer (under the sink lock)
 static void (*g_log_sink)(const char*, size_t) = nullptr;
+static std::mutex& log_sink_mutex() {
+    static auto* m = new std::mutex;  // never destroyed: the writer thread may still write while the process exits
+    return *m;
+}
+
+static void ring_put(const char* s, size_t n) {
+    char* line = g_log_ring[g_log_next.load() % kLogRing];
+    const size_t k = std::min(n, (size_t)kLogLine - 1);
+    memcpy(line, s, k);
+    line[k] = 0;
+    g_log_next++;
+}
+// one batch of lines (log_queue.h records) to the file sink and stderr, in order; the writer thread, or the caller with
+// WWHD_LOG_SYNC=1. stderr gets the batch in one write (unbuffered on Windows: one console write instead of two a line).
+static void log_write_records(const std::string& rec) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lk(log_sink_mutex());
+    logq::Queue::each(rec, [](const char* s, size_t n) {
+        if (g_log_sink) g_log_sink(s, n);
+        __android_log_write(ANDROID_LOG_INFO, "wwhd", s);  // adb logcat -s wwhd
+    });
+#else
+    static thread_local std::string out;
+    out.clear();
+    {
+        std::lock_guard<std::mutex> lk(log_sink_mutex());
+        logq::Queue::each(rec, [](const char* s, size_t n) {
+            if (g_log_sink) g_log_sink(s, n);
+            out.append(s, n);
+            out.push_back('\n');
+        });
+    }
+    if (!out.empty()) fwrite(out.data(), 1, out.size(), stderr);
+#endif
+}
+static bool log_sync() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_LOG_SYNC");
+        return e && *e && strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+static logq::Queue& log_queue() {
+    static auto* q = [] {
+        auto* made = new logq::Queue(log_write_records);  // never destroyed (lines logged at exit)
+        atexit([] { log_flush(); });
+        return made;
+    }();
+    return *q;
+}
+
 void log_set_sink(void (*sink)(const char*, size_t)) {
-    std::lock_guard<std::mutex> lk(g_log_mutex);
+    log_flush();  // the lines queued before go where they went before (main.cpp wrote them from the ring already)
+    std::lock_guard<std::mutex> lk(log_sink_mutex());
     g_log_sink = sink;
 }
 
-// Log lines are written by a thread of their own (docs/VR_PERFORMANCE.md, "Log lines off the calling thread"). The
-// thread that logs formats the line once, keeps it in the crash ring and queues it; the writer thread puts the queued
-// lines, in order, into the log file (redacted there, main.cpp) and onto the console. A line had cost every thread
-// that logged, the render thread among them, its file write and an unbuffered console write under one lock: a slow
-// disk or terminal (or a pipe the reader is slow on) held up the frame. Bounded: past 8 MiB queued the thread that
-// logs waits for room (a flood, never in normal play), so nothing is lost or reordered. log_flush() writes everything
-// queued and waits for it: at the end of the program (before std::_Exit, which skips atexit) and in fatal(). A crash
-// handler does not wait for the thread: the crash log has the last 200 lines from the ring
-namespace {
-struct QueuedLine {
-    std::string text;
-    void (*sink)(const char*, size_t);  // the sink when it was logged (lines from before the log file stay out of it)
-};
-struct LogWriter {
-    std::mutex mutex;
-    std::condition_variable wake, room, drained;
-    std::vector<QueuedLine> queue, writing;
-    size_t bytes = 0;
-    uint64_t queued = 0, written = 0;
-    bool started = false;
-};
-LogWriter& writer() {
-    static LogWriter* w = new LogWriter;  // (never destroyed: lines may be logged until the process ends)
-    return *w;
-}
-constexpr size_t kQueueMax = 8u << 20;
-void write_line(const QueuedLine& l) {
-    if (l.sink) l.sink(l.text.data(), l.text.size());
-#ifdef __ANDROID__
-    __android_log_write(ANDROID_LOG_INFO, "wwhd", l.text.c_str());  // adb logcat -s wwhd
-#else
-    fwrite(l.text.data(), 1, l.text.size(), stderr);
-    fputc('\n', stderr);
-#endif
-}
-void writer_main() {
-    auto& w = writer();
-    std::unique_lock<std::mutex> lk(w.mutex);
-    for (;;) {
-        w.wake.wait(lk, [&] { return !w.queue.empty(); });
-        w.writing.swap(w.queue);
-        w.bytes = 0;
-        lk.unlock();
-        w.room.notify_all();
-        for (const auto& l : w.writing) write_line(l);
-        fflush(stderr);
-        const size_t n = w.writing.size();
-        w.writing.clear();
-        lk.lock();
-        w.written += n;
-        w.drained.notify_all();
-    }
-}
-}  // namespace
-
-void log_flush() {
-    auto& w = writer();
-    std::unique_lock<std::mutex> lk(w.mutex);
-    if (!w.started) return;
-    const uint64_t target = w.queued;
-    w.drained.wait_for(lk, std::chrono::seconds(2), [&] { return w.written >= target; });
-}
-
 void log_msg(const char* fmt, ...) {
-    char full[4096];
-    va_list ap;
+    char buf[4096];
+    va_list ap, ap2;
     va_start(ap, fmt);
-    int n = vsnprintf(full, sizeof full, fmt, ap);
+    va_copy(ap2, ap);
+    const int n = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    if (n < 0) return;
-    const size_t len = std::min(size_t(n), sizeof full - 1);
-    void (*sink)(const char*, size_t);
-    {
+    const char* full = buf;
+    std::string big;  // (a longer line: in full, as stderr got it before)
+    if (n >= (int)sizeof buf) {
+        big.resize((size_t)n);
+        vsnprintf(big.data(), (size_t)n + 1, fmt, ap2);
+        full = big.data();
+    }
+    va_end(ap2);
+    const size_t len = n > 0 ? (size_t)n : 0;
+    if (log_sync()) {
         std::lock_guard<std::mutex> lk(g_log_mutex);
-        char* line = g_log_ring[g_log_next.load() % kLogRing];
-        const size_t r = std::min(len, size_t(kLogLine - 1));
-        std::memcpy(line, full, r);
-        line[r] = 0;
-        g_log_next++;
-        sink = g_log_sink;
+        ring_put(full, len);
+        std::string rec;
+        logq::Queue::append(rec, full, len);
+        log_write_records(rec);
+        return;
     }
-    auto& w = writer();
-    {
-        std::unique_lock<std::mutex> lk(w.mutex);
-        if (!w.started) {
-            w.started = true;
-            std::thread(writer_main).detach();
-            std::atexit(log_flush);  // (exit() and a return from main: the queued lines first)
-        }
-        w.room.wait(lk, [&] { return w.bytes < kQueueMax; });
-        w.queue.push_back({std::string(full, len), sink});
-        w.bytes += len + sizeof(QueuedLine);
-        ++w.queued;
-    }
-    w.wake.notify_one();
+    log_queue().push(full, len, [&] { ring_put(full, len); });
 }
 
+bool log_flush() {
+    if (log_sync()) return true;
+    return log_queue().flush();
+}
+
+void log_crash_flush() {
+    if (log_sync()) return;
+    std::string rec;
+    if (!log_queue().try_take(rec) || rec.empty()) return;
+    std::unique_lock<std::mutex> lk(log_sink_mutex(), std::try_to_lock);
+    logq::Queue::each(rec, [&](const char* s, size_t n) {
+        if (lk.owns_lock() && g_log_sink) g_log_sink(s, n);
+#ifdef __ANDROID__
+        __android_log_write(ANDROID_LOG_INFO, "wwhd", s);
+#elif defined(_WIN32)
+        _write(2, s, (unsigned)n);
+        _write(2, "\n", 1);
+#else
+        if (write(2, s, n) < 0 || write(2, "\n", 1) < 0) {}
+#endif
+    });
+}
 void log_ring_write(int fd, void (*out)(int, const char*, size_t)) {
     uint32_t n = g_log_next.load();
     uint32_t first = n > (uint32_t)kLogRing ? n - kLogRing : 0;
@@ -166,7 +177,7 @@ void fatal(const char* fmt, ...) {
     va_end(ap);
     exception_report::record(message);
     LOG("FATAL: %s", message); // file and crash ring, not just stderr
-    log_flush();  // (the writer thread's queue: abort ends the process before it would get to it)
+    log_flush();
     abort();
 }
 
@@ -185,6 +196,27 @@ void init() {
     void* p = VirtualAlloc(PPC_MEM_BASE, 0x100000000ull, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     if(p != PPC_MEM_BASE) fatal("cannot reserve guest address space (error=%lu)",GetLastError());
     DWORD old; if(!VirtualProtect(PPC_MEM_BASE,0x10000,PAGE_NOACCESS,&old)) fatal("cannot protect guest null page");
+    // (PC VR on Windows, the owner's choice after the Linux test: 1% lows 64-73 -> 88-89) the game's memory filled in
+    // at start, as on Linux: each page read once (a read maps a committed page in, and leaves the write watch, which
+    // the texture change detection reads, untouched). WWHD_PREFAULT=0: on first touch
+    {
+        const char* e = getenv("WWHD_PREFAULT");
+        if (!(e && *e == '0')) {
+            struct Range { uint32_t start, size; };
+            const Range ranges[] = {{kMem2Start, kMem2End - kMem2Start}, {kMem1, kMem1Size}, {kFgBucket, kFgBucketSize}};
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t bytes = 0, sum = 0;
+            for (const Range& r : ranges) {
+                const volatile uint8_t* b = (const volatile uint8_t*)PPC_MEM_BASE + r.start;
+                for (uint64_t off = 0; off < r.size; off += 4096) sum += b[off];
+                bytes += r.size;
+            }
+            LOG("[mem] the game's memory filled in at start (%.0f MiB: MEM2, MEM1, the foreground bucket) in %.0f ms "
+                "(WWHD_PREFAULT=0: on first touch)%s",
+                double(bytes) / (1024.0 * 1024.0),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), sum ? " ?" : "");
+        }
+    }
 #else
     // Never replace existing mappings: requesting a hint and checking the result is safe on
     // systems whose headers lack MAP_FIXED_NOREPLACE.
@@ -196,6 +228,37 @@ void init() {
 #endif
     if(p != PPC_MEM_BASE) { if(p!=MAP_FAILED)munmap(p,0x100000000ull); fatal("cannot reserve guest address space at %p",PPC_MEM_BASE); }
     if(mprotect(PPC_MEM_BASE,0x10000,PROT_NONE))fatal("cannot protect guest null page");
+#if !defined(__ANDROID__) && defined(__x86_64__)  // (PC VR on Linux; not the Quest, not Steam Frame Native on ARM)
+    // (2026-12-06, asked for by the owner: "let me try it first i got alot of ram") the game's memory filled in now
+    // rather than page by page during play: MEM2 (app data and heap, 1 GiB), MEM1 and the foreground bucket. Their
+    // first touches later were page faults on the game thread (1,092 in one 104.7 ms stall of a 22:43 log, 153 and
+    // 291 in others), about 1-2 ms of CPU each time. Costs that memory as resident from the start.
+    // WWHD_PREFAULT=0: filled in on first touch, as before
+    {
+        const char* e = getenv("WWHD_PREFAULT");
+        if (!(e && *e == '0')) {
+            struct Range { uint32_t start, size; const char* name; };
+            const Range ranges[] = {{kMem2Start, kMem2End - kMem2Start, "MEM2"}, {kMem1, kMem1Size, "MEM1"},
+                                    {kFgBucket, kFgBucketSize, "the foreground bucket"}};
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t bytes = 0;
+            for (const Range& r : ranges) {
+                void* a = (uint8_t*)PPC_MEM_BASE + r.start;
+#ifdef MADV_POPULATE_WRITE
+                if (madvise(a, r.size, MADV_POPULATE_WRITE) == 0) { bytes += r.size; continue; }
+#endif
+                // (an older kernel: each page written once; the memory is all zeros still, so nothing changes)
+                volatile uint8_t* b = (volatile uint8_t*)a;
+                for (uint64_t off = 0; off < r.size; off += 4096) b[off] = 0;
+                bytes += r.size;
+            }
+            LOG("[mem] the game's memory filled in at start (%.0f MiB: MEM2, MEM1, the foreground bucket) in %.0f ms "
+                "(WWHD_PREFAULT=0: on first touch)",
+                double(bytes) / (1024.0 * 1024.0),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
+#endif
 #endif
     // texture change detection (write_watch.h): after the crash handler, which it chains to
     if (!wwatch::init(PPC_MEM_BASE, 0x100000000ull)) LOG("[mem] write tracking unavailable: textures use sampled change checks");
@@ -267,21 +330,35 @@ bool load_rpx(const std::string& path, LoadedModule& out) {
     uint16_t shentsize = be16(&d[0x2E]), shnum = be16(&d[0x30]);
     out.entry = be32(&d[0x18]);
     out.data_end = 0;
+    std::vector<rpx_relocs::Section> sections(shnum);
+    std::vector<uint32_t> sizes(shnum);
+    for (int i = 0; i < shnum; i++) {
+        const uint8_t* sh = &d[shoff + i * shentsize];
+        rpx_relocs::Section& s = sections[i];
+        s.type = be32(sh + 4); s.flags = be32(sh + 8); s.addr = be32(sh + 12);
+        uint32_t off = be32(sh + 16), size = be32(sh + 20);
+        s.link = be32(sh + 24); s.info = be32(sh + 28);
+        sizes[i] = size;
+        if (s.type != 8 && size) {
+            if (s.flags & 0x08000000) {
+                uLongf dlen = be32(&d[off]);
+                s.data.resize(dlen);
+                if (uncompress(s.data.data(), &dlen, &d[off + 4], size - 4) != Z_OK) fatal("zlib error in section %d", i);
+            } else {
+                s.data.assign(d.begin() + off, d.begin() + off + size);
+            }
+        }
+    }
+    // what the system loader writes: relocations to the module's own symbols (issue #383, rpx_relocs.h)
+    long relocated = rpx_relocs::apply(sections);
+    if (relocated < 0) fatal("%s has a relocation outside its section", path.c_str());
+    out.relocated = (uint32_t)relocated;
     std::vector<crash_memory::Section> diagnostic_sections;
     size_t diagnostic_bytes = 0;
     for (int i = 0; i < shnum; i++) {
-        const uint8_t* sh = &d[shoff + i * shentsize];
-        uint32_t type = be32(sh + 4), flags = be32(sh + 8), addr = be32(sh + 12), off = be32(sh + 16), size = be32(sh + 20);
-        std::vector<uint8_t> data;
-        if (type != 8 && size) {
-            if (flags & 0x08000000) {
-                uLongf dlen = be32(&d[off]);
-                data.resize(dlen);
-                if (uncompress(data.data(), &dlen, &d[off + 4], size - 4) != Z_OK) fatal("zlib error in section %d", i);
-            } else {
-                data.assign(d.begin() + off, d.begin() + off + size);
-            }
-        }
+        const rpx_relocs::Section& s = sections[i];
+        uint32_t type = s.type, flags = s.flags, addr = s.addr, size = sizes[i];
+        const std::vector<uint8_t>& data = s.data;
         if (type == 0x80000004 && data.size() >= 0x30) {  // RPL file info
             out.sda_base = be32(&data[0x24]);
             out.sda2_base = be32(&data[0x28]);
@@ -390,7 +467,26 @@ extern "C" void ppc_host_call(Cpu* c, PpcFunc fn) {
 extern "C" void ppc_dispatch(Cpu* c) {
     if (mainprof::on(c)) mainprof::bump(mainprof::g_dispatches);
     PpcFunc f = dispatch::lookup(c->pc);
-    if (!f) fatal("indirect branch to unknown address %08X (lr=%08X ctr=%08X)", c->pc, c->lr, c->ctr);
+    if (!f) {
+        // a call through a vtable or function pointer: r3 is usually the object; its first words and, when one
+        // of them points into guest memory, the words there (the vtable) say which object and slot was null
+        const auto rd = [](uint32_t a) {
+            if (a < mem::kMem2Start || a > mem::kMem2End - 4) return 0u;
+            uint32_t v;
+            std::memcpy(&v, mem::ptr(a), 4);
+            return uint32_t(__builtin_bswap32(v));
+        };
+        const uint32_t o = c->r[3];
+        LOG("[runtime error] branch to %08X: r1 %08X r3 %08X r4 %08X r5 %08X r31 %08X; r3 words %08X %08X %08X %08X",
+            c->pc, c->r[1], o, c->r[4], c->r[5], c->r[31], rd(o), rd(o + 4), rd(o + 8), rd(o + 12));
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t vt = rd(o + 4 * k);
+            if (rd(vt) || rd(vt + 4))
+                LOG("[runtime error]   at r3+%u -> %08X: %08X %08X %08X %08X %08X %08X %08X %08X", 4 * k, vt, rd(vt),
+                    rd(vt + 4), rd(vt + 8), rd(vt + 12), rd(vt + 16), rd(vt + 20), rd(vt + 24), rd(vt + 28));
+        }
+        fatal("indirect branch to unknown address %08X (lr=%08X ctr=%08X)", c->pc, c->lr, c->ctr);
+    }
     if (c->pc - dispatch::kSlotBase < dispatch::kSlotSize ||
         c->pc - mem::kHleFuncBase < dispatch::kHostSize) {
         ppc_host_call(c, f);
@@ -448,12 +544,6 @@ PpcFunc hle_find(const char* lib, const char* name) {
     return nullptr;
 }
 
-PpcFunc hle_find_any(const char* name) {
-    for (HleReg* r : hle_registry())
-        if (strcmp(name, r->name) == 0) return r->fn;
-    return nullptr;
-}
-
 extern "C" void hle_unimplemented(Cpu* c, const char* lib, const char* name) {
     static std::mutex m;
     static std::unordered_map<std::string, int> seen;
@@ -466,3 +556,9 @@ extern "C" void hle_unimplemented(Cpu* c, const char* lib, const char* name) {
     }
     c->r[3] = 0;
 }
+
+namespace mem {
+namespace { std::atomic<bool> g_game_loaded{false}; }
+bool game_loaded() { return g_game_loaded.load(std::memory_order_acquire); }
+void set_game_loaded() { g_game_loaded.store(true, std::memory_order_release); }
+}  // namespace mem

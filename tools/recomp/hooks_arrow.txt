@@ -2,3 +2,7 @@
 @02053D60  # daArrow_c::procWait: the arrow's base matrix just copied to +0x7CC (r31: the arrow)
 @02054118  # daArrow_c::procMove: the same copy, each step of flight (r30: the arrow)
 @02056F48  # daArrow_Lighteff_c::set_mtx: its arrow found (r31: the effect, r3: the arrow)
+# A light arrow reflected off the Mirror Shield goes at Ganondorf in VR first person, locked on or not
+@02053B94  # daArrow_c::ShieldReflect: LockonTruth's answer about to be tested (r29: the arrow, [r1+24]: Ganondorf)
+@02053BA8  # daArrow_c::ShieldReflect: the lock-on actor about to be compared with Ganondorf
+@02053C54  # daArrow_c::ShieldReflect: both ways meet, the heading (r30) and pitch (r31) about to make the speed

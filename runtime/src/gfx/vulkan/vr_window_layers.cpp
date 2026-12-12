@@ -4,6 +4,7 @@
 // The headset's picture layers into the desktop window: vr_window_layers.h. Made as vr_laser_draw.cpp (two triangles made
 // in the vertex shader, premultiplied, no depth); a curved panel is kSlices flat strips along its arc.
 #include "vr_window_layers.h"
+#include "vr_mesh_buffer.h"
 
 #include "pass.h"
 #include "pipeline_trace.h"
@@ -202,6 +203,7 @@ VkPipeline pipeline_or_start(VkFormat format) {
         if (!g_started.insert(uint32_t(format)).second) return VK_NULL_HANDLE;
     }
     std::thread([format] {
+        vr_mesh_buffer::name_worker("VR window pipe");
         const auto t0 = std::chrono::steady_clock::now();
         int expected = 0;
         if (g_prep.compare_exchange_strong(expected, 1)) prepare();

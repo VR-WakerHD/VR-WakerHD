@@ -1,4 +1,5 @@
 #pragma once
+#include "draw_thread_state.h"
 #include "vertex_format_policy.h"
 #include "loader.h"
 #include "barrier_state.h"
@@ -118,7 +119,13 @@ struct Surface {
  uint32_t lodOffset=0; uint64_t replacementUsedFrame=0; bool replacementReleased=false;
  // a copy of a surface (a private image made like it) is no guest texture: it holds no replacement
  void forget_replacement() { replacement.reset(); replacementKey={}; replacementReleased=false; replacementUsedFrame=0; }
+ uint64_t passReadyFor=0; // made ready before render pass number N (draw.cpp prefetch_pass_reads, pass_reuse.h)
  uint32_t dataSize=0; FormatInfo fmt;
+ // FXAA before the HUD (#587, reproj.cpp smooth_scene): the frame whose scene was smoothed in this TV picture;
+ // smoothed: a scan (or in-between picture) made from such a picture, which the composition does not smooth again
+ uint64_t smoothedFrame=~0ull; bool smoothed=false;
+ // sharpening and colour saturation (#746, reproj.cpp color_scene): the frame they were applied in to this picture
+ uint64_t postFrame=~0ull;
  mutable std::shared_ptr<CachedGuestLayout> guestLayout;
  float scale=1,sx=1,sy=1;
  float ax=1,ay=1; // aspect-ratio factors of screen-shaped targets (surfaces.cpp)
@@ -238,7 +245,7 @@ struct Renderer {
  VkPhysicalDeviceFeatures enabledFeatures{};
  bool computeQueue=false;
  bool bcCpuDecode=false; // BC uploads without BC textures: CPU decoder instead of compute (bc_decoder_choice.h)
- bool depthClampAll=false; // depth clamp for every pipeline: panvk culls per fragment for depth clipping (draw.cpp)
+ bool clipEmulation=false; // depth clipping in shaders instead of panvk's per-fragment culls (shaders.cpp)
  std::atomic<bool> secondaryPresentHeld{false}; // game-free blocked-present diagnostic
  std::atomic<bool> secondaryInjectAcquireLoss{false},secondaryInjectPresentLoss{false}; // authored WSI diagnostics
  std::atomic<bool> secondaryInjectQueryLoss{false};
@@ -317,6 +324,9 @@ struct Renderer {
  // the render thread's current render pass (pass_state(): another thread's own while it has one). Stereo swaps it
  // with the other eye's and the atlas's held stream's (stereo.cpp swap_pass)
  PassState pass;
+ // pass_reuse.h: draws kept in the open pass with a subset of its colour targets; textures made ready before
+ // their pass, and how many of those the pass then read; sampled textures whose first read ended a pass
+ uint64_t passSubsetKept=0,passPrefetched=0,passPrefetchUsed=0,passSplitsSeen=0;
  uint32_t mainDepthAddr=0;  // eye 0's (selected_main_depth: the selected eye's)
  uint64_t frame=0; std::atomic<uint64_t> completed{0};
  struct UploadBlock { Buffer buffer; VkDeviceSize used=0; };
@@ -364,6 +374,7 @@ struct Renderer {
   uint64_t serial=0; // Submission order on the single graphics queue.
   uint64_t recordedFrame=0; // R.frame when sealed: frames in flight (WWHD_VK_STATS)
   uint64_t recordWorkerSerial=0; // CPU acknowledgment before ANY fence query or pool reuse.
+  uint64_t activation=0; // R.submissionGeneration at this slot's last activation (cheapib b1's hold users)
   std::vector<UploadBlock> uploadBlocks, atlasUploadBlocks, eyeUploadBlocks, scene2UploadBlocks;
   std::vector<std::function<void()>> completions;
   std::vector<Buffer> garbageBuffers;
@@ -454,6 +465,7 @@ void begin_pipeline_pending_frame();
 // readbacks and renderer tools; final presentation also waits synchronously.
 void flush_async();
 void reset_pipeline_lookup_cache();
+void reset_thread_lookup_memos();
 uint64_t draw_batch_submissions();
 void vk_check(VkResult result,const char* operation);
 // Immutable physical-device capabilities, cached on the renderer thread.
@@ -510,7 +522,8 @@ void flush_pending_clear(Surface*);
 struct FoldClearScope { FoldClearScope(); ~FoldClearScope(); FoldClearScope(const FoldClearScope&)=delete; };
 bool folding_clears_here();
 void note_clear_folded();
-void transition_image(Surface*,VkImageLayout,VkPipelineStageFlags stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VkAccessFlags access=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT);
+// true: a barrier was recorded
+bool transition_image(Surface*,VkImageLayout,VkPipelineStageFlags stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VkAccessFlags access=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT);
 void forget_texture_views(int site = 1);
 void service_captures();
 void request_tv_dump(const std::string&, int);
@@ -519,6 +532,19 @@ void create_surface_image(Surface*,bool forRendering,VkExtent3D explicitExtent =
 void reset_ao_private_cache();
 // (surfaces.cpp) a private image both eyes share: eye 0's with two layers, eye 1 its layer 1; false: each its own
 bool create_eye_pair(Surface* eye0, Surface* eye1, VkExtent3D extent);
+// depth-aware shadow softening (draw.cpp shadow_twin): G and B of a step of the sun shadow mask's chain from its
+// twin, averaged over each pixel of the game's target; its R and A stay (surfaces.cpp). When orig and guide are
+// provided (Hybrid), composites untouched Original orig with the depth-aware merge using the cached front pyramid.
+void draw_shadow_merge(Surface* twin, Surface* dst, uint32_t dstSlice, Surface* orig = nullptr,
+                       Surface* guide = nullptr, bool sharpLevel = false, uint64_t frontKey = 0);
+// the full-resolution shadow read's stand-in (draw.cpp full_shadow_image): src (the chain's 240x135 twin) per pixel
+// of dst from dstX on, guided by the light buffer's twin's key and the scene depth; in Hybrid mode (hybridMode > 0),
+// composites untouched Original shadows (origSoft, and origL0 when available) with depth-aware softening where a
+// nearer foreground silhouette of matching sign would cast an outer halo.
+void draw_shadow_upsample(Surface* src, Surface* guide, Surface* dst, uint32_t dstSlice, uint32_t dstX = 0,
+                          float hybridMode = 0.0f, Surface* depth = nullptr, Surface* origSoft = nullptr,
+                          Surface* origL0 = nullptr, uint64_t frontKey = 0);
+void release_shadow_upsample_scratch(int eye = -1);
 void destroy_surface_image(Surface*);
 // Quest: the two-eye targets rescaled in the frame paired with eye 1 again, between frames (surfaces.cpp)
 void run_pending_eye_repairs();
@@ -550,6 +576,11 @@ extern int g_texture_staging_override;
 VkImageView layer_view(Surface*,uint32_t slice);
 VkImageView multiview_view(Surface* s);  // (stage M4) both eyes' layers of a two-eye render target
 VkImageView make_sampled_view(Surface*,uint32_t key); // a sampled view by its key (surfaces.cpp sampled_texture_view)
+// whether a Surface::sampledViews key is one make_sampled_view stands for (view type << 12 | four 3-bit selectors).
+// The map also holds views of other kinds under keys with high bits set (depth_copy_source_view, the cloud
+// shadows' depth_view): copying a surface's views to another image (dynamic resolution's kept images) takes only
+// these; the others are made at their first use (issue #728: a cloud key read as a view type crashed NVIDIA)
+inline bool texture_view_key(uint32_t key) { return (key >> 12) <= uint32_t(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY); }
 void touch_image(Surface*); // dynamic resolution: clear an image made ahead once (surfaces.cpp)
 VkImageView sampled_texture_view(Surface*,const uint32_t* texWords);
 Surface* find_or_create_surface(const SurfaceDesc&,bool forRendering);
@@ -564,6 +595,9 @@ Surface* sampled_texture(const uint32_t*,bool,uint32_t maxLevels=16);
 size_t depth_buffer_bytes();
 uint32_t depth_buffer_image(uint32_t db);
 void clear_depth_stencil_copy(const void* db,float depth,uint32_t stencil,uint32_t flags);
+// read-only check for console-grid shaders: true only when every cached surface at this texture
+// descriptor's address has exact whole k x k host texels per guest texel
+bool sampled_texture_whole_grid(const uint32_t*);
 void upload_surface(Surface*);
 void resample(Surface*,Surface*,uint32_t slices,float uMax=1,float vMax=1,uint32_t dstW=0,uint32_t dstH=0);
 // scaled depth copies: blitted where the device can, else drawn (surfaces.cpp, issue #72);
@@ -582,10 +616,24 @@ uint64_t next_write_seq();
 extern uint64_t g_surface_epoch;
 // bumped whenever a surface cache gains, loses or swaps surfaces (texture invalidation's footprint index)
 extern uint64_t g_surface_set_gen;
-inline void mark_gpu_written(Surface* s){s->gpuWritten=true;s->writeSeq=next_write_seq();++g_surface_epoch;}
+#ifdef WWHD_NATIVE_DRAW
+// surfaces.cpp: bumped with g_surface_epoch wherever a surface's image, size or place in the cache changes (made,
+// image destroyed or replaced, rescaled, restored, eye size, CPU copy, save-state reset); not by content uploads and
+// GPU writes. The J3D material cache (draw.cpp) holds its entries while it is unchanged.
+extern uint64_t g_surface_struct_gen;
+#endif
+#ifdef WWHD_DECOMP_FAST
+}  // namespace gfxvk
+namespace cheapib { extern bool g_b1_capturing; void b1_note_written(void* surface); void b1_note_alloc(uint64_t buffer, uint64_t offset, uint64_t size, void* mapped); }  // (cheapib b1: replayed calls mark them again; WWHD_CHEAPIB_B1_CHECK's upload list)
+namespace gfxvk {
+#define CHEAPIB_NOTE_WRITTEN(s) if (cheapib::g_b1_capturing) cheapib::b1_note_written(s);
+#else
+#define CHEAPIB_NOTE_WRITTEN(s)
+#endif
+inline void mark_gpu_written(Surface* s){CHEAPIB_NOTE_WRITTEN(s) s->gpuWritten=true;s->writeSeq=next_write_seq();++g_surface_epoch;}
 // A draw's own attachments: their newer writeSeq can only change lookups at their own addresses,
 // which the fast path excludes (draw.cpp); a surface becoming GPU-written still ends the epoch.
-inline void mark_draw_target_written(Surface* s){if(!s->gpuWritten)++g_surface_epoch;s->gpuWritten=true;s->writeSeq=next_write_seq();}
+inline void mark_draw_target_written(Surface* s){CHEAPIB_NOTE_WRITTEN(s) if(!s->gpuWritten)++g_surface_epoch;s->gpuWritten=true;s->writeSeq=next_write_seq();}
 }
 
 namespace gfxvk { void reset_feedback_images(); } // Call before device teardown, then drain retirements.

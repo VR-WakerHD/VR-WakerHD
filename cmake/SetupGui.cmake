@@ -51,4 +51,16 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # the release puts the program (wind-waker-hd) at the top of the folder and SDL3 in sdk/runtime
   set_target_properties(wwhd-setup PROPERTIES INSTALL_RPATH "\$ORIGIN/sdk/runtime;\$ORIGIN" BUILD_WITH_INSTALL_RPATH TRUE)
+  # its own file picker (the portal, then GTK 3, zenity, kdialog; libdbus and GTK loaded at run time)
+  target_sources(wwhd-setup PRIVATE tools/installer/gui/linux_file_picker.cpp)
+  target_link_libraries(wwhd-setup PRIVATE ${CMAKE_DL_LIBS})
+  # the picker without the window: the URI checks, and against a fake portal on private session buses
+  add_executable(file_picker_test tools/installer/gui/file_picker_test.cpp tools/installer/gui/linux_file_picker.cpp)
+  target_link_libraries(file_picker_test PRIVATE ${WWHD_SETUP_SDL} ${CMAKE_DL_LIBS})
+  add_test(NAME file_picker_uri COMMAND file_picker_test)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME file_picker_portal COMMAND "${Python3_EXECUTABLE}"
+             "${CMAKE_SOURCE_DIR}/tools/installer/gui/test_file_picker_portal.py" $<TARGET_FILE:file_picker_test>)
+  endif()
 endif()

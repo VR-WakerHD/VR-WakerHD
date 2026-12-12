@@ -44,6 +44,9 @@ struct Slot {
     std::atomic<long> ownTid{0};  // (one of ours: its id, so add_thread never takes it again)
 };
 Slot g_slots[kThreads];
+// (B0) the game thread's frame type, carried in the top two bits of its samples (user addresses use 47 bits at most)
+std::atomic<int> g_frameKind{2};  // 2: not known (before frame interpolation paces the passes)
+constexpr uint64_t kKindShift = 62, kPcMask = (uint64_t(1) << kKindShift) - 1;
 std::atomic<int> g_count{0};
 thread_local int t_slot = -1;
 
@@ -63,7 +66,8 @@ void on_sigprof(int, siginfo_t*, void* context) {
 #endif
     Slot& slot = g_slots[s];
     const uint32_t i = slot.written.load(std::memory_order_relaxed);
-    slot.pcs[i & (kRing - 1)] = pc;
+    const uint64_t kind = t_slot >= 0 ? uint64_t(g_frameKind.load(std::memory_order_relaxed) & 3) : 2;
+    slot.pcs[i & (kRing - 1)] = (pc & kPcMask) | (kind << kKindShift);
     slot.written.store(i + 1, std::memory_order_release);
 }
 
@@ -114,10 +118,26 @@ void report() {
         // (2026-12-03) and their busiest 256-byte spots ("libllvm-qgl.so+0x1A2B00"): a stripped library's samples all in
         // one or two spots are a loop waiting, spread over many spots work
         std::unordered_map<std::string, uint32_t> otherSpots;
+        // (B0) the game thread's samples by frame type, over 60 s: the busiest spots of each (64-byte, the game library)
+        // and each type's share outside it
+        static std::unordered_map<uint64_t, uint32_t> kindSpots[4];
+        static std::unordered_map<std::string, uint32_t> kindModules[4];
+        static uint32_t kindTotal[4] = {};
+        static int reportsSince = 0;
+        const bool game = std::strcmp(slot.tag, "game") == 0;
         for (uint32_t i = begin; i != end; ++i) {
-            const uint64_t pc = slot.pcs[i & (kRing - 1)];
+            const uint64_t raw = slot.pcs[i & (kRing - 1)];
+            const uint64_t pc = raw & kPcMask;
             const Module m = module_of(pc, modules);
             ++byModule[m.name];
+            if (game) {
+                const int k = int(raw >> kKindShift) & 3;
+                {
+                    ++kindTotal[k];
+                    ++kindModules[k][m.name];
+                    if (m.name == "libmain.so" || m.name == "wwhd") ++kindSpots[k][(pc - m.base) >> 6];
+                }
+            }
             if (m.name == "libmain.so" || m.name == "wwhd") ++spots[(pc - m.base) >> 8];
             else {
                 // (2026-12-04) each address's names looked up once and kept: dladdr searched the library's symbols for
@@ -225,6 +245,35 @@ void report() {
             std::snprintf(part, sizeof part, " %s %.1f%%", os[i].first.c_str(), 100.0 * os[i].second / total);
             otherWhere += part;
         }
+        if (game && ++reportsSince >= 6) {
+            reportsSince = 0;
+            static const char* const kinds[4] = {"logic frames", "in-between frames", "frames before pacing",
+                                                 "slow logic frames (over 11 ms of its own)"};
+            for (int k = 0; k < 4; ++k) {
+                if (!kindTotal[k]) continue;
+                std::vector<std::pair<std::string, uint32_t>> km(kindModules[k].begin(), kindModules[k].end());
+                std::sort(km.begin(), km.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                std::string kmods;
+                for (size_t i = 0; i < km.size() && i < 6; ++i) {
+                    char part[96];
+                    std::snprintf(part, sizeof part, "%s%s %u", i ? ", " : "", km[i].first.c_str(), km[i].second);
+                    kmods += part;
+                }
+                std::vector<std::pair<uint64_t, uint32_t>> ks(kindSpots[k].begin(), kindSpots[k].end());
+                std::sort(ks.begin(), ks.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                std::string kspots;
+                for (size_t i = 0; i < ks.size() && i < 200; ++i) {
+                    char part[40];
+                    std::snprintf(part, sizeof part, " +0x%llX:%u", (unsigned long long)(ks[i].first << 6), ks[i].second);
+                    kspots += part;
+                }
+                log_msg("[perf] game thread on %s (60 s, %u samples of 4 ms CPU; %zu spots of 64 bytes, the 200 busiest "
+                        "listed): %s; spots:%s", kinds[k], kindTotal[k], ks.size(), kmods.c_str(), kspots.c_str());
+                kindSpots[k].clear();
+                kindModules[k].clear();
+                kindTotal[k] = 0;
+            }
+        }
         log_msg("[perf] where the %s thread runs (10 s, %u samples of 4 ms CPU): %s; the game library's busiest spots:%s; "
                 "elsewhere: %s; their busiest spots (%zu in all):%s", slot.tag, total, line.c_str(), where.c_str(),
                 other.empty() ? "none" : other.c_str(), os.size(), otherWhere.empty() ? " none" : otherWhere.c_str());
@@ -240,6 +289,46 @@ void reporter() {
 }
 }  // namespace
 
+void set_frame_kind(int kind) { g_frameKind.store(kind, std::memory_order_relaxed); }
+uint32_t sample_index() {
+    return t_slot >= 0 ? g_slots[t_slot].written.load(std::memory_order_relaxed) : 0;
+}
+void log_samples_since(uint32_t from, const char* what) {
+    if (t_slot < 0) return;
+    Slot& slot = g_slots[t_slot];
+    const uint32_t end = slot.written.load(std::memory_order_relaxed);
+    if (end - from > 256) return;
+    std::string out;
+    for (uint32_t i = from; i != end; ++i) {
+        const uint64_t pc = slot.pcs[i & (kRing - 1)] & kPcMask;
+        Dl_info info{};
+        char part[96];
+        if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
+            const char* slash = std::strrchr(info.dli_fname, '/');
+            const char* name = slash ? slash + 1 : info.dli_fname;
+            const uint64_t off = pc - uint64_t(reinterpret_cast<uintptr_t>(info.dli_fbase));
+            if (!std::strcmp(name, "wwhd") || !std::strcmp(name, "libmain.so"))
+                std::snprintf(part, sizeof part, " +0x%llX", (unsigned long long)off);
+            else
+                std::snprintf(part, sizeof part, " %s:%s", name, info.dli_sname ? info.dli_sname : "?");
+        } else {
+            std::snprintf(part, sizeof part, " ?");
+        }
+        out += part;
+    }
+    log_msg("[perf] spike samples (%s; %u samples, one every 4 ms of its CPU):%s", what, end - from,
+            out.empty() ? " none" : out.c_str());
+}
+void mark_slow_since(uint32_t from) {
+    if (t_slot < 0) return;
+    Slot& slot = g_slots[t_slot];
+    const uint32_t end = slot.written.load(std::memory_order_relaxed);
+    if (end - from > 64) return;  // (a pass of more than 256 ms: a pause or a load, not a heavy step)
+    for (uint32_t i = from; i != end; ++i) {  // (this thread's own samples: its handler runs on it, not meanwhile)
+        uint64_t& pc = slot.pcs[i & (kRing - 1)];
+        pc = (pc & kPcMask) | (uint64_t(3) << kKindShift);
+    }
+}
 void add_current_thread(const char* tag) {
     if (!enabled() || t_slot >= 0) return;
     static std::once_flag once;
@@ -332,5 +421,9 @@ namespace pc_sampler {
 void add_current_thread(const char*) {}
 bool add_thread(long, const char*) { return false; }
 bool sampled(long) { return false; }
+void set_frame_kind(int) {}
+uint32_t sample_index() { return 0; }
+void mark_slow_since(uint32_t) {}
+void log_samples_since(uint32_t, const char*) {}
 }  // namespace pc_sampler
 #endif

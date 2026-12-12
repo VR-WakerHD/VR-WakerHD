@@ -205,3 +205,14 @@ circle", both hands empty. The off hand had one more step after the pose: turned
 wrist, `vr.swordWristStraight`). The forearm's line follows the elbow, and the elbow follows the body's facing
 (`natural_pole_body`), so every turn of the body twisted the left hand. A hand held rigidly to its controller skips that
 step now; the wrist's limit still keeps it within 80 degrees of the forearm.
+
+## Vine walls: the game's arms too (2026-12-05)
+
+A player's report and logs: in first person Link climbed the Earth Temple's vines up and down but not left or right;
+third person worked. The first change (the stick kept to the way he faced at the wall, e03673df) did not help: the next
+log had the latch on and Link still staying in CLIMB_MOVE_SIDE (0x40) for seconds without moving, the arms re-aimed to
+the controllers meanwhile. The same as the ledge above: the side move goes by the game's hand pose, and the hands were
+at the controllers. While he climbs a vine wall (CLIMB_UP_START 0x3D .. CLIMB_MOVE_SIDE 0x40) the arms now keep the
+game's pose, his hands on the vines (`hanging` in `link_arms` includes them). Logged: `[vr] left arm stops: Link climbs
+a vine wall`. That the side move reads the hand joints as procHangMove does is inferred from the identical symptom, not
+read from its code; the next log shows it (the side move moving him, or not).

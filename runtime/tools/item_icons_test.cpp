@@ -107,6 +107,24 @@ int main(int argc, char** argv) {
         if (const char* out = std::getenv("WWHD_TEST_ICON_DUMP"))  // raw RGBA of icon 0 (to look at)
             std::ofstream(out, std::ios::binary).write(reinterpret_cast<const char*>(icons[0].data()), std::streamsize(icons[0].size()));
     }
+    // a mode's icon (compose): the game's colours turned toward the tint, shading kept; the overlay over it by its alpha
+    {
+        Bytes game(128 * 128 * 4, 0), over(128 * 128 * 4, 0);
+        for (size_t i = 0; i < game.size(); i += 4) game[i] = 230, game[i + 1] = 200, game[i + 2] = 40, game[i + 3] = 255;  // yellow
+        const Bytes tinted = item_icons::compose(game, over, 0xA6D8FF);
+        assert(tinted[2] > tinted[0] && tinted[3] == 255);         // turned blue (the yellow's blue was the least)
+        const Bytes white = item_icons::compose(game, over, 0xFFFFFF);
+        assert(white[0] > 150 && white[1] > 150 && white[2] > 120);  // no tint: a pale version, never darkened to black
+        over[0] = over[1] = over[2] = 255, over[3] = 255;
+        const Bytes covered = item_icons::compose(game, over, 0xA6D8FF);
+        assert(covered[0] == 255 && covered[1] == 255 && covered[2] == 255 && covered[4 + 2] == tinted[4 + 2]);
+        Bytes clear = game;
+        clear[3] = 0;  // the alpha is the larger of the two
+        assert(item_icons::compose(clear, over, 0xFFFFFF)[3] == 255);
+        bool threw = false;
+        try { item_icons::compose(Bytes(4), over, 0); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+    }
     puts("item_icons_test: ok");
     return 0;
 }

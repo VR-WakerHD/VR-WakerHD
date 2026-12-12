@@ -54,7 +54,14 @@
 #endif
 
 #include "../../../runtime/src/platform/appimage_notice.h"  // the v0.2.13 .data hint (issue #55)
+#include "file_uri.h"
+#include "../../../runtime/src/randomizer_settings.h"
 #include "game_args.h"
+#if defined(__linux__)
+#include "linux_file_picker.h"
+#include <atomic>
+#include <thread>
+#endif
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -467,6 +474,13 @@ struct App {
     std::string version, data_dir, app_dir, log_path, platform;
     bool installed = false, game_files = false, save_exists = false;
     std::string installed_version;
+    // updating from an earlier release folder (setup.py: earlier_releases, update_pending; release_update.py)
+    struct Release { std::string root, version, mode, text; };
+    std::vector<Release> releases;   // found next to this release; [0] is offered
+    Release chosen_release;          // the one picked with "Choose another..." (probe_release)
+    std::string release_msg;
+    bool update_pending = false, confirm_move = false;
+    Release pending_release;
 
     // requests
     int next_id = 1, pending_id = 0;
@@ -497,12 +511,18 @@ struct App {
     double free_bytes = 0, source_bytes = 0, toolchain_bytes = 0;
     bool opt_remove_toolchain = false, opt_shortcut = false;
     bool code_mods = false;
-    // the decomp version (tools/installer/decomp_setup.py): offered on macOS in development builds only
+    // the decomp version (tools/installer/decomp_setup.py): setup's one choice, the recompiled version (decomp false,
+    // the default) or the decomp version (true); game_version: what is installed ("recomp", "decomp", or "both" from
+    // an earlier setup, which start_decomp chooses between)
     bool decomp_offered = false, decomp = false, start_decomp = false;
-    std::string decomp_text, decomp_docs, decomp_exe, decomp_error;
+    std::string decomp_text, recomp_text, decomp_docs, decomp_exe, decomp_error, game_version;
     bool prepare_shaders = true;
     bool model_sweep = false;  // "Preparing shaders: models (experimental)": opt-in, off by default
     std::string model_sweep_text;
+    // Linux outside a portable folder: "Add a menu entry" (issue #625; setup.py desktop_entry_wanted, off by
+    // default in an AppImage, which starts the game itself)
+    bool desktop_entry_offered = false, desktop_entry = true;
+    std::string desktop_entry_text;
     bool shader_skip_requested = false;
     std::deque<std::pair<std::string, std::string>> queue;  // requests to send one after another
     std::string after;                                       // then: play | quit | open
@@ -527,7 +547,11 @@ struct App {
     // file dialogs answer on any thread
     std::mutex dlg_mu;
     std::string dlg_target, dlg_result;
+    std::string dlg_error;  // the file browser's own error (SDL_GetError: no portal, no zenity, ...), "" when it answered
     bool dlg_done = false;
+    // a file browser that could not open, or a typed / dropped path that did not take: shown with the path boxes
+    std::string file_problem;
+    std::string last_dir;  // the folder of the last file or folder chosen: the next picker opens there
 
     // CLT (macOS)
     double clt_next_check = 0;
@@ -556,6 +580,7 @@ static void addlog(const std::string& s) {
 }
 
 static void go(Screen s) {
+    if (s != A.screen) A.file_problem.clear();  // (a path's problem belongs to the page it was given on)
     A.screen = s;
 }
 
@@ -729,8 +754,23 @@ static float button_w(const char* label) {
 }
 
 // right-aligned row of buttons at the bottom of the window; returns the index pressed or -1
+// The page's content is drawn in a child of the main window that scrolls when it does not fit (issue #1026: on a small
+// screen, a Steam Deck's 1280x800 with desktop scaling, the buttons at the bottom were out of reach). footer() ends it
+// and draws its buttons pinned at the bottom of the main window; the content area leaves room for them on the screens
+// that have a footer (as the last frame of that screen did).
+static bool g_in_content = false;   // inside the content child (the main loop begins it)
+static bool g_footer_now = false;   // this frame's screen drew a footer
+static bool g_screen_footer[16] = {true, true, true, true, true, true, true, true, true, true, true, true,
+                                   true, true, true, true};
+static float footer_height() { return ImGui::GetFrameHeight() + 8; }
+static void end_content() {
+    if (g_in_content) ImGui::EndChild(), g_in_content = false;
+}
+
 static int footer(std::initializer_list<const char*> labels, int primary = -1, int disabled_mask = 0) {
-    float h = ImGui::GetFrameHeight() + 8;
+    end_content();
+    g_footer_now = true;
+    float h = footer_height();
     float y = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - h;
     float total = 0;
     for (const char* l : labels) total += button_w(l) + ImGui::GetStyle().ItemSpacing.x;
@@ -791,30 +831,150 @@ static void open_folder(const std::string& path) {
     SDL_OpenURL(file_url(path).c_str());
 }
 
+// files is NULL when the browser could not be shown at all (SteamOS Gaming Mode: no desktop portal, no zenity); an
+// empty list when it was cancelled. Before, both were dropped alike: the button seemed to do nothing, and with no
+// other way to give the path, Next never came (a tester on the Steam Frame AppImage, 2026-12-09)
 static void SDLCALL dialog_cb(void*, const char* const* files, int) {
     std::lock_guard<std::mutex> lk(A.dlg_mu);
     A.dlg_result = (files && files[0]) ? files[0] : "";
+    A.dlg_error.clear();
+    if (!files) {
+        const char* e = SDL_GetError();
+        A.dlg_error = (e && *e) ? e : "no file browser is available";
+    }
     A.dlg_done = true;
 }
 
 static SDL_Window* g_window = nullptr;
 
+#if defined(__linux__)
+// Linux: the installer's own picker (linux_file_picker.h: the portal, listened to before it can answer, then GTK,
+// zenity, kdialog), on a worker thread; its answer comes back through dlg_* like SDL's. SDL's own Linux dialog lost
+// the portal's answer or took a failure for a cancel, and the button did nothing (Niri, SteamOS)
+static std::string fatal_log_file();
+// one pick's answer, shared by the main thread and its worker: the worker writes only here (and to the log file it was
+// given), never to the window's state, so a pick still open when the window closes, or one replaced by a newer pick,
+// writes into its own box and nothing else
+struct PickBox {
+    std::mutex mu;
+    bool done = false;
+    std::string target, path, error;
+    std::atomic<bool> abandoned{false};  // replaced or the window closing: the portal's request is closed, its answer dropped
+};
+static std::shared_ptr<PickBox> g_pick_box;  // (main thread only: the pick being waited for)
+static std::string g_picker_log_file;        // (main thread; each worker gets its own copy)
+static void picker_log_to(const std::string& file, const std::string& line) {
+    SDL_Log("file picker: %s", line.c_str());
+    if (file.empty()) return;
+    if (FILE* f = fopen(file.c_str(), "a")) {
+        fprintf(f, "file picker: %s\n", line.c_str());
+        fclose(f);
+    }
+}
+static void picker_log(const std::string& line) { picker_log_to(g_picker_log_file, line); }
+// the window closing: a pick still open stops waiting (its portal dialog is closed)
+static void abandon_pick() {
+    if (g_pick_box) g_pick_box->abandoned = true;
+    g_pick_box.reset();
+}
+// the main loop's check for a finished pick (done: its answer is in target, path, error)
+static bool take_pick(std::string& target, std::string& path, std::string& error) {
+    if (!g_pick_box) return false;
+    std::shared_ptr<PickBox> box = g_pick_box;
+    std::lock_guard<std::mutex> lk(box->mu);
+    if (!box->done) return false;
+    target = box->target, path = box->path, error = box->error;
+    g_pick_box.reset();
+    return true;
+}
+static std::string picker_title(const std::string& target, bool folder) {
+    if (target == "source") return folder ? "Choose the extracted game folder" : "Choose your Wind Waker HD game file";
+    if (target == "disc_key" || target == "common_key") return "Choose the key file or keys.txt";
+    if (target == "save") return folder ? "Choose the save folder" : "Choose the GameCube save (.gci)";
+    if (target == "rando_import") return "Choose the randomized game's folder";
+    return folder ? "Choose a folder" : "Choose a file";
+}
+static void linux_pick(const std::string& target, bool folder, const SDL_DialogFileFilter* filters, int nf) {
+    if (g_picker_log_file.empty()) g_picker_log_file = fatal_log_file();
+    static bool envLogged = false;
+    if (!envLogged) envLogged = true, picker_log("session: " + linux_picker::describe_environment());
+    linux_picker::Request rq;
+    rq.folder = folder;
+    rq.title = picker_title(target, folder);
+    // the SDL filters ("wux;wud;WUX;WUD") as extensions, each once (the picker matches both cases itself)
+    for (int i = 0; i < nf; ++i) {
+        linux_picker::Filter f;
+        f.name = filters[i].name ? filters[i].name : "";
+        std::string pat = filters[i].pattern ? filters[i].pattern : "";
+        size_t a = 0;
+        while (a <= pat.size()) {
+            const size_t b = pat.find(';', a);
+            std::string x = pat.substr(a, b == std::string::npos ? std::string::npos : b - a);
+            for (char& c : x) c = char(tolower((unsigned char)c));
+            if (!x.empty() && std::find(f.extensions.begin(), f.extensions.end(), x) == f.extensions.end())
+                f.extensions.push_back(x);
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+        rq.filters.push_back(f);
+    }
+    // where it opens: the last folder chosen from, else home
+    rq.initial_dir = A.last_dir;
+    if (rq.initial_dir.empty())
+        if (const char* home = SDL_getenv("HOME")) rq.initial_dir = home;
+    // the portal's parent window: Wayland's exported toplevel, else the X11 window
+    if (const SDL_PropertiesID wp = g_window ? SDL_GetWindowProperties(g_window) : 0) {
+        if (const char* h = SDL_GetStringProperty(wp, SDL_PROP_WINDOW_WAYLAND_XDG_TOPLEVEL_EXPORT_HANDLE_STRING, nullptr))
+            rq.parent_window = std::string("wayland:") + h;
+        else if (const Sint64 xid = SDL_GetNumberProperty(wp, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)) {
+            char b[32];
+            snprintf(b, sizeof b, "x11:%llx", (unsigned long long)xid);
+            rq.parent_window = b;
+        }
+    }
+    abandon_pick();  // (a picker still open from before stops waiting)
+    auto box = std::make_shared<PickBox>();
+    box->target = target;
+    g_pick_box = box;
+    rq.abandoned = [box] { return box->abandoned.load(); };
+    const std::string logFile = g_picker_log_file;
+    std::thread([rq, box, logFile] {
+        const linux_picker::Result r =
+            linux_picker::pick(rq, [&logFile](const std::string& l) { picker_log_to(logFile, l); });
+        std::lock_guard<std::mutex> lk(box->mu);
+        box->path = r.status == linux_picker::Status::Ok ? r.path : "";
+        box->error = r.status == linux_picker::Status::Failed || r.status == linux_picker::Status::Unavailable
+                         ? "no file picker could open: " + r.error
+                         : "";
+        box->done = true;
+    }).detach();
+}
+#endif
+
 static void choose_file(const std::string& target, const SDL_DialogFileFilter* filters, int nf) {
+#if defined(__linux__)
+    linux_pick(target, false, filters, nf);
+#else
     {
         std::lock_guard<std::mutex> lk(A.dlg_mu);
         A.dlg_target = target;
         A.dlg_done = false;
     }
     SDL_ShowOpenFileDialog(dialog_cb, nullptr, g_window, filters, nf, nullptr, false);
+#endif
 }
 
 static void choose_folder(const std::string& target) {
+#if defined(__linux__)
+    linux_pick(target, true, nullptr, 0);
+#else
     {
         std::lock_guard<std::mutex> lk(A.dlg_mu);
         A.dlg_target = target;
         A.dlg_done = false;
     }
     SDL_ShowOpenFolderDialog(dialog_cb, nullptr, g_window, nullptr, false);
+#endif
 }
 
 static void rando_import(const std::string& path);  // the Randomizer page's Import seed... (below)
@@ -857,6 +1017,121 @@ static void apply_dialog(const std::string& target, const std::string& path) {
     else if (target == "common_key") set_common_key_file(path);
     else if (target == "save") set_save_path(path);
     else if (target == "rando_import") rando_import(path);
+    else if (target == "release") A.release_msg = "Checking...", request("probe_release", "\"path\":" + jstr(path));
+}
+
+// ---- other ways to give a path than the file browser (2026-12-09: on SteamOS's Gaming Mode the browser may not
+// open at all): a path typed or pasted into a box, and a file or folder dragged onto the window
+
+// a path as typed, pasted or dropped: spaces and line ends around it, quotes round it, a file:// URL (what file
+// managers copy), a leading ~ for the home folder
+static std::string clean_path(std::string p) {
+    auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!p.empty() && blank(p.back())) p.pop_back();
+    size_t i = 0;
+    while (i < p.size() && blank(p[i])) ++i;
+    p.erase(0, i);
+    if (p.size() >= 2 && (p.front() == '"' || p.front() == '\'') && p.back() == p.front()) p = p.substr(1, p.size() - 2);
+    if (p.rfind("file://", 0) == 0) {
+        std::string local = file_uri::to_path(p);
+#if defined(_WIN32)
+        if (local.size() > 2 && local[0] == '/' && local[2] == ':') local.erase(0, 1);  // file:///C:/...
+#endif
+        if (!local.empty()) p = local;
+    }
+    if (p == "~" || p.rfind("~/", 0) == 0) {
+#if defined(_WIN32)
+        const char* home = getenv("USERPROFILE");
+#else
+        const char* home = getenv("HOME");
+#endif
+        if (home && *home) p = std::string(home) + p.substr(1);
+    }
+    return p;
+}
+
+// a typed or dropped path that names nothing there is told at once (the game's own check says what it is not)
+static bool path_exists(const std::string& p, bool* folder = nullptr) {
+    SDL_PathInfo info;
+    if (p.empty() || !SDL_GetPathInfo(p.c_str(), &info)) return false;
+    if (folder) *folder = info.type == SDL_PATHTYPE_DIRECTORY;
+    return true;
+}
+
+static void use_path(const std::string& target, const std::string& typed) {
+    const std::string p = clean_path(typed);
+    if (p.empty()) return;
+    if (!path_exists(p)) {
+        A.file_problem = "Nothing was found at " + p + ". Check the path (the full path, from /).";
+        return;
+    }
+    A.file_problem.clear();
+    apply_dialog(target, p);
+}
+
+// the reason a file browser or a path did not take, where the path boxes are
+static void file_problem_line() {
+    if (!A.file_problem.empty()) colored(BAD, A.file_problem);
+}
+
+// a box for the path and its Use button (Enter does the same); `id` keeps each box's text apart
+static void path_entry(const char* id, const std::string& target, const char* hint) {
+    static std::map<std::string, std::string> text;
+    char buf[2048];
+    std::string& t = text[id];
+    SDL_strlcpy(buf, t.c_str(), sizeof buf);
+    ImGui::SetNextItemWidth(520);
+    const bool enter = ImGui::InputTextWithHint((std::string("##path_") + id).c_str(), hint, buf, sizeof buf,
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    t = buf;
+    ImGui::SameLine();
+    if ((button((std::string("Use this path##") + id).c_str(), ImVec2(0, 0), false, !busy() && !t.empty()) || enter) &&
+        !busy())
+        use_path(target, t);
+}
+
+// a file or folder dropped onto the window (SDL_EVENT_DROP_FILE), for the screen shown: the game on the start, menu
+// and game screens, a key file on the keys screen (keys.txt for both keys), a save on the save screen, a seed on the
+// Randomizer page. Elsewhere (installing, done) it is not used, and says so
+static void dropped_path(const char* data) {
+    if (!data) return;
+    if ((A.screen == Screen::Welcome || A.screen == Screen::Menu) && !busy()) go(Screen::Source);
+    const std::string p = clean_path(data);
+    bool folder = false;
+    if (!path_exists(p, &folder)) {
+        A.file_problem = "Nothing was found at the dropped path " + p + ".";
+        return;
+    }
+    if (busy()) {
+        A.file_problem = "Busy: drop it again when the check in progress is done.";
+        return;
+    }
+    std::string lower = p;
+    for (char& c : lower) c = char(tolower((unsigned char)c));
+    auto ends = [&](const char* e) { return lower.size() >= strlen(e) && lower.compare(lower.size() - strlen(e), strlen(e), e) == 0; };
+    A.file_problem.clear();
+    switch (A.screen) {
+    case Screen::Source: apply_dialog("source", p); break;
+    case Screen::Keys:
+        if (folder) {
+            A.file_problem = "Drop a key file or keys.txt here, not a folder.";
+        } else if (ends("keys.txt")) {  // Cemu's keys.txt holds both
+            A.disc_mode = 0, A.common_mode = 0;
+            set_disc_key_file(p), set_common_key_file(p);
+        } else if (A.disc_key_file.empty() || A.disc_mode != 0) {
+            A.disc_mode = 0, set_disc_key_file(p);
+        } else {
+            set_common_mode(0), set_common_key_file(p);
+        }
+        break;
+    case Screen::Save:
+        if (ends(".gci")) set_save_kind(2);
+        else if (folder && A.save_kind != 3 && A.save_kind != 4) set_save_kind(1);
+        set_save_path(p);
+        break;
+    case Screen::Randomizer: apply_dialog("rando_import", p); break;
+    default: A.file_problem = "A dropped file is not used on this page."; break;
+    }
 }
 
 static void start_install(const std::string& source) {
@@ -867,9 +1142,13 @@ static void start_install(const std::string& source) {
     std::string f = "\"source\":" + jstr(source);
     f += std::string(",\"code_mods\":") + (A.code_mods ? "true" : "false");
     if (A.decomp_offered) f += std::string(",\"decomp\":") + (A.decomp ? "true" : "false");
-    if (source != "installed") f += ",\"path\":" + jstr(A.source_path);
+    if (source == "update") {
+        f += ",\"path\":" + jstr(A.chosen_release.root);
+        f += std::string(",\"allow_move\":") + (A.chosen_release.mode == "move" ? "true" : "false");
+    } else if (source != "installed") f += ",\"path\":" + jstr(A.source_path);
     f += std::string(",\"skip_shader_prebuild\":") + (A.prepare_shaders ? "false" : "true");
     f += std::string(",\"model_sweep\":") + (A.prepare_shaders && A.model_sweep ? "true" : "false");
+    if (A.desktop_entry_offered) f += std::string(",\"desktop_entry\":") + (A.desktop_entry ? "true" : "false");
     f += ",\"shader_prebuild_cancel\":" + jstr(A.data_dir + "/shader-prebuild-cancel");
     request("install", f);
     go(Screen::Installing);
@@ -922,6 +1201,10 @@ static void handle_reply(const J& ev) {
                           (ev.boolean("in_place") ? ". It is used where it is; nothing is copied." : "");
         else
             A.probe_msg = "Wii U disc image. The game files are extracted from it into this folder (about 1.7 GB).";
+    } else if (cmd == "probe_release") {
+        if (ok) A.chosen_release = {ev.str("root"), ev.str("version"), ev.str("mode"), ev.str("text")}, A.release_msg.clear();
+        else A.release_msg = ev.str("message");
+        A.confirm_move = false;
     } else if (cmd == "check_keys") {
         if (ok) {
             A.keys_msg = ev.str("message");
@@ -941,8 +1224,9 @@ static void handle_reply(const J& ev) {
             g_exe_normal_path = g_exe;
             A.decomp_exe = ev.str("decomp_exe");
             A.decomp_error = ev.str("decomp_error");
-            if (A.decomp_exe.empty()) A.start_decomp = false;
-            if (A.start_decomp) g_exe = A.decomp_exe;
+            A.game_version = ev.str("game_version");
+            A.start_decomp = ev.boolean("start_decomp") && !A.decomp_exe.empty();
+            if (A.start_decomp) g_exe = A.decomp_exe;  // (only the decomp version: "exe" is it already)
             A.installed = true;
             addlog("Setup finished.");
             go(A.save_exists ? Screen::Done : Screen::Save);
@@ -983,10 +1267,15 @@ static void handle_event(const J& ev) {
         A.code_mods = ev.boolean("code_mods");
         A.model_sweep = ev.boolean("model_sweep");
         A.model_sweep_text = ev.str("model_sweep_text");
+        A.desktop_entry_offered = ev.boolean("desktop_entry_offered");
+        A.desktop_entry = ev.boolean("desktop_entry");
+        A.desktop_entry_text = ev.str("desktop_entry_text");
         A.decomp_offered = ev.boolean("decomp_offered");
         A.decomp = ev.boolean("decomp");
         A.decomp_text = ev.str("decomp_text");
+        A.recomp_text = ev.str("recomp_text");
         A.decomp_docs = ev.str("decomp_docs");
+        A.game_version = ev.str("game_version");
         A.game_files = ev.boolean("game_files");
         A.save_exists = ev.boolean("save_exists");
         A.portable = ev.boolean("portable");
@@ -1005,6 +1294,13 @@ static void handle_event(const J& ev) {
             g_exe_normal_path = g_exe;
             if (A.start_decomp) g_exe = A.decomp_exe;
         }
+        A.releases.clear();
+        if (const J* rs = ev.get("earlier_releases"))
+            for (auto& r : rs->a)
+                A.releases.push_back({r.str("root"), r.str("version"), r.str("mode"), r.str("text")});
+        const J* up = ev.get("update_pending");
+        A.update_pending = up && up->t == J::Obj;
+        if (A.update_pending) A.pending_release = {up->str("root"), up->str("version"), up->str("mode"), ""};
         go(A.installed ? Screen::Menu : Screen::Welcome);
     } else if (e == "log") {
         addlog(ev.str("text"));
@@ -1096,9 +1392,9 @@ static bool details_header() {
     return ImGui::CollapsingHeader("Details");
 }
 
-// height left above the footer buttons (the footer is drawn at the bottom of the window)
+// height left in the content area (it ends above the footer buttons)
 static float space_above_footer() {
-    return ImGui::GetContentRegionAvail().y - (ImGui::GetFrameHeight() + 8) - ImGui::GetStyle().ItemSpacing.y * 3;
+    return ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y;
 }
 
 static void page_header(const char* title, const std::string& sub = "") {
@@ -1201,8 +1497,51 @@ static void screen_clt() {
 
 static std::string home_folder() { return A.portable && !A.package.empty() ? A.package : A.data_dir; }
 
+// Updating from an earlier release folder: the player's choice on the Welcome screen, never automatic. A move
+// (no copy-on-write clones on this drive) is said plainly and confirmed before it starts.
+static bool update_choice() {
+    if (A.update_pending) {
+        ImGui::TextWrapped("An update from %s (%s) was interrupted.", A.pending_release.version.c_str(),
+                           A.pending_release.root.c_str());
+        if (button("Finish the update", ImVec2(520, 0), true)) start_install("update");
+        ImGui::SetItemDefaultFocus();  // the one primary action of the page (Quit and the footer stay neutral)
+        muted("Brings over the rest of your data and builds the game; what was done already is kept.");
+        return true;
+    }
+    if (A.chosen_release.root.empty() && !A.releases.empty()) A.chosen_release = A.releases[0];
+    if (A.chosen_release.root.empty()) {
+        if (A.portable && button("Update from an earlier release folder...", ImVec2(520, 0))) choose_folder("release");
+        if (!A.release_msg.empty()) muted(A.release_msg);
+        return false;
+    }
+    const auto& r = A.chosen_release;
+    ImGui::BeginChild("update", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::TextWrapped("Earlier release %s in %s", r.version.c_str(), r.root.c_str());
+    ImGui::TextWrapped("%s", r.text.c_str());
+    if (r.mode == "move") {
+        checkbox("I understand: the earlier release will not start the game after this update", &A.confirm_move);
+    }
+    const std::string label = "Update from " + r.version + " (keeps everything, builds only what changed)";
+    if (button(label.c_str(), ImVec2(520, 0), true,
+               r.mode != "move" || A.confirm_move))
+        start_install("update");
+    ImGui::SetItemDefaultFocus();  // the one primary action of the page (Quit and the footer stay neutral)
+    if (button("Choose another earlier release folder...", ImVec2(520, 0))) choose_folder("release");
+    if (!A.release_msg.empty()) muted(A.release_msg);
+    ImGui::EndChild();
+    ImGui::Spacing();
+    return true;
+}
+
 static void screen_welcome() {
     page_header("Welcome", "The Legend of Zelda: The Wind Waker HD, native PC port " + A.version);
+    if (update_choice()) {
+        // (the earlier release's choices — code mods, shader preparation — are kept: setup.py takes them from it)
+        int b = footer({"Quit", "Set up from scratch instead"});
+        if (b == 0) A.exit_code = 0;
+        if (b == 1) go(Screen::Source);
+        return;
+    }
     if (A.portable) {
         ImGui::TextWrapped("The first start prepares the game once: it reads your own dump of the game and builds it for "
                            "this computer (about two minutes). Releases never contain game code, so this happens here, "
@@ -1258,24 +1597,40 @@ static void code_mods_choice() {
           "content mods do not need this. The game code gets a small check in every function, which can "
           "cost some performance, and the build takes a bit longer. You can switch this later in "
           "Settings > Mods; that requires another rebuild.");
+    if (A.desktop_entry_offered) {
+        checkbox("Add a menu entry", &A.desktop_entry);
+        muted(A.desktop_entry_text);
+    }
     if (A.decomp_offered) {
-        checkbox("Also build the decomp version (experimental)", &A.decomp);
+        // one choice: only the chosen version is built and started (setup.py GAME_VERSIONS)
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Which version of the game to build:");
+        int v = A.decomp ? 1 : 0;
+        if (radio("Recompiled version (default)", &v, 0)) A.decomp = false;
+        muted(A.recomp_text);
+        if (radio("Decomp version", &v, 1)) A.decomp = true;
         muted(A.decomp_text);
+        if (A.game_version == "both")
+            muted("An earlier setup built both versions. From now on setup keeps only the one chosen here and removes "
+                  "the other.");
+        else if (!A.game_version.empty() && (A.game_version == "decomp") != A.decomp)
+            muted(A.decomp ? "Switching: setup builds the decomp version and removes the recompiled version."
+                           : "Switching: setup builds the recompiled version and removes the decomp version.");
         if (button("About the decomp version (docs/decomp-build.md)")) SDL_OpenURL(A.decomp_docs.c_str());
     }
     ImGui::Spacing();
 }
 
-// Menu and Done: which version Play starts (only when the decomp version is built)
+// Menu and Done: which version Play starts (only an install an earlier setup built both versions for)
 static void start_choice() {
-    if (A.decomp_exe.empty()) return;
+    if (A.decomp_exe.empty() || A.game_version != "both") return;
     bool v = A.start_decomp;
     if (checkbox("Start the decomp version instead of the normal game", &v)) {
         A.start_decomp = v;
         request("start_decomp", std::string("\"on\":") + (v ? "true" : "false"));
         g_exe = v ? A.decomp_exe : g_exe_normal();
     }
-    muted("The decomp version runs the decompiled game functions as compiled source (experimental). Starting "
+    muted("The decomp version runs the decompiled game functions as compiled source. Starting "
           "Wind Waker HD with --decomp starts it once.");
 }
 
@@ -1293,12 +1648,18 @@ struct RandoSetting {
 struct RandoSeed {
     std::string id, hash, permalink, seed, created, spoiler_log;
     bool built = false, imported = false;  // imported: made with the official randomizer (no permalink or spoiler log)
+    bool files = true;  // its files are there (false: its folder was deleted by hand; it can only be deleted)
 };
 
 struct Rando {
     bool loaded = false, available = false;
     std::string unavailable;  // why not (setup's message)
     std::vector<RandoSetting> settings;
+    std::vector<rando_settings::GearItem> gear;       // the starting gear (every item it can hold)
+    std::vector<rando_settings::Location> locations;  // the locations that can be excluded
+    std::vector<std::string> other_excluded;          // excluded ones no place offers (a permalink's)
+    char location_filter[96] = {};
+    std::string shown_filter;
     std::string seed, permalink;
     std::vector<RandoSeed> seeds;
     std::string playing = "vanilla";
@@ -1312,59 +1673,9 @@ struct Rando {
 };
 static Rando R;
 
-// the settings by page, by the randomizer's own names (options.cpp nameToSetting); labels are ours
-struct RandoRow {
-    const char* name;
-    const char* label;
-};
-static const RandoRow kRandoPlaces[] = {
-    {"Progress Dungeons", "Dungeons"}, {"Progress Great Fairies", "Great Fairies"}, {"Progress Puzzle Caves", "Puzzle caves"},
-    {"Progress Combat Caves", "Combat caves"}, {"Progress Short Sidequests", "Short sidequests"},
-    {"Progress Long Sidequests", "Long sidequests"}, {"Progress Spoils Trading", "Spoils trading"},
-    {"Progress Minigames", "Minigames"}, {"Progress Free Gifts", "Free gifts"}, {"Progress Mail", "Mail"},
-    {"Progress Platforms Rafts", "Platforms and rafts"}, {"Progress Submarines", "Submarines"},
-    {"Progress Eye Reefs", "Eye reef chests"}, {"Progress Octos Gunboats", "Big Octos and gunboats"},
-    {"Progress Triforce Charts", "Triforce charts"}, {"Progress Treasure Charts", "Treasure charts"},
-    {"Progress Exp Purchases", "Expensive purchases"}, {"Progress Misc", "Miscellaneous"},
-    {"Progress Tingle Chests", "Tingle chests"}, {"Progress Battlesquid", "Battlesquid"},
-    {"Progress Savage Labyrinth", "Savage Labyrinth"}, {"Progress Island Puzzles", "Island puzzles"},
-    {"Progress Dungeon Secrets", "Dungeon secrets"}, {"Progress Obscure", "Obscure"},
-};
-static const RandoRow kRandoDungeons[] = {
-    {"Num Required Dungeons", "Required dungeons"}, {"Required Boss Items", "Required bosses' items"},
-    {"Dungeon Small Keys", "Small keys"}, {"Dungeon Big Keys", "Big keys"}, {"Dungeon Maps And Compasses", "Maps and compasses"},
-    {"Remove Swords", "Swordless"}, {"Random Charts", "Randomize charts"}, {"CTMC", "Chest type matches contents"},
-    {"Skip Refights", "Skip boss refights"}, {"Open DRC", "Open Dragon Roost Cavern"},
-    {"Progressive Magic Always Double", "Magic always double"}, {"Damage Multiplier", "Damage multiplier"},
-};
-static const RandoRow kRandoEntrances[] = {
-    {"Randomize Dungeon Entrances", "Dungeon entrances"}, {"Randomize Boss Entrances", "Boss entrances"},
-    {"Randomize Miniboss Entrances", "Miniboss entrances"}, {"Randomize Cave Entrances", "Cave entrances"},
-    {"Randomize Door Entrances", "Door entrances"}, {"Randomize Misc Entrances", "Other entrances"},
-    {"Mix Dungeons", "Mix dungeons"}, {"Mix Bosses", "Mix bosses"}, {"Mix Minibosses", "Mix minibosses"},
-    {"Mix Caves", "Mix caves"}, {"Mix Doors", "Mix doors"}, {"Mix Misc", "Mix others"},
-    {"Decouple Entrances", "Decouple entrances"}, {"Random Start Island", "Random starting island"},
-};
-static const RandoRow kRandoHints[] = {
-    {"Ho Ho Hints", "Old Man Ho Ho hints"}, {"Ho Ho Triforce Hints", "Ho Ho Triforce hints"}, {"Korl Hints", "King of Red Lions hints"},
-    {"Korl Sword Hints", "KoRL sword hints"}, {"Kreeb Bow Hints", "Kreeb bow hints"}, {"Clearer Hints", "Clearer hints"},
-    {"Use Always Hints", "Always hints"}, {"Hint Importance", "Hint importance"}, {"Path Hints", "Path hints"},
-    {"Barren Hints", "Barren hints"}, {"Item Hints", "Item hints"}, {"Location Hints", "Location hints"},
-};
-static const RandoRow kRandoStart[] = {
-    {"Starting HC", "Heart containers"}, {"Starting HP", "Pieces of heart"}, {"Starting Joy Pendants", "Joy pendants"},
-    {"Starting Skull Necklaces", "Skull necklaces"}, {"Starting Boko Baba Seeds", "Boko Baba seeds"},
-    {"Starting Golden Feathers", "Golden feathers"}, {"Starting Knights Crests", "Knight's crests"},
-    {"Starting Red Chu Jellys", "Red Chu jellies"}, {"Starting Green Chu Jellys", "Green Chu jellies"},
-    {"Starting Blue Chu Jellys", "Blue Chu jellies"}, {"Start With Random Item", "Start with a random item"},
-};
-static const RandoRow kRandoConvenience[] = {
-    {"Instant Text", "Instant text boxes"}, {"Reveal Sea Chart", "Reveal the full sea chart"},
-    {"Quiet Swift Sail", "Quiet Swift Sail"}, {"Add Shortcut Warps", "Warps between dungeons"}, {"Fix RNG", "Fixed RNG"},
-    {"Performance", "Performance"}, {"Invert Compass", "Invert the sea compass"}, {"Remove Music", "Remove music"},
-    {"Classic Mode", "Classic mode"}, {"Pig Color", "Outset pig colour"}, {"Target Type", "Targeting"},
-    {"Camera", "Camera"}, {"First Person Camera", "First-person camera"}, {"Gyroscope", "Gyroscope"}, {"UI Display", "HUD"},
-};
+// the settings by page, by the randomizer's own names, and our labels: runtime/src/randomizer_settings.h (the game's
+// Settings > Randomizer uses the same)
+using RandoRow = rando_settings::Row;
 
 static void rando_send(const std::string& cmd, const std::string& fields = "") { request(cmd, fields); }
 
@@ -1402,6 +1713,13 @@ static void rando_read(const J& ev) {
                 for (const auto& l : c->a) x.choices.push_back(l.s);
             R.settings.push_back(x);
         }
+    R.gear.clear(), R.locations.clear(), R.other_excluded.clear();
+    if (const J* g = ev.get("starting_gear"))
+        for (const auto& x : g->a) R.gear.push_back({x.str("name"), x.str("group"), (int)x.num("count"), (int)x.num("max")});
+    if (const J* l = ev.get("locations"))
+        for (const auto& x : l->a) R.locations.push_back({x.str("name"), x.str("group"), x.boolean("excluded")});
+    if (const J* o = ev.get("other_excluded"))
+        for (const auto& x : o->a) R.other_excluded.push_back(x.s);
     R.seed = ev.str("seed"), R.permalink = ev.str("permalink");
     snprintf(R.seed_edit, sizeof R.seed_edit, "%s", R.seed.c_str());
     R.seeds.clear();
@@ -1413,6 +1731,7 @@ static void rando_read(const J& ev) {
                 x.id = s.str("id"), x.hash = s.str("hash"), x.permalink = s.str("permalink"), x.seed = s.str("seed");
                 x.created = s.str("created"), x.spoiler_log = s.str("spoiler_log"), x.built = s.boolean("built");
                 x.imported = s.boolean("imported");
+                x.files = !s.boolean("missing");
                 R.seeds.push_back(x);
             }
     }
@@ -1455,6 +1774,110 @@ static void rando_rows(const RandoRow* rows, size_t n) {
     }
 }
 
+static std::string jlist(const std::vector<std::string>& names) {
+    std::string r = "[";
+    for (size_t i = 0; i < names.size(); i++) r += (i ? ", " : "") + jstr(names[i]);
+    return r + "]";
+}
+
+static size_t rando_excluded() {
+    size_t n = R.other_excluded.size();
+    for (const auto& l : R.locations) n += l.excluded;
+    return n;
+}
+
+// Starting gear (the randomizer's Starting Gear): a checkbox per item, a count for the progressive ones and the keys
+static void rando_gear_page() {
+    // (the line above the pages says what it is now)
+    muted("Every game also starts with the Wind Waker and Wind's Requiem. Progressive items count up (Progressive "
+          "Sword 1: the Hero's Sword, 4: the full Master Sword). Hearts and spoils are on their own page.");
+    if (button("The randomizer's default", ImVec2(0, 0), false, !busy())) rando_send("rando_change", "\"gear_reset\": \"default\"");
+    ImGui::SameLine();
+    if (button("None", ImVec2(0, 0), false, !busy())) rando_send("rando_change", "\"gear_reset\": \"none\"");
+    for (const std::string& group : rando_settings::groups(R.gear)) {
+        ImGui::SeparatorText(group.c_str());
+        for (auto& g : R.gear) {
+            if (g.group != group) continue;
+            ImGui::PushID(g.name.c_str());
+            int v = g.count;
+            bool changed = false;
+            if (g.max <= 1) {
+                bool b = v > 0;
+                if (g.max == 0) ImGui::BeginDisabled();
+                changed = checkbox(g.name.c_str(), &b);
+                if (g.max == 0) ImGui::EndDisabled(), ImGui::SameLine(), muted("(not in a swordless game)");
+                v = b;
+            } else {
+                ImGui::SetNextItemWidth(160);
+                changed = ImGui::SliderInt(g.name.c_str(), &v, 0, g.max);
+            }
+            if (changed && v != g.count && !busy()) {
+                g.count = v;
+                rando_send("rando_change", "\"gear\": {" + jstr(g.name) + ": " + std::to_string(v) + "}");
+            }
+            ImGui::PopID();
+        }
+    }
+}
+
+// Excluded locations (the randomizer's Excluded Locations): by place, with a search and all of a place at once
+static void rando_excluded_page() {
+    ImGui::Text("Excluded: %zu of %zu locations", rando_excluded(), R.locations.size());
+    muted("An excluded location holds no item the game needs (a rupee, say), so it never has to be visited. Only "
+          "locations that could hold one (Where items can be) make a difference. The randomizer's default excludes "
+          "Beedle's membership rewards and the Orca's 500 hits. Excluding the "
+                           "first rooms of a dungeon can leave its first small key no place: the randomizer then stops "
+                           "after 3 minutes and says so.");
+    if (button("The randomizer's default##ex", ImVec2(0, 0), false, !busy())) rando_send("rando_change", "\"exclusions\": \"default\"");
+    ImGui::SameLine();
+    if (button("None##ex", ImVec2(0, 0), false, !busy())) rando_send("rando_change", "\"exclusions\": \"none\"");
+    ImGui::SetNextItemWidth(320);
+    ImGui::InputTextWithHint("Search", "a place or a location", R.location_filter, sizeof R.location_filter);
+    const std::string filter = R.location_filter;
+    const bool refilter = filter != R.shown_filter;
+    R.shown_filter = filter;
+    bool any = false;
+    for (const std::string& group : rando_settings::groups(R.locations)) {
+        std::vector<rando_settings::Location*> rows;
+        size_t out = 0;
+        for (auto& l : R.locations)
+            if (l.group == group && rando_settings::matches(l.name, filter)) rows.push_back(&l), out += l.excluded;
+        if (rows.empty()) continue;
+        any = true;
+        ImGui::PushID(group.c_str());
+        if (refilter) ImGui::SetNextItemOpen(!filter.empty());
+        const std::string head = group + "  (" + std::to_string(out) + " of " + std::to_string(rows.size()) + " excluded)###head";
+        if (ImGui::CollapsingHeader(head.c_str())) {
+            std::vector<std::string> names;
+            for (const auto* l : rows) names.push_back(l->name);
+            if (button(filter.empty() ? "Exclude all" : "Exclude these", ImVec2(0, 0), false, !busy()))
+                rando_send("rando_change", "\"exclude\": " + jlist(names));
+            ImGui::SameLine();
+            if (button(filter.empty() ? "Exclude none" : "Exclude none of these", ImVec2(0, 0), false, !busy()))
+                rando_send("rando_change", "\"include\": " + jlist(names));
+            for (auto* l : rows) {
+                const std::string shown = l->name.size() > group.size() + 3 && l->name.rfind(group + " - ", 0) == 0
+                                              ? l->name.substr(group.size() + 3) : l->name;
+                bool v = l->excluded;
+                ImGui::PushID(l->name.c_str());
+                if (checkbox(shown.c_str(), &v) && !busy()) {
+                    l->excluded = v;
+                    rando_send("rando_change", std::string(v ? "\"exclude\": " : "\"include\": ") + jlist({l->name}));
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::PopID();
+    }
+    if (!any) muted("No location has \"" + filter + "\" in its name.");
+    if (!R.other_excluded.empty()) {
+        std::string list;
+        for (const auto& n : R.other_excluded) list += (list.empty() ? "" : ", ") + n;
+        muted("Also excluded (a permalink's; no place above offers them): " + list);
+        if (button("Exclude none of them", ImVec2(0, 0), false, !busy())) rando_send("rando_change", "\"include\": " + jlist(R.other_excluded));
+    }
+}
+
 static void screen_randomizer() {
     page_header("Randomizer", "TWWHD Randomizer 1.2.0 by SuperDude88 and contributors (MIT). Permalinks match the PC randomizer 1.2.0.");
     if (!R.loaded) {
@@ -1471,13 +1894,15 @@ static void screen_randomizer() {
     if (ImGui::BeginTabBar("rando")) {
         if (ImGui::BeginTabItem("Games", nullptr, R.select_tab == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
             ImGui::BeginChild("games", ImVec2(0, -ImGui::GetFrameHeight() - 24));
-            auto play_row = [](const std::string& id, const std::string& label, bool built) {
+            auto play_row = [](const std::string& id, const std::string& label, bool built, bool files = true) {
                 ImGui::PushID(id.c_str());
                 const bool now = R.playing == id;
-                mark(now ? 2 : 0);
+                mark(!files ? 3 : now ? 2 : 0);
                 ImGui::TextUnformatted(label.c_str());
                 ImGui::SameLine();
-                if (now) muted("(the game plays this)");
+                // a seed whose folder was deleted by hand: the game starts the normal game instead (Delete... forgets it)
+                if (!files) muted("(its files are missing: delete it, or make or import it again)");
+                else if (now) muted("(the game plays this)");
                 else if (button(built ? "Play this" : "Prepare and play this", ImVec2(0, 0), false, !busy()))
                     rando_send("rando_play", "\"seed\": " + jstr(id));
                 ImGui::PopID();
@@ -1486,7 +1911,8 @@ static void screen_randomizer() {
             for (const auto& s : R.seeds) {
                 ImGui::Separator();
                 play_row(s.id, s.imported ? "Imported seed " + s.id + "  (official randomizer, " + s.created + ")"
-                                          : "Randomized game " + s.hash + "  (seed " + s.seed + ", " + s.created + ")", s.built);
+                                          : "Randomized game " + s.hash + "  (seed " + s.seed + ", " + s.created + ")", s.built,
+                         s.files);
                 ImGui::PushID(s.id.c_str());
                 if (!s.permalink.empty()) {
                     if (button("Copy permalink", ImVec2(0, 0), false)) SDL_SetClipboardText(s.permalink.c_str()), show_toast("Permalink copied");
@@ -1494,7 +1920,7 @@ static void screen_randomizer() {
                 }
                 if (!s.spoiler_log.empty() && button("Spoiler log...", ImVec2(0, 0), false)) R.ask_spoiler = s.id;
                 ImGui::SameLine();
-                if (R.playing != s.id && button("Delete...", ImVec2(0, 0), false, !busy())) R.confirm_delete = s.id;
+                if ((R.playing != s.id || !s.files) && button("Delete...", ImVec2(0, 0), false, !busy())) R.confirm_delete = s.id;
                 if (R.ask_spoiler == s.id) {
                     ImGui::TextWrapped("The spoiler log shows where every item of this game is. Open it?");
                     if (button("Open", ImVec2(0, 0), true)) open_folder(s.spoiler_log), R.ask_spoiler.clear();
@@ -1502,8 +1928,13 @@ static void screen_randomizer() {
                     if (button("Cancel")) R.ask_spoiler.clear();
                 }
                 if (R.confirm_delete == s.id) {
-                    ImGui::TextWrapped("Delete randomized game %s? Its files go; its saves and save states stay.",
-                                       s.imported ? s.id.c_str() : s.hash.c_str());
+                    const std::string name = s.imported ? s.id : s.hash;
+                    if (s.files)
+                        ImGui::TextWrapped("Delete randomized game %s? Its files go; its saves and save states stay.", name.c_str());
+                    else
+                        ImGui::TextWrapped("Forget randomized game %s? Its files are gone already; its saves and save states "
+                                           "stay.%s", name.c_str(),
+                                           R.playing == s.id ? " The game as it is plays from the next start." : "");
                     if (button("Delete", ImVec2(0, 0), true, !busy())) rando_send("rando_delete", "\"seed\": " + jstr(s.id)), R.confirm_delete.clear();
                     ImGui::SameLine();
                     if (button("Keep it")) R.confirm_delete.clear();
@@ -1512,6 +1943,7 @@ static void screen_randomizer() {
             }
             ImGui::Separator();
             if (button("Import seed...", ImVec2(0, 0), false, !busy())) choose_folder("rando_import");
+            file_problem_line();  // (the browser could not open: drag the seed's folder onto the window)
             muted("A seed made with the official TWWHD Randomizer 1.2.0 (USA): choose its output folder (with code, "
                   "content and meta). It is checked, built and played like the games made here, with its own saves; "
                   "the output folder is not needed afterwards.");
@@ -1537,20 +1969,22 @@ static void screen_randomizer() {
             ImGui::SameLine();
             if (button("Use this permalink", ImVec2(0, 0), false, !busy() && R.permalink_edit[0]))
                 rando_send("rando_change", "\"permalink\": " + jstr(R.permalink_edit));
-            static const char* pages[] = {"Where items can be", "Dungeons", "Entrances", "Hints", "Starting items", "Convenience"};
-            for (int i = 0; i < 6; i++) {
-                if (i) ImGui::SameLine();
-                if (ImGui::RadioButton(pages[i], R.page == i)) R.page = i;
+            ImGui::TextWrapped("Starting gear: %s. Excluded locations: %zu.", rando_settings::gear_text(R.gear).c_str(), rando_excluded());
+            for (int i = 0; i < (int)rando_settings::kPageCount; i++) {
+                const char* title = rando_settings::page_title(i);
+                if (i) {  // (eight pages: a narrow window wraps them)
+                    const ImGuiStyle& st = ImGui::GetStyle();
+                    const float w = ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(title).x;
+                    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;  // (line start)
+                    if (ImGui::GetItemRectMax().x + st.ItemSpacing.x + w <= right)
+                        ImGui::SameLine();
+                }
+                if (ImGui::RadioButton(title, R.page == i)) R.page = i;
             }
             ImGui::Separator();
-            switch (R.page) {
-            case 0: rando_rows(kRandoPlaces, std::size(kRandoPlaces)); break;
-            case 1: rando_rows(kRandoDungeons, std::size(kRandoDungeons)); break;
-            case 2: rando_rows(kRandoEntrances, std::size(kRandoEntrances)); break;
-            case 3: rando_rows(kRandoHints, std::size(kRandoHints)); break;
-            case 4: rando_rows(kRandoStart, std::size(kRandoStart)); break;
-            case 5: rando_rows(kRandoConvenience, std::size(kRandoConvenience)); break;
-            }
+            if (rando_settings::is_gear_page(R.page)) rando_gear_page();
+            else if (rando_settings::is_excluded_page(R.page)) rando_excluded_page();
+            else rando_rows(rando_settings::kPages[R.page].rows, rando_settings::kPages[R.page].count);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
@@ -1570,32 +2004,37 @@ static void screen_menu() {
                        : "Version " + A.version + ", in " + home_folder());
     code_mods_choice();
     float w = 520;
-    if (update) {
-        if (button("Update to this release", ImVec2(w, 0), true)) start_install("installed");
-        muted("Rebuilds the game with this release. Your game files and saves are kept; no keys needed.");
-    }
+    if (update) muted("\"Update to this release\" rebuilds the game with this release. Your game files and saves are kept; "
+                      "no keys needed.");
     start_choice();
-    if (button("Play", ImVec2(w, 0), !update)) A.after = "play";
     if (button("Repair", ImVec2(w, 0))) start_install("installed");
     muted("Rebuilds the game code from the installed game files.");
     if (button("Change the game (disc image, Cemu archive or game folder)", ImVec2(w, 0))) go(Screen::Source);
     if (button("Import saves or settings...", ImVec2(w, 0))) go(Screen::Save);
     if (button("Randomized games (TWWHD Randomizer)...", ImVec2(w, 0), false, !update)) R.loaded = false, go(Screen::Randomizer);
     if (button("Open the folder", ImVec2(w, 0))) open_folder(home_folder());
-    if (footer({"Quit"}) == 0) A.exit_code = 0;
+    // Play and Update stay in reach at the bottom, however small the window (#1026)
+    const int b = update ? footer({"Quit", "Play", "Update to this release"}, 2) : footer({"Quit", "Play"}, 1);
+    if (b == 0) A.exit_code = 0;
+    if (b == 1) A.after = "play";
+    if (b == 2) start_install("installed");
 }
 
 static void screen_source() {
     page_header("Choose your game",
                 "A Wii U disc image, a Cemu archive or an extracted game folder. Randomized games go on the Randomizer page.");
-    static const SDL_DialogFileFilter filters[] = {{"Wii U game (.wux, .wud, .wua)", "wux;wud;wua"},
-                                                   {"Wii U disc image (.wux, .wud)", "wux;wud"},
-                                                   {"Cemu Wii U archive (.wua)", "wua"},
+    static const SDL_DialogFileFilter filters[] = {{"Wii U game (.wux, .wud, .wua)", "wux;wud;wua;WUX;WUD;WUA"},
+                                                   {"Wii U disc image (.wux, .wud)", "wux;wud;WUX;WUD"},
+                                                   {"Cemu Wii U archive (.wua)", "wua;WUA"},
                                                    {"All files", "*"}};
     if (button("Choose game file...", ImVec2(320, 0), A.source_path.empty()))
         choose_file("source", filters, 4);
     ImGui::SameLine();
     if (button("Choose extracted game folder...", ImVec2(320, 0))) choose_folder("source");
+    // (no file browser, e.g. SteamOS's Gaming Mode: the path typed or pasted, or the file dragged onto the window)
+    muted("Or type or paste its full path, or drag the file or folder onto this window:");
+    path_entry("source", "source", "/home/deck/Games/The Wind Waker HD.wud");
+    file_problem_line();
     ImGui::Spacing();
     if (!A.source_path.empty()) {
         ImGui::BeginChild("src", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
@@ -1630,7 +2069,9 @@ static void screen_keys() {
     page_header("Keys", base_name(A.source_path));
     muted("Disc images need two keys; Cemu keeps them in keys.txt. Choose it once for both.");
     muted("Or use Cemu: Convert to compressed Wii U archive (.wua), which needs no keys.");
-    static const SDL_DialogFileFilter keyf[] = {{"Key files (.key, .bin, .txt)", "key;bin;txt"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter keyf[] = {{"Key files (.key, .bin, .txt)", "key;bin;txt;KEY;BIN;TXT"}, {"All files", "*"}};
+    muted("A key file or keys.txt can also be dragged onto this window (keys.txt fills both).");
+    file_problem_line();
 
     ImGui::BeginChild("disc", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     heading("Disc key", 20);
@@ -1648,6 +2089,7 @@ static void screen_keys() {
         else if (!A.disc_key_found.empty()) ImGui::TextWrapped("Found next to the image: %s", base_name(A.disc_key_found).c_str());
         else muted("Choose the key dumped with this disc, or Cemu's keys.txt.");
         if (button("Choose key file / keys.txt...##disc")) choose_file("disc_key", keyf, 2);
+        path_entry("disc_key", "disc_key", "the key file's or keys.txt's full path");
     } else {
         ImGui::SetNextItemWidth(460);
         if (ImGui::InputTextWithHint("##disc_paste", "32 hex digits", A.disc_paste, sizeof A.disc_paste,
@@ -1671,6 +2113,7 @@ static void screen_keys() {
     set_common_mode(mode);
     if (A.common_mode == 0) {
         if (button("Choose key file / keys.txt...##common")) choose_file("common_key", keyf, 2);
+        path_entry("common_key", "common_key", "the key file's or keys.txt's full path");
         if (!A.common_key_file.empty()) {
             ImGui::SameLine();
             ImGui::TextUnformatted(base_name(A.common_key_file).c_str());
@@ -1797,7 +2240,7 @@ static void send_import(bool replace) {
 
 static void screen_save() {
     page_header("Your save (optional)", "Use a save you already have, or start a new game.");
-    static const SDL_DialogFileFilter gci[] = {{"GameCube save (.gci)", "gci"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter gci[] = {{"GameCube save (.gci)", "gci;GCI"}, {"All files", "*"}};
     if (A.save_exists) colored(MUTED, "A save is already installed. Importing replaces it; the current save is backed up first.");
     int kind = A.save_kind;
     radio("Start with a new save", &kind, 0);
@@ -1805,6 +2248,7 @@ static void screen_save() {
     if (A.save_kind == 1) {
         ImGui::Indent();
         if (button("Choose folder...##hd")) choose_folder("save");
+        path_entry("save_hd", "save", "the save folder's full path");
         if (!A.save_path.empty()) ImGui::SameLine(), ImGui::TextUnformatted(base_name(A.save_path).c_str());
         ImGui::Unindent();
     }
@@ -1815,6 +2259,7 @@ static void screen_save() {
     if (A.save_kind == 2) {
         ImGui::Indent();
         if (button("Choose .gci file...##gc")) choose_file("save", gci, 2);
+        path_entry("save_gc", "save", "the .gci file's full path");
         if (!A.save_path.empty()) ImGui::SameLine(), ImGui::TextUnformatted(base_name(A.save_path).c_str());
         muted("Items, progress, songs and charts are carried over (tools/savegame/gc2hd.py).");
         ImGui::Unindent();
@@ -1822,10 +2267,12 @@ static void screen_save() {
     if (A.save_kind == 4) {
         ImGui::Indent();
         if (button("Choose folder...##other")) choose_folder("save");
+        path_entry("save_other", "save", "the folder's full path");
         if (!A.save_path.empty()) ImGui::SameLine(), ImGui::TextUnformatted(base_name(A.save_path).c_str());
         muted("The folder of an earlier Wind Waker HD release (it has a data folder).");
         ImGui::Unindent();
     }
+    file_problem_line();
     if (!A.save_msg.empty()) colored(BAD, A.save_msg);
     if (A.confirm_replace) {
         ImGui::OpenPopup("Replace save?");
@@ -1870,7 +2317,8 @@ static void screen_done() {
 #elif defined(_WIN32)
         muted("The game: Start menu and desktop shortcut \"Wind Waker HD\".");
 #else
-        muted("The game: your applications menu, or " + A.data_dir + "/play.sh.");
+        muted(A.desktop_entry_offered && !A.desktop_entry ? "The game: " + A.data_dir + "/play.sh."
+                                                          : "The game: your applications menu, or " + A.data_dir + "/play.sh.");
 #endif
         muted("Game files and saves: " + A.data_dir);
     }
@@ -2216,8 +2664,11 @@ static void start_child() {
              A.pkg);
         return;
     }
-    args = {bundled_python(A.pkg), A.pkg + "tools\\installer\\setup.py"};
+    // -X utf8 / PYTHONUTF8: the requests (paths in any script), its files and its children's output in UTF-8, not
+    // the system's ANSI code page (issue #969: a Cyrillic folder was "not found")
+    args = {bundled_python(A.pkg), "-X", "utf8", A.pkg + "tools\\installer\\setup.py"};
     SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "PYTHONDONTWRITEBYTECODE", "1", true);
+    SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "PYTHONUTF8", "1", true);
 #else
     args = {"/bin/sh", A.pkg + "tools/setup-in-terminal.sh"};
 #endif
@@ -2239,7 +2690,7 @@ static void start_child() {
 // automation (tests): a JSON array of steps, each run when its screen is showing:
 //   {"screen": "keys", "set": {"common_mode": "file", "common_key_file": "..."}, "when_step": "compile",
 //    "idle": true, "shot": "03-keys.png", "click": "Check keys and install"}
-// "set" fields: code_mods (boolean), decomp (boolean), model_sweep (boolean), source (as if chosen in the dialog), disc_key_file, common_key_file, common_mode
+// "set" fields: code_mods (boolean), decomp (boolean), model_sweep (boolean), desktop_entry (boolean), source (as if chosen in the dialog), disc_key_file, common_key_file, common_mode
 // (file|paste), save_kind (none|hd|gc|legacy|other), save_path, open_details (true), rando_tab (games|new), rando_page ("0".."5"), rando_import (a folder, as if chosen with Import seed...). Screenshots are PNG files
 // of the window. The run ends (exit 0) after the last step, or with exit 2 on a 45-minute timeout.
 
@@ -2279,14 +2730,30 @@ static void automation_frame() {
             else if (k == "code_mods") A.code_mods = kv.second.t == J::Bool && kv.second.b;
             else if (k == "decomp") A.decomp = kv.second.t == J::Bool && kv.second.b;
             else if (k == "model_sweep") A.model_sweep = kv.second.t == J::Bool && kv.second.b;
+            else if (k == "desktop_entry") A.desktop_entry = kv.second.t == J::Bool && kv.second.b;
             else if (k == "open_details") details_open = true;
             else if (k == "rando_tab") R.select_tab = v == "new" ? 1 : 0;  // the Randomizer page's Games / New game
-            else if (k == "rando_page") R.page = std::clamp(atoi(v.c_str()), 0, 5);
+            else if (k == "rando_page") R.page = std::clamp(atoi(v.c_str()), 0, int(rando_settings::kPageCount) - 1);
             else if (k == "rando_import") rando_import(v);  // as if chosen with Import seed...
         }
     }
     A.stable_frames++;  // frames on this screen (the "set" above runs once, at 0)
     if (st.boolean("idle") && busy()) return;
+    // "source_chosen": until a file picker's answer set the game (tools/installer/gui/test_file_picker_portal.py
+    // --installer); the frames the window drew while it waited show its loop kept running with the picker open
+    if (st.boolean("source_chosen")) {
+        static int waited = 0;
+        static double since = 0;
+        if (A.source_path.empty()) {
+            if (waited++ == 0) since = now;
+            return;
+        }
+        if (waited >= 0) {
+            SDL_Log("automation: the game was chosen after %d frames drawn in %.1f s of waiting: %s", waited,
+                    waited ? now - since : 0.0, A.source_path.c_str());
+            waited = -1;
+        }
+    }
     if (!st.str("when_step").empty()) {
         int i = step_index(st.str("when_step"));
         if (i < 0 || A.steps[i].state != 1 || A.steps[i].done <= 0) return;
@@ -2350,6 +2817,10 @@ static void begin_setup() {
 }
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // the GTK 3 file chooser's helper process (linux_file_picker.h): no window of ours, no SDL video
+    if (argc > 1 && !strcmp(argv[1], "--pick-file-gtk")) return linux_picker::gtk_helper_main(argc, argv);
+#endif
 #ifdef _WIN32
     if (argc > 1 && !strcmp(argv[1], "--console-setup")) {
         return console_setup(find_package().pkg, std::vector<std::string>(argv + 2, argv + argc));
@@ -2407,8 +2878,21 @@ int main(int argc, char** argv) {
     {
         SDL_PropertiesID wp = SDL_CreateProperties();
         SDL_SetStringProperty(wp, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Wind Waker HD");
-        SDL_SetNumberProperty(wp, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, (int)(960 * scale));
-        SDL_SetNumberProperty(wp, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, (int)(640 * scale));
+        int ww = (int)(960 * scale), wh = (int)(640 * scale);
+        // never larger than the screen's usable area (a Steam Deck's 1280x800 with desktop scaling of 1.5 or 2, a
+        // small laptop screen): the content scrolls, the buttons stay at the bottom (#1026)
+        SDL_Rect usable;
+        if (!offscreen && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
+            ww = std::min(ww, usable.w * 9 / 10);
+            wh = std::min(wh, usable.h * 9 / 10);
+        }
+        // test aid WWHD_SETUP_WINDOW=WxH: the window's size in pixels (screenshots of other screen sizes, offscreen)
+        if (const char* e = SDL_getenv("WWHD_SETUP_WINDOW")) {
+            int w = 0, h = 0;
+            if (sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) ww = w, wh = h;
+        }
+        SDL_SetNumberProperty(wp, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, ww);
+        SDL_SetNumberProperty(wp, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, wh);
         SDL_SetNumberProperty(wp, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
         // offscreen (tests): no OpenGL default on macOS; the software renderer needs no context
@@ -2420,7 +2904,11 @@ int main(int argc, char** argv) {
         SDL_Log("SDL_CreateWindow: %s", SDL_GetError());
         return 1;
     }
-    SDL_SetWindowMinimumSize(g_window, (int)(760 * scale), (int)(560 * scale));
+    {  // small enough for any screen (the content scrolls); never above the size it opened with
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(g_window, &ww, &wh);
+        SDL_SetWindowMinimumSize(g_window, std::min(ww, (int)(480 * scale)), std::min(wh, (int)(320 * scale)));
+    }
     SDL_Renderer* renderer = SDL_CreateRenderer(g_window, offscreen ? "software" : nullptr);
     if (!renderer) {
         SDL_Log("SDL_CreateRenderer: %s", SDL_GetError());
@@ -2435,6 +2923,9 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
+    // a controller moves between the buttons (d-pad / stick, A presses) and scrolls the page to the one in focus: the
+    // Steam Deck's Game Mode has no mouse (#1026)
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     apply_style(scale);
     load_fonts(scale);
     ImGui_ImplSDL3_InitForSDLRenderer(g_window, renderer);
@@ -2475,16 +2966,29 @@ int main(int argc, char** argv) {
             ImGui_ImplSDL3_ProcessEvent(&ev);
             if (ev.type == SDL_EVENT_QUIT || (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev.window.windowID == SDL_GetWindowID(g_window)))
                 quit_requested = true;
+            if (ev.type == SDL_EVENT_DROP_FILE) dropped_path(ev.drop.data);  // a file or folder dragged onto the window
         }
         pump_child();
         {
-            std::string target, result;
+            std::string target, result, error;
             bool done = false;
             {
                 std::lock_guard<std::mutex> lk(A.dlg_mu);
-                if (A.dlg_done) done = true, target = A.dlg_target, result = A.dlg_result, A.dlg_done = false;
+                if (A.dlg_done) done = true, target = A.dlg_target, result = A.dlg_result, error = A.dlg_error, A.dlg_done = false;
             }
-            if (done) apply_dialog(target, result);
+#if defined(__linux__)
+            if (!done) done = take_pick(target, result, error);
+#endif
+            if (done && !error.empty()) {
+                SDL_Log("file browser: could not open (%s)", error.c_str());
+                A.file_problem = "The file browser could not open (" + error +
+                                 "). Type or paste the path in the box below, or drag the file onto this window.";
+            } else if (done && !result.empty()) {
+                A.file_problem.clear();
+                const size_t slash = result.find_last_of("/\\");
+                if (slash != std::string::npos && slash > 0) A.last_dir = result.substr(0, slash);
+                apply_dialog(target, result);
+            }
         }
         automation_frame();
 
@@ -2495,7 +2999,16 @@ int main(int argc, char** argv) {
         ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::Begin("##main", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoBringToFrontOnFocus);
+                         ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse);
+        {
+            const size_t si = (size_t)A.screen;
+            const float reserve = si < 16 && g_screen_footer[si] ? footer_height() + ImGui::GetStyle().ItemSpacing.y * 2 : 0;
+            ImGui::BeginChild("##content", ImVec2(0, -reserve), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+            g_in_content = true;
+            g_footer_now = false;
+        }
+        const Screen drawn = A.screen;
         switch (A.screen) {
         case Screen::Starting: screen_starting(); break;
         case Screen::NeedCLT: screen_clt(); break;
@@ -2510,6 +3023,8 @@ int main(int argc, char** argv) {
         case Screen::Fatal: screen_fatal(); break;
         case Screen::Randomizer: screen_randomizer(); break;
         }
+        end_content();
+        if ((size_t)drawn < 16) g_screen_footer[(size_t)drawn] = g_footer_now;
         if (!A.toast.empty() && ImGui::GetTime() < A.toast_until) {
             ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x,
                                        ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - ImGui::GetFrameHeight()));
@@ -2580,6 +3095,9 @@ int main(int argc, char** argv) {
         }
     }
     SDL_memset(A.paste, 0, sizeof A.paste);
+#if defined(__linux__)
+    abandon_pick();  // (a picker still open: its portal dialog is closed; its worker writes only its own box)
+#endif
     A.child.stop(false);
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

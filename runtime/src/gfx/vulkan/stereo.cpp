@@ -195,6 +195,16 @@ bool held_segments() {
             if (eyeSegments[eye][i]->commands.command_count()) return true;
     return false;
 }
+}
+void stereo_forget_pass_surface(const Surface* s) {
+    // (the unselected eye's pass, and the sun atlas's held stream's: both hold a pass of their own)
+    for (PassState* p : {&otherPass.pass, &atlasPass.pass}) {
+        for (auto& c : p->colors)
+            if (c == s) c = nullptr;
+        if (p->depth == s) p->depth = nullptr;
+    }
+}
+namespace {
 DeferredCommands* eye_stream() {
     if (stereo_eye_segments()) return eye_segment(1, segment).stream();
     if (!eyeCommands.capturing()) {
@@ -537,7 +547,7 @@ void scene_part_recording() {
     stereo_part_join_at(PartJoinSite::Recording);
 }
 namespace { uint64_t g_partSites[int(PartJoinSite::Count)] = {}; }
-// (diagnostics) one frame in 1,800: each join's site, the frame's draws before it and the part's draws
+// (diagnostics) one frame in 600: each join's site, the frame's draws before it and the part's draws
 namespace {
 std::string g_joinTrace;
 uint64_t g_joinTraceFrame = ~0ull;
@@ -549,7 +559,8 @@ void stereo_part_join_at(PartJoinSite site) {
     ++g_partSites[int(site)];
     stereo_part_join(site == PartJoinSite::Flush ? AtlasEmit::Flush : site == PartJoinSite::InOrder ? AtlasEmit::InOrder
                      : site == PartJoinSite::Idle ? AtlasEmit::Idle : AtlasEmit::Other);
-    if (R.frame % 1800 == 0) {  // (after the join: the scene's thread has stopped counting)
+    // (2026-12-08: every 600 frames, about 7 s at 90; at 1,800 a session's busy fight printed none)
+    if (R.frame % 600 == 0) {  // (after the join: the scene's thread has stopped counting)
         if (g_joinTraceFrame != R.frame) {
             if (!g_joinTrace.empty()) LOG("[vulkan scene thread] frame %llu joins:%s", (unsigned long long)g_joinTraceFrame, g_joinTrace.c_str());
             g_joinTrace.clear();

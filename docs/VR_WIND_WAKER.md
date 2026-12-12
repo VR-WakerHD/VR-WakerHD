@@ -374,3 +374,19 @@ was decided on its first 8 cm, so a side right after a down was missed and the r
 and the opposite note is measured past the set zone (10.2 cm), not the one grown by big moves (16). Simulated moves
 (vr_test): sides after a down missed 56 of 108 before, none now; no false notes on 648 returns to the middle. Not yet
 tried in the headset.
+
+## Down right after an Up (2026-12-05)
+
+A player's video and log, "Wind God's Aria Down Note Issue": at the fast beat the game showed Up, Up, **Middle**, Right,
+Left, Right in all six tries. The two Ups were one whole-arm raise (70-78 cm above the middle) held two beats; the swing
+down for the third note (15-17 cm, the sword log's measure) stopped near the middle, 6.6-12.6 cm above it. A stroke
+straight back the way the last note went was a way back: the middle, and the opposite note only 10.2 cm past the middle
+(the set zone). The hand reached 0.1-7.9 cm below the middle in those seconds; the one try that reached 12.4 cm below
+played Down.
+
+Now, from a held **Up**, a stroke straight back down is **Down** as soon as it has gone a stroke's 8 cm, as any other
+stroke gives its way. No song has the middle right after an Up (Wind's Requiem U L R, Ballad of Gales D R L U, Command
+Melody L M R D, Earth God's Lyric D D M R L M, Wind God's Aria U U D R L R, Song of Passing R L D); the way back from a
+Down, a Left or a Right is unchanged, so Earth God's Lyric's Down, Down, Middle and Command Melody's Left, Middle play as
+before. Two separate raises for Up, Up still play: the drop between them is Down until the second raise passes the
+middle's zone, Up again by the beat. Unit tests (vr_test test_baton) changed to match.

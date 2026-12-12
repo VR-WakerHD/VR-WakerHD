@@ -92,6 +92,14 @@
 #include "texture_budget.h"
 #include "transfer_wait.h"
 #include "vr/vr.h"
+// (VR off: the texture pack settings at their defaults, never in a VR session)
+#ifdef WWHD_VR
+static bool tp_vr_active() { return vr::active(); }
+static vr::Config tp_vr_config() { return vr::config(); }
+#else
+static bool tp_vr_active() { return false; }
+static vr::Config tp_vr_config() { return vr::Config{}; }
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1256,7 +1264,7 @@ void trim_unattached() {
 // the automatic budget, read at the first step and once more after the VR session has started
 void update_budget() {
     if (g_settingBytes) return;
-    const bool inVr = vr::active();
+    const bool inVr = tp_vr_active();
     if (g_budget.load(std::memory_order_relaxed) && (g_budgetInVr || !inVr)) return;
     uint64_t heapBudget = 0, heapUsage = 0;
     const bool measured = vulkan_device_memory_now(heapBudget, heapUsage);
@@ -1274,7 +1282,7 @@ uint32_t texture_pack_transfer_family(VkPhysicalDevice physical, bool timelineSe
     U.family = ~0u;
     U.why.clear();
     // only when a pack will be loaded (texture_pack_start's tests): otherwise the device is made as before
-    const bool wanted = U.forTest || (bcFormats && vr::config().texturePacks && !mods::packages::texture_roots().empty());
+    const bool wanted = U.forTest || (bcFormats && tp_vr_config().texturePacks && !mods::packages::texture_roots().empty());
     if (!wanted) return ~0u;
     if (const char* e = std::getenv("WWHD_TEXTURE_PACK_RENDER_UPLOADS"); e && e[0] == '1') {
         U.why = "WWHD_TEXTURE_PACK_RENDER_UPLOADS=1";
@@ -1325,7 +1333,7 @@ void texture_pack_start() {
     g_texture_packs_on = false;
     const auto roots = mods::packages::texture_roots();
     if (roots.empty()) return;
-    const vr::Config c = vr::config();
+    const vr::Config c = tp_vr_config();
     if (!c.texturePacks) {
         LOG("[texture pack] %zu textures package%s enabled, replacement off (vr.texturePacks)", roots.size(), roots.size() == 1 ? "" : "s");
         for (const auto& root : roots) mods::packages::note_texture_pack(root, "texture pack: off (vr.texturePacks=0 in settings.ini)");

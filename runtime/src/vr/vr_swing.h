@@ -90,8 +90,14 @@ inline SwingKind classify(Vec3 v, Vec3 bladeDir, float bodyYaw, int* side) {
 // "more up than across and forward together" missed 40 of them; down swings fall, side cuts go across, thrusts and
 // rising stabs go forward. The log's 91 swings: all 42 upward ones caught, none of the 41 down, the side cut, the rising
 // stab (0.83 m forward) or the 6 small ones
+// (2026-12-05, the owner: "all my diagonal North East, and North west angled upward hits are all getting false hits":
+// a log of them, the blade's tip 0.36-0.71 m across for 0.53-0.82 m up, cutting with Upward swings off; the straight
+// ones caught at a hand ratio of only 2.2-2.3 against the 2 asked) rising at 35 degrees or steeper counts: up at least
+// kUpwardSlope of the way across (a 45 degree diagonal is 1.0), as Upward swings on/off decides. Flatter, mostly
+// sideways swings still cut. Was up > 2 x across (27 degrees from straight up)
+constexpr float kUpwardSlope = 0.7f;
 inline bool upward_path(Vec3 path, float minUp) {
-    return path.y >= minUp && path.y > 2.0f * std::fabs(path.x) && -path.z <= 0.10f;
+    return path.y >= minUp && path.y >= kUpwardSlope * std::fabs(path.x) && -path.z <= 0.10f;
 }
 // (2026-12-04, the owner: "why is the upward swings still hitting"; in the log 21 of 24 upward swings had a cut arm
 // within 2 steps of their end, 8 of them hitting) an upward swing, once judged upward, stays upward to its end, and the

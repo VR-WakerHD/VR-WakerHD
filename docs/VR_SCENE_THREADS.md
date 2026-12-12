@@ -1125,3 +1125,36 @@ That wait was B's late start, not its share. Now:
 And the render thread's own draws (14 to 27 us each, 4 to 5 times a drawing thread's in the shader and descriptor
 phases) by kind, all counted and the light draw cost's timed ones by time: `[vulkan scene thread] the render thread's
 own draws per frame: N the game's UI (us each); N Link's hands layer; N other`. Not tried in a headset.
+
+## The drawing threads chosen by measuring (2026-12-08)
+
+**Found** in the owner's Molgera refight log (Xboss3, PS VR2 at 90 Hz, PC): 1,100 to 1,600 scene draws a frame, the
+drawing threads on in 15 % of the frames, the render thread drawing 1,000 to 1,400 draws alone (46 fps, logic 20 steps a
+second). Two rules kept them off: the fixed start at 1,400 scene draws (the fight straddles it), and the live check of
+2026-12-04, which turned them off for 900 frames whenever the render thread waited out 70 % of their draw time at the
+joins ("split off for 900 frames: ... 72 %"). That wait share does not say whether frames got faster: the render thread
+hands the scene to the threads and waits by design, also where they win (Forest Haven's 4,000-draw views, 89.5 fps with
+the render thread waiting ~4 ms at the joins).
+
+**The change** (`draw.cpp` `split_choice_frame`): in busy frames (from 700 scene draws on a PC, nine tenths to stay) the
+render thread's time through the frame's scene is timed, from its first scene draw to its last join (the headset's frame
+wait outside it), per scene draw. Every 45 busy frames the way used (threads on or off) is compared with the other way's
+last measure and the cheaper kept (3 % margin); the other way is measured again after 600 busy frames, twice as long
+after each re-measure that changed nothing (up to 5,400). To leave every scene that already runs in time as it was, the
+threads start off and are only tried where the render thread alone needs 7 ms or more of the frame for the scene.
+The 70 % check runs only with `WWHD_VK_SPLIT_CHOICE=0` (the fixed 1,400 as before) or `WWHD_VK_SPLIT_LIVE_CHECK=1`.
+Which thread records which draws only; the pictures are unchanged. The Quest keeps them off (its threshold, never).
+Log: `[vulkan scene thread] measured choice (...): the render thread's scene N us a draw with the drawing threads, M
+without; with/without them now`. Not tried in a headset.
+
+**Frozen frames left out, one early repeat (PC, 2026-12-11).** The owner's Dragon Roost Cavern log (SteamVR, PS VR2): the
+threads' first try fell on six 30 ms frames just after the area appeared, measured 9.18 us a draw (later tries 5.5 to
+6.7), and they stayed off for 1,200 busy frames: 84.6 fps there, 89 to 90 once tried again. Now, on a PC only, a window
+leaves out the frames over twice its median time a draw, unless more than a quarter are (then that is how the scene runs,
+and all count), and a try that sends a scene back to the render thread alone is repeated once after 180 busy frames
+before the waits of 1,200 and more. The log line ends with how many frozen frames were left out.
+
+The owner's next run there (the same day, SteamVR): 87.0 fps over the 10 s of the entrance, then 89.9, 89.6, 89.7 and
+89.1 (before: 87.2, 84.8, 87.5, 89.9, 89.3). The first try still lost, 5 frozen frames left out: its 7.19 us a draw was
+compared with 3.67 measured in a much lighter scene. The early repeat turned the threads on, and they stayed on but for
+the re-measures. Open: the first try compared with a measure of the same scene.

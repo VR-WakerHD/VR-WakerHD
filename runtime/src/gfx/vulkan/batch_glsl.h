@@ -19,17 +19,20 @@
 
 namespace gfxvk::vk::batch {
 
-// pieces (instances) a draw of the variant may have at most, for any block
+// upper bound on the instances (pieces) of one draw of a variant; the device's uniform range may lower it
 constexpr uint32_t kMaxPieces = 256;
+
+// Input: which blocks are per piece. Output (filled by rewrite): the array length and each block's per-piece stride.
 struct Variant {
-    uint32_t blocks = 0;               // bit i: guest uniform buffer i is per piece
-    bool support = false;              // the support block is per piece
-    uint32_t supportBytes = 0;         // its size (std140, a multiple of 16: a piece's stride)
-    uint32_t pieces = 0;               // (out) the array size every batched block was given
-    uint32_t vec4s[16] = {};           // (out) each batched block's size in the shader, in vec4s (a piece's stride)
+    uint32_t blocks = 0;          // in: bit i set = guest vertex uniform block i differs per piece
+    bool support = false;         // in: the support block differs per piece too
+    uint32_t supportBytes = 0;    // in: that block's size in bytes (std140, multiple of 16) = its per-piece stride
+    uint32_t pieces = 0;          // out: element count given to every per-piece array
+    uint32_t vec4s[16] = {};      // out: per-piece stride of each per-piece guest block, in vec4s
 };
-// the variant's GLSL; false (with why) if the source is not laid out as the translator writes it.
-// maxRange: the device's largest uniform buffer range (each batched block's pieces fit in one binding)
+
+// Rewrites `glsl` into `out`. maxRange is the device's maxUniformBufferRange (all pieces of one block must fit in one
+// binding). Returns false, with a reason in *why when given, if the source does not have the expected layout.
 bool rewrite(const std::string& glsl, Variant& variant, uint32_t maxRange, std::string& out, std::string* why = nullptr);
 
 // ---- piece-indexed runs (gfx/draw_batch.h Pieces: the weather's and particles' quads joined into one draw, each

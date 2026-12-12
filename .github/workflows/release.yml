@@ -359,7 +359,11 @@ jobs:
           python3 tools/recomp/stubgen.py build/gen-stub
           # Steam Frame - Native: the OpenXR loader built too (CMake WWHD_STEAM_FRAME_NATIVE)
           # the OpenXR loader built and shipped on every Linux target (VR-WakerHD), Steam Frame - Native its own target
-          FRAME=(-DWWHD_VR_BUILD_LOADER=ON); [ "$TARGET" = steamframe-native ] && FRAME=(-DWWHD_STEAM_FRAME_NATIVE=ON)
+          # (Steam Frame - Native tuned as the Quest build is, 2026-12-09: the same mobile chip family, Cortex-A78 as the
+          # Quest's -march=armv8.2-a -mtune=cortex-a78; zig names it cortex_a78 and refuses -mtune=cortex-a78, tested with
+          # the release toolchain; ThinLTO as the Quest's, zig's without the cache its linker refuses: CMakeLists.txt;
+          # the game code keeps -ffp-contract=off)
+          FRAME=(-DWWHD_VR_BUILD_LOADER=ON); [ "$TARGET" = steamframe-native ] && FRAME=(-DWWHD_STEAM_FRAME_NATIVE=ON "-DCMAKE_C_FLAGS=-mcpu=cortex_a78" "-DCMAKE_CXX_FLAGS=-mcpu=cortex_a78" -DWWHD_LTO=ON)
           cmake -S . -B build/rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DWWHD_VERSION="$VERSION" -DGEN_DIR="$PWD/build/gen-stub" \
             -DCMAKE_C_COMPILER="$ZBIN/zcc" -DCMAKE_CXX_COMPILER="$ZBIN/zcxx" \
             -DCMAKE_AR="$ZBIN/zar" -DCMAKE_RANLIB="$ZBIN/zranlib" \

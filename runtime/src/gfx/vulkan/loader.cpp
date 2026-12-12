@@ -265,7 +265,45 @@ struct CreateCounts {
   std::mutex mu;
   std::unordered_map<std::string, std::array<uint64_t, 3>> byThread;  // graphics, compute, modules
   uint64_t n[3] = {}, ns[3] = {};
+  uint64_t noCache = 0, multiview = 0;  // (graphics pipelines made without a pipeline cache; with a view mask)
 } g_createCounts;
+// (2026-12-08, Quest 3S players' logs: the GPU driver's shader-compiler threads, libllvm-qgl.so, spinning at about 80 %
+// of a core each all session on the three cores the game may use, born each time right after our "Vulkan twins"
+// thread started; the twins and the motion pipelines are the only ones made without a pipeline cache) the last calls
+// that create pipelines and shader modules, each with its thread, its kind, whether it had a pipeline cache, its view
+// mask and its start and end (steady clock): fast_cores.h's thread-birth watcher says which calls were running when a
+// thread was born (vk_creates_near)
+struct CreateEvent {
+  uint64_t start = 0, end = 0;  // (end 0: still in the call)
+  char thread[16] = {};
+  uint8_t kind = 0;             // 0 graphics, 1 compute, 2 shader module
+  bool noCache = false;
+  uint32_t viewMask = 0;
+};
+constexpr size_t kCreateEvents = 64;
+CreateEvent g_createEvents[kCreateEvents];
+uint64_t g_createEventNext = 0;  // (under g_createCounts.mu)
+size_t create_begin(int kind, bool noCache, uint32_t viewMask, uint64_t start) {
+  std::lock_guard<std::mutex> lock(g_createCounts.mu);
+  const size_t slot = size_t(g_createEventNext++ % kCreateEvents);
+  CreateEvent& e = g_createEvents[slot];
+  e = {};
+  e.start = start, e.kind = uint8_t(kind), e.noCache = noCache, e.viewMask = viewMask;
+#if defined(__linux__)
+  pthread_getname_np(pthread_self(), e.thread, sizeof e.thread);
+#endif
+  return slot;
+}
+void create_end(size_t slot, uint64_t start, uint64_t end) {
+  std::lock_guard<std::mutex> lock(g_createCounts.mu);
+  if (g_createEvents[slot].start == start) g_createEvents[slot].end = end;
+}
+uint32_t view_mask_of(const VkGraphicsPipelineCreateInfo* i) {
+  for (auto* n = static_cast<const VkBaseInStructure*>(i ? i->pNext : nullptr); n; n = n->pNext)
+    if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
+      return reinterpret_cast<const VkPipelineRenderingCreateInfo*>(n)->viewMask;
+  return 0;
+}
 void count_create(int kind, uint32_t n, uint64_t ns) {
   char name[32] = "?";
 #if defined(__linux__)
@@ -282,22 +320,37 @@ uint64_t now_ns() {
 VKAPI_ATTR VkResult VKAPI_CALL counted_graphics(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* i,
                                                  const VkAllocationCallbacks* a, VkPipeline* p) {
   const uint64_t t0 = now_ns();
+  const uint32_t viewMask = view_mask_of(i);
+  const size_t slot = create_begin(0, c == VK_NULL_HANDLE, viewMask, t0);
   const VkResult r = g_rawGraphicsCounted(d, c, n, i, a, p);
-  count_create(0, n, now_ns() - t0);
+  const uint64_t t1 = now_ns();
+  create_end(slot, t0, t1);
+  count_create(0, n, t1 - t0);
+  {
+    std::lock_guard<std::mutex> lock(g_createCounts.mu);
+    if (c == VK_NULL_HANDLE) g_createCounts.noCache += n;
+    if (viewMask) g_createCounts.multiview += n;
+  }
   return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL counted_compute(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* i,
                                                 const VkAllocationCallbacks* a, VkPipeline* p) {
   const uint64_t t0 = now_ns();
+  const size_t slot = create_begin(1, c == VK_NULL_HANDLE, 0, t0);
   const VkResult r = g_rawComputeCounted(d, c, n, i, a, p);
-  count_create(1, n, now_ns() - t0);
+  const uint64_t t1 = now_ns();
+  create_end(slot, t0, t1);
+  count_create(1, n, t1 - t0);
   return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL counted_module(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a,
                                                VkShaderModule* m) {
   const uint64_t t0 = now_ns();
+  const size_t slot = create_begin(2, false, 0, t0);
   const VkResult r = g_rawModuleCounted(d, i, a, m);
-  count_create(2, 1, now_ns() - t0);
+  const uint64_t t1 = now_ns();
+  create_end(slot, t0, t1);
+  count_create(2, 1, t1 - t0);
   return r;
 }
 }  // namespace
@@ -310,13 +363,16 @@ void create_counts_log() {
                   (unsigned long long)c[2]);
     by += b;
   }
-  log_msg("[vulkan creates] (10 s) %llu graphics pipelines (%.1f ms in the calls), %llu compute pipelines (%.1f ms), %llu shader "
-          "modules (%.1f ms); by thread (graphics/compute/modules)%s",
-          (unsigned long long)g_createCounts.n[0], double(g_createCounts.ns[0]) / 1e6, (unsigned long long)g_createCounts.n[1],
+  log_msg("[vulkan creates] (10 s) %llu graphics pipelines (%.1f ms in the calls; %llu without a pipeline cache, %llu "
+          "multiview), %llu compute pipelines (%.1f ms), %llu shader modules (%.1f ms); by thread (graphics/compute/modules)%s",
+          (unsigned long long)g_createCounts.n[0], double(g_createCounts.ns[0]) / 1e6,
+          (unsigned long long)g_createCounts.noCache, (unsigned long long)g_createCounts.multiview,
+          (unsigned long long)g_createCounts.n[1],
           double(g_createCounts.ns[1]) / 1e6, (unsigned long long)g_createCounts.n[2], double(g_createCounts.ns[2]) / 1e6,
           by.empty() ? ": none" : by.c_str());
   g_createCounts.byThread.clear();
   for (int k = 0; k < 3; ++k) g_createCounts.n[k] = g_createCounts.ns[k] = 0;
+  g_createCounts.noCache = g_createCounts.multiview = 0;
 }
 void load_device_functions(VkDevice device, bool khrDynamicRendering, bool renderPasses) {
 #define WWHD_VK_LOAD(name) \
@@ -357,3 +413,21 @@ void load_device_functions(VkDevice device, bool khrDynamicRendering, bool rende
   quest_rendering_guard::install();
 }
 }  // namespace gfxvk
+// (fast_cores.h's thread-birth watcher, declared weak there) the create calls running at `at` (steady clock, ns) or
+// ended in the `window` ns before it: "thread kind[, no cache][, multiview] in the call N ms / ended N ms before"
+std::string vk_creates_near(uint64_t at, uint64_t window) {
+  std::string out;
+  std::lock_guard<std::mutex> lock(gfxvk::g_createCounts.mu);
+  for (const auto& e : gfxvk::g_createEvents) {
+    if (!e.start || e.start > at) continue;
+    if (e.end && e.end + window < at) continue;
+    static const char* kKinds[3] = {"graphics pipeline", "compute pipeline", "shader module"};
+    char one[160];
+    std::snprintf(one, sizeof one, "%s%s %s%s%s %s %.1f ms", out.empty() ? "" : "; ", e.thread, kKinds[e.kind % 3],
+                  e.noCache ? " (no pipeline cache)" : "", e.viewMask ? " (multiview)" : "",
+                  e.end ? "ended" : "in the call for", e.end ? double(at - e.end) / 1e6 : double(at - e.start) / 1e6);
+    out += one;
+    if (e.end) out += " before";
+  }
+  return out.empty() ? "none" : out;
+}

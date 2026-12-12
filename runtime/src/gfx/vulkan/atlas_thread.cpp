@@ -8,6 +8,7 @@
 #include "platform/core_groups.h"
 #include "platform/host.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -29,6 +30,8 @@
 #include "gx2/replay_machine.h"
 #include "render_prof.h"
 #include "runtime.h"
+#include "Cafe/HW/Latte/ISA/LatteReg.h"
+#include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "stereo.h"
 #include "platform/thread_sampler.h"
 
@@ -179,6 +182,39 @@ void begin() {
     ++g_stats.overlaps;
 }
 
+// (diagnostics) the waited-for draws' census: one entry a distinct set of colour registers and shaders (the ones
+// atlas_draw_writes_no_colour reads: CB_COLOR_CONTROL's special op, CB_TARGET_MASK, which of CB_COLOR0..7_BASE are
+// bound), with the pixel and vertex shaders and the first draw's colour target, depth target, primitive and count
+struct WaitKey {
+    uint32_t colorControl, targetMask, boundMask, ps, vs;
+    bool operator==(const WaitKey& o) const {
+        return colorControl == o.colorControl && targetMask == o.targetMask && boundMask == o.boundMask && ps == o.ps &&
+               vs == o.vs;
+    }
+};
+struct WaitEntry { WaitKey k; uint64_t n; uint32_t color0, depth, prim, count; };
+std::vector<WaitEntry> g_waitCensus;  // (render thread)
+uint64_t g_waitOther = 0;
+int g_waitLoggedNew = 0;
+void note_waited(const uint32_t* r, uint32_t prim, uint32_t count) {
+    WaitKey k{r[Latte::REGADDR::CB_COLOR_CONTROL], r[Latte::REGADDR::CB_TARGET_MASK], 0, r[mmSQ_PGM_START_PS], r[mmSQ_PGM_START_VS]};
+    for (uint32_t i = 0; i < 8; ++i)
+        if (r[mmCB_COLOR0_BASE + i]) k.boundMask |= 1u << i;
+    for (auto& e : g_waitCensus)
+        if (e.k == k) { ++e.n; return; }
+    if (g_waitCensus.size() >= 24) { ++g_waitOther; return; }
+    g_waitCensus.push_back({k, 1, r[mmCB_COLOR0_BASE], r[mmDB_DEPTH_BASE], prim, count});
+    // (the first of each kind, at once, up to 60 in the session: where in the log it began)
+    if (g_waitLoggedNew < 60) {
+        ++g_waitLoggedNew;
+        LOG("[vulkan stereo] sun atlas: a draw the render thread waits for (not proven colourless): CB_COLOR_CONTROL "
+            "%08X (special op %u), CB_TARGET_MASK %08X, colour targets bound %02X (COLOR0 base %08X), depth base %08X, "
+            "pixel shader %08X, vertex shader %08X, primitive %u, %u vertices",
+            k.colorControl, (k.colorControl >> 4) & 7, k.targetMask, k.boundMask, r[mmCB_COLOR0_BASE],
+            r[mmDB_DEPTH_BASE], k.ps, k.vs, prim, count);
+    }
+}
+
 bool draw(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
           uint32_t baseVertex, uint32_t instances, bool proven) {
     auto& w = worker();
@@ -193,8 +229,13 @@ bool draw(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexType, 
         return true;
     }
     ++g_stats.waited;
+    note_waited(r, prim, count);
+    const auto t0 = std::chrono::steady_clock::now();
     w.wait();
-    return w.last_shared();
+    g_stats.waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const bool shared = w.last_shared();
+    ++(shared ? g_stats.waitedShared : g_stats.waitedColour);
+    return shared;
 }
 
 void draw_run(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, uint32_t baseVertex,
@@ -278,5 +319,20 @@ Stats take_stats() {
     return s;
 }
 void scene_draw() { ++g_stats.sceneDraws; }
+std::string take_wait_census() {
+    std::string out;
+    std::sort(g_waitCensus.begin(), g_waitCensus.end(), [](const WaitEntry& a, const WaitEntry& b) { return a.n > b.n; });
+    char buf[200];
+    for (size_t i = 0; i < g_waitCensus.size() && i < 8; ++i) {
+        const auto& e = g_waitCensus[i];
+        std::snprintf(buf, sizeof buf, "%s%llu x (control %08X, mask %08X, bound %02X, ps %08X, vs %08X)", out.empty() ? "" : "; ",
+                      (unsigned long long)e.n, e.k.colorControl, e.k.targetMask, e.k.boundMask, e.k.ps, e.k.vs);
+        out += buf;
+    }
+    if (g_waitOther) out += "; " + std::to_string(g_waitOther) + " of other kinds";
+    g_waitCensus.clear();
+    g_waitOther = 0;
+    return out;
+}
 
 }  // namespace gfxvk::atlas_thread

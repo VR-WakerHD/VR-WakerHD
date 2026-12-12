@@ -28,7 +28,9 @@ const uint32_t kSavePtr = GD(0x101F84DC);
 const uint32_t kPlay = GD(0x1046F0B0);
 constexpr uint32_t kSaveMaxLife = 0x20, kSaveLife = 0x22, kSaveSelectKeys = 0x29, kSaveSelectEquip = 0x2E,
                    kSaveItems = 0x5C, kSaveGot = 0x71;
-constexpr uint32_t kPlaySelectItems = 0x5BBB, kPlaySelectEquip = 0x5BC0;  // mSelectItem[5], mSelectEquip[5]
+// mSelectItem[5], mSelectEquip[5] (GI at the use: the Japanese game's layout, known once the game is loaded)
+#define kPlaySelectItems GI(0x5BBBu)
+#define kPlaySelectEquip GI(0x5BC0u)
 constexpr uint8_t kNoItem = 0xFF;
 // the inventory's slots this sets beyond the cheats' "items" (mods/cheats.cpp all_items): the Picto Box's variant
 // (slot 8) and the four bottles with contents, so a full bottle, a fairy and water can be used as well as an empty one

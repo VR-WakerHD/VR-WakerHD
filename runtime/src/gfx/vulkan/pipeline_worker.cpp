@@ -8,6 +8,7 @@
 #include "headstart.h"
 #include "pipeline_demand.h"
 #include "warm_handover.h"
+#include "warm_order.h"
 #include "shader_compiler.h"
 #include "platform/host.h"
 #include "stutter_trace.h"
@@ -458,6 +459,30 @@ std::vector<std::shared_ptr<PipelineRecipe>> read_recipes(Worker& w, bool headst
   }
   return result;
 }
+// the start queue's head, in first-seen order the boot's, title's and file select's: the game is about to draw it
+constexpr size_t kStartHead = 384;
+// what a recipe's pipeline is made from, its key left out: two recipes with the same content make the same pipeline
+// (warm_order.h). The shaders by their shared, packed copy (RecipeShaderPool: equal words, one copy)
+std::string recipe_content(const PipelineRecipe& recipe) {
+  std::string out;
+  const auto add = [&](const auto& v) { out.append(reinterpret_cast<const char*>(&v), sizeof v); };
+  for (size_t stage = 0; stage < 2; ++stage) {
+    add(recipe.sharedSpirv[stage].get());
+    if (!recipe.sharedSpirv[stage]) {
+      add(recipe.spirv[stage].size());
+      out.append(reinterpret_cast<const char*>(recipe.spirv[stage].data()), recipe.spirv[stage].size() * sizeof(uint32_t));
+    }
+    add(recipe.descriptors[stage].size());
+    for (const auto& b : recipe.descriptors[stage])
+      add(b.binding), add(b.descriptorType), add(b.descriptorCount), add(b.stageFlags);
+  }
+  add(recipe.dynamicUniforms);
+  if (recipe.state) {
+    const auto fixed = encode_pipeline_fixed_state(*recipe.state);
+    out.append(reinterpret_cast<const char*>(fixed.data()), fixed.size());
+  }
+  return out;
+}
 void run(Worker& w, std::vector<uint8_t> seed) {
   host::set_thread_name("Vulkan warmup");
   VkPipelineCache cache = VK_NULL_HANDLE;
@@ -560,7 +585,13 @@ void run(Worker& w, std::vector<uint8_t> seed) {
       }
       const size_t room = maxUnusedWarmPipelines > 64 ? maxUnusedWarmPipelines - 64 : 0;
       const size_t known = todo.size();
-      if (todo.size() > room) todo.resize(room);
+      // (2026-12-11) more than the pool holds: the first of them, then one of each distinct pipeline, newest first, then
+      // the repeats (warm_order.h); before, the newest were left out
+      if (const auto chosen = warm_order::choose(todo, room, kStartHead, [](const auto& r) { return recipe_content(*r); });
+          chosen.leftOut)
+        warmup_log("[vulkan warmup] more saved than the pool holds: %zu of %zu left out (%zu of the %zu distinct "
+                     "pipelines; the rest repeats of prepared ones)\n", chosen.leftOut, known, chosen.distinctLeftOut,
+                     chosen.distinct);
       shaderprep::total.store(todo.size());
       shaderprep::done.store(0);
       std::atomic<size_t> next{0}, prepared{0}, prepareFailed{0};
@@ -623,7 +654,6 @@ void run(Worker& w, std::vector<uint8_t> seed) {
     size_t startupTaken = 0;  // (under w.mutex)
     std::deque<std::string> background;
     bool backgroundPlanned = false;
-    constexpr size_t kStartHead = 384;
     std::atomic<size_t> threadCount{0}, speculativeDone{0};
     std::chrono::steady_clock::time_point speculativeNext{};  // (under w.mutex) the throttle
     bool speculativeInPlay = false;  // (under w.mutex)

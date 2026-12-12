@@ -117,7 +117,11 @@ bool g_page_context_set = false;
 uint32_t g_page_menu = 0;  // the live Delivery Bag that owns this page (0: gameplay entry)
 Page g_page;  // game thread
 Caption g_caption;  // the sealed letter's caption (game thread)
+ItemNote g_note;    // the caption of an item just given in play: Link stays the player's (game thread)
+std::atomic<uint32_t> g_note_buttons{0};  // its closing press, until let go
+std::atomic<bool> g_note_touch{false}, g_note_drawn{false};
 void (*g_original)(Cpu*, uint32_t) = nullptr;
+int (*g_mode_frame)(uint32_t item) = nullptr;  // item_modes::frame_for (set_mode_frame)
 uint32_t (*g_call)(Cpu*, uint32_t, std::initializer_list<uint32_t>) = nullptr;
 const GameUi* g_ui = nullptr;  // the game's font, sounds and window art (the game binary only)
 
@@ -141,8 +145,8 @@ constexpr uint32_t kActorRoom = 0x326;        // fopAc_ac_c current.roomNo
 constexpr uint32_t kPlayStartStage = 0x5134;  // the game info's start stage name (char[8])
 constexpr uint16_t kCommandNone = 0, kCommandGetItem = 4, kConditionCanGetItem = 0x0008;
 constexpr uint32_t kPlayItemPartner = 0x52A0;     // dComIfGp_event_setItemPartnerId
-constexpr uint32_t kPlayPlayer = 0x5B2C;          // dComIfGp_getPlayer(0): Link
-const uint32_t kLinkActor = GD(0x1046F0B0) + 0x5B34;  // g_dComIfG_gameInfo.play mpPlayerPtr[0] (as story_chart.cpp)
+const uint32_t kPlayPlayer = GI(0x5B2C);          // dComIfGp_getPlayer(0): Link
+const uint32_t kLinkActor = GD(0x1046F0B0) + GI(0x5B34);  // g_dComIfG_gameInfo.play mpPlayerPtr[0] (as story_chart.cpp)
 const Cpu* c_or_zero(const Cpu* c) {
     static const Cpu zero{};
     return c ? c : &zero;
@@ -196,7 +200,8 @@ constexpr uint32_t kShipTurnAfterTalk = 0x00400000;  // daSFLG_UNK400000_e: the 
 constexpr uint32_t kAttentionPos = 0x390, kAttentionFlags = 0x39C;  // fopAc_ac_c attention_info.position, .flags
 constexpr uint32_t kAttnLockonTalk = 0x2, kAttnSpeak = 0x8, kAttnShip = 0x80;
 constexpr uint32_t kPlayOrderCount = 0x5290, kPlayEventMode = 0x5292;  // dEvt_control_c (play + 0x51D0) mOrderCount, mMode
-constexpr uint32_t kPlayPlayerStatus = 0x5CD8, kPlayMiniGame = 0x5CEA, kRideShip = 0x10000;  // daPyStts0_SHIP_RIDE_e
+const uint32_t kPlayPlayerStatus = GI(0x5CD8), kPlayMiniGame = GI(0x5CEA);
+constexpr uint32_t kRideShip = 0x10000;  // daPyStts0_SHIP_RIDE_e
 constexpr uint16_t kCommandTalk = 1, kConditionCanTalk = 1;
 // The message the line is shown as: the boat's own one-box line 0x5DF, which setNextMessage ends the
 // talk after without setting anything; its text is replaced for exactly that talk (story_mail::say).
@@ -348,12 +353,6 @@ PortPlaces port_places(Cpu* c) {
         else if (letter && !out.letter) out.letter = k;
     }
     return out;
-}
-uint32_t notebook_key(Cpu* c) { return port_places(c).notebook; }
-bool port_key(Cpu* c, uint32_t key) {
-    if (key < kFirstDeliveryKey || key >= kFirstDeliveryKey + kDeliveryPlaces) return false;
-    const PortPlaces p = port_places(c);
-    return key == p.notebook || key == p.letter;
 }
 // What a menu key of the Delivery Bag shows, for X/Y/R (story_item_buttons_core.h)
 story_item_buttons::MenuKey menu_key(Cpu* c, uint32_t key) {
@@ -1444,6 +1443,13 @@ bool show_info(const std::string& title, const std::string& text, const char* ho
     LOG("[notebook] caption \"%s\" (%s)", title.c_str(), how);
     return true;
 }
+// The caption of an item Link was just given in play (story_notebook_caption.h ItemNote). False while a page or caption is open.
+bool show_get(const std::string& title, const std::string& text, const char* how) {
+    if (!g_installed || g_open || g_note.open() || !have_save()) return false;
+    g_note.show(title, text);
+    LOG("[notebook] caption \"%s\" (%s)", title.c_str(), how);
+    return true;
+}
 // A manifest quest reaches a step (an item's use action "quest_step"); its texts stay the manifest's
 int32_t reach(const std::string& mod, const std::string& quest, uint32_t n) {
     uint16_t key;
@@ -1465,6 +1471,7 @@ void close_page() {
     if (g_open) LOG("[notebook] page closed (state load or shutdown)");
     g_page.hide();
     g_caption.hide();
+    g_note.hide();
     g_page_context_set = false;
     g_page_menu = 0;
     g_item_button = -1;
@@ -1482,6 +1489,7 @@ uint32_t delivery_window_menu() {
     return g_menu && g_window_step + 1 >= g_step.load(std::memory_order_relaxed) && ld32(g_menu + kMenuWindowMode) == kDeliveryWindow ? g_menu : 0;
 }
 bool caption_open() { return g_caption.open(); }
+bool note_open() { return g_note.open(); }
 
 // buttons held when the page closed: the game gets them only once they are released
 std::atomic<uint32_t> g_swallow{0};
@@ -1492,6 +1500,14 @@ void mute(input::PadState& p) {
         return;
     }
     if (const uint32_t s = g_swallow.load(std::memory_order_relaxed)) p.buttons &= ~s;
+    // an item get's caption: the press that closes it isn't the game's. The Pro Controller is read before the GamePad, where
+    // the caption works, so a new A or B is taken here already while it is there
+    static uint32_t last = 0, taken = 0;
+    const uint32_t pressed = p.buttons & ~last;
+    last = p.buttons, taken &= p.buttons;
+    if (g_note_drawn.load(std::memory_order_relaxed)) taken |= pressed & (kPadA | kPadB);
+    p.buttons &= ~(taken | g_note_buttons.load(std::memory_order_relaxed));
+    if (g_note_touch.load(std::memory_order_relaxed)) p.touch = false;
 }
 
 // seconds since the last controller read (the animations), at most a tenth of a second
@@ -1517,6 +1533,51 @@ void chart_test_open(uint32_t read) {
     const int32_t owned = story_chart::state(mod, chart) > story_chart::kResultNone ? story_chart::kResultOwned : story_chart::give(mod, chart);
     const bool ok = story_chart::open_in_list(mod, chart);
     LOG("[chart] WWHD_CHART_TEST_OPEN at read %u: \"%s\" state %d, %s", read, chart, owned, ok ? "opened in the chart list" : "not opened");
+}
+
+// one of the game's events runs (a talk, a cutscene, a door, an item held up)
+bool event_runs(Cpu* c) {
+    if (!c || !g_call || !have_save()) return false;
+    Cpu probe = *c;
+    const uint32_t play_object = g_call(&probe, kPlay, {});
+    return play_object && ld8(play_object + kPlayEventRun);
+}
+// the picture the game itself is on: the TV's, or the GamePad's in Off-TV Play (hdInputManager's screen mode 2)
+uint32_t play_screen() {
+    const uint32_t manager = ld32(GD(0x101F5088));
+    return manager >= mem::kMem2Start && manager + 0x1D4 <= mem::kMem2End && ld32(manager + 0x1D0) == 2 && !input::pro_controller() ? 1 : 0;
+}
+void note_step(input::PadState& p, Cpu* c, bool waits, float dt) {
+    static uint32_t drawn_on = ~0u;  // the screen its list is on
+    auto& store = guestmods::hud::store();
+    PadInput in;
+    in.buttons = p.buttons, in.touch = p.touch;
+    const bool open = g_note.open();
+    const Sound sound = g_note.step(in, waits, dt);
+    g_note_buttons.store(g_note.taken(), std::memory_order_relaxed), g_note_touch.store(g_note.takes_touch(), std::memory_order_relaxed);
+    g_note_drawn.store(g_note.drawn(), std::memory_order_relaxed);
+    p.buttons &= ~g_note.taken();
+    if (g_note.takes_touch()) p.touch = false;
+    play(c, sound);
+    if (open && !g_note.open()) LOG("[notebook] the item's caption closed (%s)", sound == Sound::Close ? "by the player" : "its time is over");
+    if (!g_note.drawn()) {
+        if (drawn_on != ~0u) store.drop(kOwner), drawn_on = ~0u;
+        return;
+    }
+    if (g_ui && g_ui->prompts) g_look.prompts = g_ui->prompts();
+    load_art();
+    const uint32_t screen = play_screen();
+    if (screen != drawn_on) store.drop(kOwner);
+    std::vector<Command> cmds = g_note.draw();
+    load_glyphs(c, font::texts_of(cmds));
+    const guestmods::hud::Handle list = store.begin(kOwner, screen);
+    if (!list) return;
+    std::vector<guestmods::hud::Handle> images;
+    cmds = render(std::move(cmds), images, screen);
+    fit_to_screen(cmds, screen);
+    append_all(list, cmds, images);
+    store.commit(kOwner, list);
+    drawn_on = screen;
 }
 
 void pad(input::PadState& p, Cpu* c) {
@@ -1556,16 +1617,19 @@ void pad(input::PadState& p, Cpu* c) {
         close_page();
         return;
     }
+    const bool waits = g_open.load(std::memory_order_relaxed) || event_runs(c);
     if (!g_open.load(std::memory_order_relaxed)) {
         publish_closing(dt);
         if (const uint32_t s = g_swallow.load(std::memory_order_relaxed)) {
             g_swallow.store(s & p.buttons, std::memory_order_relaxed);
             p.buttons &= ~s;
-        } else if (g_close_time >= 1.0f && story_items::present(c)) {  // an item Link got: its caption, from the next read
-            g_pending_sound = Sound::None;  // present() played the get jingle
+        } else if (g_close_time >= 1.0f && !g_note.open() && !waits) {
+            story_items::present(c);  // an item Link got: its caption (show_get), from the next read
         }
+        note_step(p, c, waits, dt);
         return;
     }
+    note_step(p, c, true, dt);  // out of sight until the page is closed
     if (g_ui && g_ui->prompts) g_look.prompts = g_ui->prompts();
     load_art();
     std::vector<Quest> storage;
@@ -1704,7 +1768,9 @@ void icon_frame(Cpu* c) {
         c->r[3] = frame >= 0 ? uint32_t(frame) : kLetterIcon;
         return;
     }
+    const uint32_t item = c->r[4];
     g_original(c, kIconFrame);
+    if (const int mode = g_mode_frame ? g_mode_frame(item) : -1; mode >= 0) c->r[3] = uint32_t(mode);  // an item mode's icon
 }
 
 // openSelectedChild(this, index): A on the notebook opens its page, A on the sealed letter its Info
@@ -2221,4 +2287,5 @@ void state_loaded() {
     for (auto& [key, p] : g_portraits) p.handle = 0;
 }
 
+void set_mode_frame(int (*frame)(uint32_t item)) { g_mode_frame = frame; }
 }  // namespace story_notebook

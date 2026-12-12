@@ -234,3 +234,13 @@ swung the view's eye point round with it, so the view slid sideways (up to 37 un
 while the body is turning to follow the head with Link standing, the eye point is held where it was when the turn
 began; after the turn it glides to his eyes over about half a second (`link_executed`, `g_link.eyeHold`). A jump of
 more than 60 units (a teleport) takes his eyes at once.
+
+### Vine walls: the stick kept to the wall (2026-12-05)
+
+A player's report with a video and logs: in first person Link could climb the Earth Temple's vines up and down but not
+left or right; third person worked. The log: CLIMB_MOVE_SIDE (0x40) entered 15 times, each followed at once by
+CLIMB_MOVE_UP_DOWN (0x3F), and "faced past 100 degrees from the view ... action 0x40". The wall stick (2026-12-01) read the
+stick against the way Link faces now; his body turning in the side move turned the stick's left or right into up or
+down, and the side move ended. On a vine wall (0x3D .. 0x40) the stick is now read against the way he faced as he took
+hold, kept until he is in any other action (`controlled_angle_hook`, `g_vineFacing`). Log: `[vr] movement: on a vine
+wall: the stick kept to the way Link faced as he took hold (N degrees)`. `WWHD_VR_VINE_LATCH=0`: his facing now.

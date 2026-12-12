@@ -23,7 +23,7 @@
 // switches its render-target factors at the matching swap (the value travels with the swap
 // command), so a change never lands in the middle of a frame.
 #include "aspect.h"
-#include "framegen.h"
+#include "hud_layout.h"
 #include "savestate.h"
 #include "gfx/stereo.h"
 #include "gfx/gamepad_backdrop.h"
@@ -73,13 +73,28 @@ int parse_env_mode(float& custom) {
     custom = a;
     return kCustom;
 }
+int parse_env_hud_mode() {
+    const char* e = getenv("WWHD_HUD_ASPECT");
+    if (!e || !*e || !strcmp(e, "match") || !strcmp(e, "display") || !strcmp(e, "window")) return kHudMatch;
+    if (!strcmp(e, "32:9")) return kHud32x9;
+    if (!strcmp(e, "21:9")) return kHud21x9;
+    if (!strcmp(e, "16:9")) return kHud16x9;
+    return kHudMatch;
+}
 float g_custom = kBase;
 std::atomic<int> g_mode{parse_env_mode(g_custom)};
+std::atomic<int> g_hud_mode{parse_env_hud_mode()};
 std::atomic<float> g_window{kBase};
 // aspect of the frame being built: written by the main thread at the swap, read by the threads
 // that compute and record the frame
 std::atomic<float> g_game{kBase};
-std::atomic<float> g_fov_requested{1.0f}, g_fov_game{1.0f};
+// WWHD_FOV_SCALE=1.5 starts with that gameplay FOV scale (tests; it wins over the saved one)
+float env_fov_scale() {
+    const char* e = getenv("WWHD_FOV_SCALE");
+    const float v = e && *e ? strtof(e, nullptr) : 1.0f;
+    return std::isfinite(v) ? std::clamp(v, 0.75f, 2.5f) : 1.0f;
+}
+std::atomic<float> g_fov_requested{env_fov_scale()}, g_fov_game{1.0f};
 
 }  // namespace
 namespace {
@@ -92,7 +107,7 @@ namespace {
 bool play_camera(bool conducting) {
     const uint32_t play=GD(0x1046F0B0);
     const char* stage=reinterpret_cast<const char*>(mem::ptr(play+0x5134));
-    const uint32_t link=ld32(play+0x5B34);
+    const uint32_t link=ld32(play+GI(0x5B34));
     if(conducting){
         static std::atomic<uint64_t> lastFrame{0};
         const uint32_t proc=link?ld32(link+0x65F0):0;
@@ -105,13 +120,13 @@ bool play_camera(bool conducting) {
         // drawn at 0.33" and "gameplay HUD, drawn at 1.00" in turn). Now his own conducting (TactWait 0x9A, TactPlay
         // 0x9B) counts with the metronome on or in the conducting event (mode 3), and the message's flags do not end it
         const bool tact=proc==0x9A || proc==0x9B;
-        if(tact && (ld8(play+0x5BD1) || ld8(play+0x5292)==3))lastFrame.store(frame,std::memory_order_relaxed);
+        if(tact && (ld8(play+GI(0x5BD1)) || ld8(play+0x5292)==3))lastFrame.store(frame,std::memory_order_relaxed);
         const uint64_t last=lastFrame.load(std::memory_order_relaxed);
         conducting=last && frame<=last+8 && (frame==last || ld8(play+0x5292)==3);
     }
     if(!*stage || !std::strncmp(stage,"sea_T",8) || !std::strncmp(stage,"Name",8) ||
-       !std::strncmp(stage,"ENDumi",8) || !link || ld32(play+0x5B2C)!=link ||
-       (ld8(play+0x5292) && !conducting) || (!conducting && (ld8(play+0x5BB2) || ld8(play+0x5BB3))) ||
+       !std::strncmp(stage,"ENDumi",8) || !link || ld32(play+GI(0x5B2C))!=link ||
+       (ld8(play+0x5292) && !conducting) || (!conducting && (ld8(play+GI(0x5BB2)) || ld8(play+GI(0x5BB3)))) ||
        ld8(play+0x5140+12) || ld32(GD(0x101F36CC)) || ld8(GD(0x101EA069)))return false;
     return true;
 }
@@ -127,9 +142,9 @@ bool gameplay_or_conducting() { return play_camera(true); }
 bool talk_camera() {
     const uint32_t play=GD(0x1046F0B0);
     const char* stage=reinterpret_cast<const char*>(mem::ptr(play+0x5134));
-    const uint32_t link=ld32(play+0x5B34);
+    const uint32_t link=ld32(play+GI(0x5B34));
     if(!*stage || !std::strncmp(stage,"sea_T",8) || !std::strncmp(stage,"Name",8) ||
-       !std::strncmp(stage,"ENDumi",8) || !link || ld32(play+0x5B2C)!=link)return false;
+       !std::strncmp(stage,"ENDumi",8) || !link || ld32(play+GI(0x5B2C))!=link)return false;
     return ld8(play+0x5292)==1 && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
 }
 // The event running is the event control's id (play +0x52A8, dEvt_control_c::mEventId at +0xD8), set in the same call as
@@ -145,8 +160,8 @@ bool redead_camera() {
        uint32_t(id)>=ld32(header+4))return false;
     const char* name=reinterpret_cast<const char*>(mem::ptr(records+uint32_t(id)*0xB0));
     if(std::strncmp(name,"DEFAULT_RD_CRY",32) && std::strncmp(name,"DEFAULT_RD_ATTACK",32))return false;
-    const uint32_t link=ld32(play+0x5B34);
-    return link && ld32(play+0x5B2C)==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
+    const uint32_t link=ld32(play+GI(0x5B34));
+    return link && ld32(play+GI(0x5B2C))==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
 }
 // A Poe (profile 0xD4) entering Link orders an event without a name (daPw_c 0244F960, its only one: order with id -1) and
 // stops the camera where it was. The event control keeps its first actor's process id (play +0x5294, mPt1 at +0xC4), set
@@ -159,8 +174,8 @@ void event_ordered(uint32_t actor) {
 bool poe_camera() {
     const uint32_t play=GD(0x1046F0B0),pid=g_poePid.load(std::memory_order_relaxed);
     if(pid==~0u || ld8(play+0x5292)!=2 || ld16(play+0x52A8)!=0xFFFF || ld32(play+0x5294)!=pid)return false;
-    const uint32_t link=ld32(play+0x5B34);
-    return link && ld32(play+0x5B2C)==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
+    const uint32_t link=ld32(play+GI(0x5B34));
+    return link && ld32(play+GI(0x5B2C))==link && !ld8(play+0x5140+12) && !ld32(GD(0x101F36CC)) && !ld8(GD(0x101EA069));
 }
 namespace {
 float gameplay_fov_scale() {
@@ -290,6 +305,52 @@ void set_mode(int m) {
     g_mode = m;
     LOG("[aspect] %s", mode_name(m));
 }
+int hud_mode() { return g_hud_mode.load(std::memory_order_relaxed); }
+void set_hud_mode(int m) {
+    if (m < 0 || m >= kHudModes) return;
+    if (g_hud_mode.load(std::memory_order_relaxed) == m) return;
+    g_hud_mode = m;
+    // No tree-wide dirty: calculate_aspect_pane marks a HUD pane dirty whenever the transform or the
+    // offset applied to it changes (set_offset), including back to the authored place, so a pane picks
+    // the new shape up on its next calculation, after a menu or a pause too.
+    LOG("[aspect] HUD constrain %s", hud_mode_name(m));
+}
+const char* hud_mode_name(int m) {
+    static const char* n[kHudModes] = {"Match display aspect ratio", "32:9", "21:9", "16:9"};
+    return m >= 0 && m < kHudModes ? n[m] : "?";
+}
+float hud_mode_value(int m) {
+    switch (m) {
+    case kHud32x9: return 32.0f / 9.0f;
+    case kHud21x9: return 64.0f / 27.0f;  // (as mode_value)
+    case kHud16x9: return kBase;
+    default: return 0;  // kHudMatch: the picture's own shape
+    }
+}
+bool hud_mode_fits(int m, float display) {
+    if (m == kHudMatch) return true;
+    const float v = hud_mode_value(m);
+    return v > 0.0f && (!(display > 0.0f) || v <= display + 1.0e-3f);
+}
+namespace {
+float hud_aspect(float display) {
+    if (!(display > 0.5f)) display = kBase;
+    float h = hud_mode_value(hud_mode());
+    if (!(h > 0.0f) || h > display) h = display;  // never wider than the picture the HUD sits in
+    return h;
+}
+}
+void hud_factors(float display, float& kx, float& ky) {
+    if (!(display > 0.5f)) display = kBase;
+    const float h = hud_aspect(display);
+    if (h == display) { factors(display, kx, ky); return; }  // Match/unapplied: exactly the picture's factors
+    ky = display >= kBase ? 1.0f : kBase / display;
+    kx = (h / kBase) * ky;  // (h/kBase on a wide picture; on a tall one the HUD shares its vertical growth)
+}
+float hud_shape() { return hud_aspect(game()); }
+float hud_anchor_extra(float base_width) {
+    return 0.5f * base_width * (hud_aspect(game()) / kBase - 1.0f);
+}
 void set_window_aspect(float a) {
     if (!(a > 0.1f && a < 20.0f)) return;
     // Continuous resizes keep coarse steps, but exact preset-shaped windows must agree with
@@ -308,8 +369,16 @@ float requested() {
 #endif
     if(float pack=mods::cemu::aspect_ratio())return pack;
     int m = mode();
-    return clamp_aspect(m == kWindow ? g_window.load(std::memory_order_relaxed) /
-        (stereo::requestedMode == stereo::FullSBS ? 2.0f : 1.0f) : mode_value(m));
+    const float window = g_window.load(std::memory_order_relaxed) /
+        (stereo::requestedMode == stereo::FullSBS ? 2.0f : 1.0f);
+    if (m == kWindow) return clamp_aspect(window);
+    float v = mode_value(m);
+    // Monitors sold under one name differ (21:9 is 2560x1080 = 64:27 but 3440x1440 = 43:18),
+    // so a preset within 1 % of the window fills it instead of leaving thin bars. g_window is
+    // quantised by set_window_aspect, so the choice is stable while a window is resized.
+    if ((m == k4x3 || m == k16x10 || m == k21x9 || m == k32x9) && std::fabs(window - v) <= 0.01f * v)
+        v = window;
+    return clamp_aspect(v);
 }
 float game() { return g_game; }
 float fov_scale() { return g_fov_requested.load(); }
@@ -326,7 +395,23 @@ bool wind_compass_shown() {
     const uint64_t drawn = g_wind_compass_drawn.load(std::memory_order_relaxed);
     return drawn && game_frame() + 1 <= drawn + 4;
 }
-
+// (sea_chart_panel) the chart panel's two rectangles, the swap each was last drawn at (+1, 0: never) and the stage then;
+// written by the render thread's Pane::Draw (hook_02877100), read by the game thread's tablet (vr_game.cpp
+// update_handheld). (chart_live) the selected chart's live parts, from the same hook
+static std::mutex g_chart_mu;
+static ChartPanel g_chart_panel{};
+static uint64_t g_chart_icon_drawn = 0, g_chart_pic_drawn = 0, g_chart_arrowL_drawn = 0, g_chart_arrowR_drawn = 0;
+static char g_chart_stage[8] = {};
+struct ChartParts {
+    float baseX = 0, baseY = 0, baseScale = 0, markX = 0, markY = 0;
+    uint64_t baseFrame = 0, markFrame = 0;
+    uint8_t markAlpha = 0, layerAlpha = 0, posAlpha = 0;
+};
+static ChartParts g_chart_parts;
+static void read_stage(char out[8]) {
+    const char* st = reinterpret_cast<const char*>(mem::ptr(GD(0x1046F0B0) + 0x5134));  // (the stage's name, vr_hooks.cpp)
+    std::memcpy(out, st, 8);
+}
 float on_swap() {
     // test aid: WWHD_ASPECT_AT=frame:aspect,... switches the aspect at those swaps (aspect 0 = window)
     static uint64_t swaps = 0;
@@ -437,6 +522,7 @@ static void stereo_clipper(Cpu* c) {
     c->f[2].ps0 *= 1.0f+margin;
     c->f[2].ps1 = c->f[2].ps0;
 }
+void aspect::clipper_setup_args(Cpu* c) { stereo_clipper(c); }
 extern "C" void site_024F811C(Cpu* c) { stereo_clipper(c); }
 extern "C" void site_024F8168(Cpu* c) { stereo_clipper(c); }
 // dScnName_c::setView: C_MTXPerspective (file select)
@@ -635,21 +721,61 @@ std::mutex g_root_mu;
 // report instead flipped them between anchored and not every few frames (the Wind's Requiem
 // backdrop letterboxed and full screen in turn). Their GamePad draws then see TV matrices, which
 // for these layouts only means full-screen backgrounds stretched past the GamePad's edges.
-struct RootSeen { uint32_t root; uint64_t tv, drc; };
+struct RootSeen { uint32_t root; uint64_t tv, drc; uint32_t loggedSeq = 0; };
 std::vector<RootSeen> g_root_tv;
+// (note_ui_scene_change) the game's UI scene changes counted; the frame and scene of the last one
+std::atomic<uint32_t> g_uiSceneSeq{0}, g_uiSceneDescriptor{0};
+std::atomic<uint64_t> g_uiSceneFrame{0};
 bool root_on_tv(uint32_t root) {
     std::lock_guard<std::mutex> lk(g_root_mu);
     for (auto& e : g_root_tv)
         if (e.root == root) return e.tv && (e.tv >= e.drc || game_frame() + 1 <= e.tv + 3);
     return true;  // not reported (yet): layouts are TV layouts unless seen on the GamePad
 }
+// a layout's name for the log: its root's and its first child's (the layout's own top pane; the root's list sentinel +14
+// holds the first child's link, at the child's +0)
+std::string layout_name(uint32_t root) {
+    auto pane_name = [](uint32_t p) {
+        const char* n = (const char*)mem::ptr(p + kPaneName);
+        return std::string(n, strnlen(n, 24));
+    };
+    const uint32_t first = ld32(root + kPaneChildren);
+    const bool child = first && first != root + kPaneChildren && first >= mem::kMem2Start && first < mem::kMem2End;
+    return pane_name(root) + "/" + (child ? pane_name(first) : std::string("-"));
+}
+// (2026-12-08, the owner: the save screen paused the game and did not show on the tablet; the first-seen log below
+// cannot say where a layout drawn before goes) for 120 game frames after each change of the game's UI scene, every
+// layout drawn, with the picture it went to, once a change; at most 60 lines a change
+void log_layout_after_scene_change(RootSeen& e, bool tv) {
+    const uint32_t seq = g_uiSceneSeq.load(std::memory_order_relaxed);
+    if (!seq || e.loggedSeq == seq || game_frame() > g_uiSceneFrame.load(std::memory_order_relaxed) + 120) return;
+    static uint32_t countedSeq = 0, count = 0;
+    if (countedSeq != seq) countedSeq = seq, count = 0;
+    if (++count > 60) return;
+    e.loggedSeq = seq;
+    LOG("[aspect] after the game's UI change to scene %08X: layout %s drawn to the %s", g_uiSceneDescriptor.load(),
+        layout_name(e.root).c_str(), tv ? "TV picture" : "GamePad picture");
+}
 void set_root_tv(uint32_t root, bool tv) {
     std::lock_guard<std::mutex> lk(g_root_mu);
     uint64_t now = game_frame() + 1;  // +1: 0 means never
     for (auto& e : g_root_tv)
-        if (e.root == root) { (tv ? e.tv : e.drc) = now; return; }
+        if (e.root == root) {
+            (tv ? e.tv : e.drc) = now;
+            log_layout_after_scene_change(e, tv);
+            return;
+        }
     if (g_root_tv.size() > 256) g_root_tv.erase(g_root_tv.begin());
     g_root_tv.push_back({root, tv ? now : 0, tv ? 0 : now});
+    log_layout_after_scene_change(g_root_tv.back(), tv);
+    // (2026-12-08, VR's handheld GamePad: the treasure charts and the save screen missing on it) which screen each layout
+    // is first drawn to, by its root's first child's name (the layout's own top pane; the root's list sentinel +14
+    // holds the first child's link, at the child's +0). The first 300 layouts a session
+    static int logged = 0;
+    if (logged < 300) {
+        ++logged;
+        LOG("[aspect] layout %s first drawn to the %s", layout_name(root).c_str(), tv ? "TV picture" : "GamePad picture");
+    }
 }
 
 // the anchoring state each root's matrices were last computed with: a root whose state changes
@@ -669,12 +795,18 @@ bool anchor_changed(uint32_t root, bool anchor) {
 }
 
 // offsets applied to anchored panes in their last matrix calculation (root children and placed
-// roots): the draw hook tells panes the game parked off the 16:9 screen from panes we moved there
+// roots): the draw hook tells panes the game parked off the 16:9 screen from panes we moved there.
+// Returns true when the pane's matrix was built with another offset: an offset that goes back to
+// zero (the HUD constraint, a rule that stopped applying) leaves a stale matrix that must be
+// recomputed just as a new offset does; the draw hook would otherwise take it for a parked pane.
 std::unordered_map<uint32_t, std::pair<float, float>> g_offsets;
-void set_offset(uint32_t pane, float dx, float dy) {
+bool set_offset(uint32_t pane, float dx, float dy) {
     std::lock_guard<std::mutex> lk(g_root_mu);
-    if (dx == 0.0f && dy == 0.0f) g_offsets.erase(pane);
-    else g_offsets[pane] = {dx, dy};
+    if (dx == 0.0f && dy == 0.0f) return g_offsets.erase(pane) != 0;
+    auto it = g_offsets.find(pane);
+    if (it != g_offsets.end() && it->second.first == dx && it->second.second == dy) return false;
+    g_offsets[pane] = {dx, dy};
+    return true;
 }
 std::pair<float, float> offset_of(uint32_t pane) {
     std::lock_guard<std::mutex> lk(g_root_mu);
@@ -694,18 +826,56 @@ bool has_child(uint32_t pane, std::string_view n) {
     return false;
 }
 // the pane's rule (aspect_panes.h kRules), nullptr for content
+// (2026-12-06, the 90 fps investigation) remembered per pane while everything rule_for reads is the same: its name, its
+// place, size and scale, whether it is a leaf and a child of the root, and its first child (has_child's list). The
+// spike lines of the owner's logs had this hook's work (calculate_aspect_pane, vr_pane_action) in the 60-70 ms frames
+// as the HUD comes in after a load: every pane, every frame, looked up its own rule and each of its parents' again,
+// a scan of the rule table with name compares and child scans each. The rule returned is the one rule_for would
+// return for the same inputs: only the repeated lookups are saved. (Game thread and drawing threads: thread_local)
 const panes::PaneRule* rule_of(uint32_t pane) {
     uint32_t parent = ld32(pane + kPaneParent);
+    const uint32_t tx = ld32(pane + kPaneTrans), ty = ld32(pane + kPaneTrans + 4);
+    const uint32_t sw = ld32(pane + kPaneSize), sh = ld32(pane + kPaneSize + 4);
+    const uint32_t kx = ld32(pane + kPaneScale), ky = ld32(pane + kPaneScale + 4);
+    const uint32_t firstChild = ld32(pane + kPaneChildren);
+    const bool rootChild = parent && !ld32(parent + kPaneParent), leaf = is_leaf(pane);
+    uint64_t name8 = 0;
+    std::memcpy(&name8, mem::ptr(pane + kPaneName), 8);
+    struct Memo {
+        uint32_t tx, ty, sw, sh, kx, ky, firstChild;
+        uint64_t name8;
+        bool rootChild, leaf;
+        std::string name;
+        const panes::PaneRule* rule;
+    };
+    static thread_local std::unordered_map<uint32_t, Memo> memo;
+    auto it = memo.find(pane);
+    if (it != memo.end()) {
+        const Memo& m = it->second;
+        if (m.tx == tx && m.ty == ty && m.sw == sw && m.sh == sh && m.kx == kx && m.ky == ky &&
+            m.firstChild == firstChild && m.name8 == name8 && m.rootChild == rootChild && m.leaf == leaf &&
+            m.name == name_of(pane))
+            return m.rule;
+    }
     float w = (float)ldf32(pane + kPaneSize) * std::fabs((float)ldf32(pane + kPaneScale));
     float h = (float)ldf32(pane + kPaneSize + 4) * std::fabs((float)ldf32(pane + kPaneScale + 4));
-    return panes::rule_for(name_of(pane), parent && !ld32(parent + kPaneParent), is_leaf(pane),
+    const panes::PaneRule* r = panes::rule_for(name_of(pane), rootChild, leaf,
                            (float)ldf32(pane + kPaneTrans), (float)ldf32(pane + kPaneTrans + 4), w, h,
                            [pane](std::string_view child) { return has_child(pane, child); });
+    if (memo.size() > 8192) memo.clear();  // (layouts come and go: old panes' entries dropped now and then)
+    memo[pane] = Memo{tx, ty, sw, sh, kx, ky, firstChild, name8, rootChild, leaf, std::string(name_of(pane)), r};
+    return r;
 }
 // root children placed at the edges or at an actor: the draw hook tells panes the game parked off the
 // 16:9 screen from panes these offsets moved there
 bool moved_root_child(const panes::PaneRule* r) {
     return r && (r->rule == panes::Rule::Hud || r->rule == panes::Rule::Projected);
+}
+// HUD-only rules follow the constrained HUD aspect; full-screen fills, frames and world markers keep
+// the picture's own aspect.
+bool hud_rule(const panes::PaneRule* r) {
+    return r && (r->rule == panes::Rule::Hud || r->rule == panes::Rule::Anchored ||
+                 r->rule == panes::Rule::Slide);
 }
 
 bool has_world_anchor(uint32_t pane, int depth = 0) {
@@ -734,6 +904,8 @@ constexpr uint32_t kPaneAlpha = 0x45;  // nw::lyt::Pane::m_Alpha (+0x44 flags, +
 static bool calculate_baton_bar(Cpu* c, uint32_t pane);
 static bool calculate_wind_compass(Cpu* c, uint32_t pane, uint32_t parent);
 static bool calculate_vr_pane(Cpu* c, uint32_t pane, uint32_t parent);
+static bool calculate_auction(Cpu* c, uint32_t pane, uint32_t parent);
+static bool calculate_minigame_ui(Cpu* c, uint32_t pane, uint32_t parent);
 // what the VR view does with `pane` of the layout rooted at `root` (vr_ui.h): its area from it and its parents, and the
 // action for it now; `chainTop` gets the name of its parent that is the root's child (for the log)
 static vr::ui::Action vr_pane_action(uint32_t pane, uint32_t root, vr::ui::Area& area, std::string_view& chainTop);
@@ -744,8 +916,9 @@ static void calculate_aspect_pane(Cpu* c) {
     using namespace aspect;
     uint32_t pane = c->r[3];
     uint32_t parent = ld32(pane + kPaneParent);
-    float kx, ky;
+    float kx, ky, hkx, hky;
     factors(g_game, kx, ky);
+    hud_factors(g_game, hkx, hky);
     if (!parent) {  // a layout's root: decide for the whole tree
         uint32_t saveRoot = t_root;
         bool saveAnchor = t_anchor;
@@ -777,6 +950,8 @@ static void calculate_aspect_pane(Cpu* c) {
 #ifdef WWHD_VR
     if (calculate_baton_bar(c, pane)) return;
     if (calculate_wind_compass(c, pane, parent)) return;
+    if (calculate_auction(c, pane, parent)) return;
+    if (calculate_minigame_ui(c, pane, parent)) return;
     if (calculate_vr_pane(c, pane, parent)) return;
 #endif
     if (!t_anchor) {
@@ -796,10 +971,11 @@ static void calculate_aspect_pane(Cpu* c) {
 #endif
     if (rule) {
         float w = (float)ldf32(pane + kPaneSize) * std::fabs(sx), h = (float)ldf32(pane + kPaneSize + 4) * std::fabs(sy);
-        auto t = panes::apply(*rule, tx, ty, sx, sy, w, h, kx, ky);
+        const float rkx = hud_rule(rule) ? hkx : kx, rky = hud_rule(rule) ? hky : ky;
+        auto t = panes::apply(*rule, tx, ty, sx, sy, w, h, rkx, rky);
         nx = t.x; ny = t.y; nsx = t.sx; nsy = t.sy;
     }
-    bool moved = nx != tx || ny != ty, scaled = nsx != sx || nsy != sy;
+    bool moved = nx != tx || ny != ty, scaled = nsx != sx || nsy != sy, offset_changed = false;
     // debug: WWHD_ASPECT_LOG=1 logs each moved or stretched pane once per layout root and name
     static const bool log_panes = getenv("WWHD_ASPECT_LOG") != nullptr;
     if (log_panes && (moved || scaled)) {
@@ -823,8 +999,8 @@ static void calculate_aspect_pane(Cpu* c) {
         scaled = nsx != sx || nsy != sy;
     }
 #endif
-    if (parent == t_root || rule) set_offset(pane, nx - tx, ny - ty);
-    if (moved || scaled) st8(pane + kPaneFlags, ld8(pane + kPaneFlags) | kPaneMtxDirty);  // recompute with the offsets
+    if (parent == t_root || rule) offset_changed = set_offset(pane, nx - tx, ny - ty);
+    if (moved || scaled || offset_changed) st8(pane + kPaneFlags, ld8(pane + kPaneFlags) | kPaneMtxDirty);  // recompute with the offsets
     if (moved) { stf32(pane + kPaneTrans, nx); stf32(pane + kPaneTrans + 4, ny); }
     if (scaled) { stf32(pane + kPaneScale, nsx); stf32(pane + kPaneScale + 4, nsy); }
     f_028766CC_orig(c);
@@ -833,6 +1009,14 @@ static void calculate_aspect_pane(Cpu* c) {
 }
 
 #ifdef WWHD_VR
+// the mini-game the game runs (dComIfG_play_c::mMiniGameType, gameInfo + 0x5CEA; mods/play_context.h): 0 none, set by
+// the games themselves (vr_ui.h minigame_display_shown)
+static uint8_t minigame_type() { return ld8(GD(0x1046F0B0) + GI(0x5CEA)); }
+// the boat race's result layout (BoatRaceResult_00: its rupees N_GetRupy_00 and Perfect N_Perfect_00 beside its time)
+static bool is_boat_race_result(uint32_t root) {
+    return root && aspect::has_child(root, "N_GetRupy_00") && aspect::has_child(root, "N_Perfect_00") &&
+           aspect::has_child(root, "N_Time_00");
+}
 // a pane of a TV layout as the VR view has it (vr_ui.h): calculated transparent (true: done here), or kept at its 16:9
 // place (t_native_pane, for calculate_aspect_pane), or as the game calculates it
 static vr::ui::Action vr_pane_action(uint32_t pane, uint32_t root, vr::ui::Area& area, std::string_view& chainTop) {
@@ -855,6 +1039,10 @@ static vr::ui::Action vr_pane_action(uint32_t pane, uint32_t root, vr::ui::Area&
     // the main HUD's green timer (L_Time_00, "0:00"): gameplay HUD as the other timers are (N_Time_00, the swim timer),
     // hidden in first person; it has no aspect rule of its own, so it was shown (reported in the headset at load-in)
     if (area == vr::ui::Area::Other && chainTop == "L_Time_00") area = vr::ui::Area::Hud;
+    // (2026-12-09, the owner: the mini-games' displays seen in first person, and only during them) the mini-games'
+    // displays the wrist HUD has nothing of: shown while the game runs one of them, hidden as before everywhere else
+    if (vr::ui::minigame_display_shown(chainTop, minigame_type(), top && is_boat_race_result(root)))
+        area = vr::ui::Area::Other;
     const bool anchorItself = n > 0 && chain[0].parentIsRoot && chain[0].name == "N_Position_00";
     return vr::ui::action(area, anchorItself, vr::ui::state());
 }
@@ -901,6 +1089,110 @@ static bool calculate_wind_compass(Cpu* c, uint32_t pane, uint32_t parent) {
     const float k = kWindCompassSize / std::max(0.1f, vr::layout_scale());
     const float sx = (float)ldf32(pane + kPaneScale), sy = (float)ldf32(pane + kPaneScale + 4);
     const float nx = (tx - kCentreX) * k, ny = (ty - kCentreY) * k;
+    set_offset(pane, nx - tx, ny - ty);
+    st8(pane + kPaneFlags, ld8(pane + kPaneFlags) | kPaneMtxDirty);
+    stf32(pane + kPaneTrans, nx);
+    stf32(pane + kPaneTrans + 4, ny);
+    stf32(pane + kPaneScale, sx * k);
+    stf32(pane + kPaneScale + 4, sy * k);
+    f_028766CC_orig(c);
+    stf32(pane + kPaneTrans, tx);
+    stf32(pane + kPaneTrans + 4, ty);
+    stf32(pane + kPaneScale, sx);
+    stf32(pane + kPaneScale + 4, sy);
+    return true;
+}
+
+// VR first person: the Auction's bid round (Auction_00) in the middle of the view. Its A meter (N_Meter_00, at -7,-280:
+// the bottom edge) and its bid box (N_AuctionRupy_00, which slides to the top-left corner while bidding) sat at the
+// TV picture's edges, outside what the lenses show; the meter, hidden as HUD before, was never seen and no bid could
+// be made (a player's log, 2026-12-06; asked for: "make sure its in view in the center so you can see it in 1st
+// person"). Both are moved, at kAuctionSize of their TV size whatever the layouts are drawn at: the meter just below
+// the view's centre, the bid box just above it. The game's own fades and animations still run (only the place and
+// size are set for the calculation, then given back)
+static bool calculate_auction(Cpu* c, uint32_t pane, uint32_t parent) {
+    using namespace aspect;
+    constexpr float kAuctionSize = 0.6f, kMeterY = -70.0f, kBoxY = 80.0f;
+    if (!t_root || !vr::active() || !root_on_tv(t_root) || !vr::ui::state().firstPerson) return false;
+    if (ld32(parent + kPaneParent) != t_root || name_of(parent) != "N_All_00") return false;
+    const std::string_view name = name_of(pane);
+    const bool meter = name == "N_Meter_00", box = name == "N_AuctionRupy_00";
+    if (!meter && !box) return false;
+    if (!has_child(parent, "N_Meter_00") || !has_child(parent, "N_AuctionRupy_00")) return false;  // (Auction_00's)
+    const float ls = std::max(0.1f, vr::layout_scale());
+    const float k = kAuctionSize / ls;
+    const float tx = (float)ldf32(pane + kPaneTrans), ty = (float)ldf32(pane + kPaneTrans + 4);
+    const float sx = (float)ldf32(pane + kPaneScale), sy = (float)ldf32(pane + kPaneScale + 4);
+    const float nx = 0.0f, ny = (meter ? kMeterY : kBoxY) / ls;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("[vr] auction: its meter and bid box drawn in the middle of the view (first person; %.2f of their TV size)",
+            double(kAuctionSize));
+    }
+    set_offset(pane, nx - tx, ny - ty);
+    st8(pane + kPaneFlags, ld8(pane + kPaneFlags) | kPaneMtxDirty);
+    stf32(pane + kPaneTrans, nx);
+    stf32(pane + kPaneTrans + 4, ny);
+    stf32(pane + kPaneScale, sx * k);
+    stf32(pane + kPaneScale + 4, sy * k);
+    f_028766CC_orig(c);
+    stf32(pane + kPaneTrans, tx);
+    stf32(pane + kPaneTrans + 4, ty);
+    stf32(pane + kPaneScale, sx);
+    stf32(pane + kPaneScale + 4, sy);
+    return true;
+}
+
+// VR: the mini-games' displays brought into view (2026-12-09, the owner: "make sure the UI would be visible", and only
+// during the mini-games). At the TV picture's edges they were outside what the lenses show, as the Auction's meter was
+// (the edge HUD at 0.5 of the way out was still out of view: vr.hudInset). Each is drawn as the edge HUD is, at
+// vr.hudInset of the way from the view's centre and vr.hudSize of its size, whatever the layouts are drawn at:
+// - Sploosh Kaboom (BattleshipGame_00's N_All_00, with N_Score_00 and N_Squid_00): the shots left, squids, score;
+// - the cannon game (CannonGame_00's N_All_00, with N_Battleship_00 and N_Battery_00): the cannonballs left, the
+//   targets, the cannon's angle;
+// - the boat race's result (BoatRaceResult_00): its rupees, time and Perfect;
+// - the main HUD's green timer (L_Time_00: its clock at 0,-300 in the part) and hit counter (L_RupySwordCounter_00),
+//   only while the game runs a mini-game (minigame_type), as they are shown (vr_ui.h minigame_display_shown).
+// Those layouts are the mini-games' own (no other layout has those panes), which the game shows only in them. The
+// game's own fades and animations still run (only the place and size are set for the calculation, then given back)
+static bool calculate_minigame_ui(Cpu* c, uint32_t pane, uint32_t parent) {
+    using namespace aspect;
+    if (!t_root || !vr::active() || !root_on_tv(t_root) || !parent) return false;
+    const std::string_view name = name_of(pane);
+    float cx = 0, cy = 0;  // the display's own centre in the pane's frame (the green timer's clock is below its origin)
+    const char* what = nullptr;
+    if (parent == t_root) {
+        if (name == "L_Time_00" || name == "L_RupySwordCounter_00") {
+            if (minigame_type() == 0) return false;
+            what = name == "L_Time_00" ? "the green timer" : "the hit counter";
+            if (name == "L_Time_00") cy = -300;
+        } else if (is_boat_race_result(t_root)) {
+            what = "the boat race's result";
+        } else {
+            return false;
+        }
+    } else if (ld32(parent + kPaneParent) == t_root && name_of(parent) == "N_All_00") {
+        if (has_child(parent, "N_Score_00") && has_child(parent, "N_Squid_00")) what = "Sploosh Kaboom's display";
+        else if (has_child(parent, "N_Battleship_00") && has_child(parent, "N_Battery_00")) what = "the cannon game's display";
+        else return false;
+    } else {
+        return false;
+    }
+    float inset = 1, size = 1;
+    vr::game::hud_inset_size(inset, size);
+    const float ls = std::max(0.1f, vr::layout_scale());
+    const float tx = (float)ldf32(pane + kPaneTrans), ty = (float)ldf32(pane + kPaneTrans + 4);
+    const float sx = (float)ldf32(pane + kPaneScale), sy = (float)ldf32(pane + kPaneScale + 4);
+    const float k = size / ls;
+    // its centre (the pane's place plus its own centre) drawn at `inset` of the way out, its size at `size`
+    const float nx = (tx + cx * sx) * inset / ls - cx * sx * k, ny = (ty + cy * sy) * inset / ls - cy * sy * k;
+    static std::string logged;
+    if (logged.find(what) == std::string::npos) {
+        logged += what;
+        LOG("[vr] mini-game: %s drawn in view (%.0f%% of the way to the edges, %.0f%% of its size; mini-game %u)", what,
+            double(inset * 100.0f), double(size * 100.0f), unsigned(minigame_type()));
+    }
     set_offset(pane, nx - tx, ny - ty);
     st8(pane + kPaneFlags, ld8(pane + kPaneFlags) | kPaneMtxDirty);
     stf32(pane + kPaneTrans, nx);
@@ -1034,6 +1326,80 @@ extern "C" void hook_02877100(Cpu* c) {
 #ifdef WWHD_VR
     if (vr::active() && name_of(pane) == "P_WindDirectionBase_00" && (ld8(pane + kPaneFlags) & 1))
         g_wind_compass_drawn.store(game_frame() + 1, std::memory_order_relaxed);
+    // (2026-12-09, the handheld GamePad's chart copy: sea_chart_panel) the sea map menu's chart icon and chart picture
+    // (MenuMap_00's L_BtnMapIcon_01 / L_TreMap_00, names no other layout has), as drawn: the pane's global matrix
+    // (+0x48, rows of 4: x scale/skew, translation at +12; y at +16.., translation at +28) and size (+0x3C), in the
+    // layout's 1280x720 centred, y-up units, here as the GamePad picture's 0..1 from its top left. Both are centred on
+    // their place (origin 0 in MenuMap_00.bflyt). Read only
+    if (vr::active() && (ld8(pane + kPaneFlags) & 1)) {
+        const std::string_view n = name_of(pane);
+        const bool icon = n == "L_BtnMapIcon_01", pic = !icon && n == "L_TreMap_00";
+        const bool arrowL = !icon && !pic && n == "L_TreMapArrowL_00", arrowR = !icon && !pic && !arrowL && n == "L_TreMapArrowR_00";
+        if (arrowL || arrowR) {  // (the paging arrows: their place, as the icon's below)
+            const float m00 = ldf32(pane + kPaneGlobal), m01 = ldf32(pane + kPaneGlobal + 4);
+            const float m10 = ldf32(pane + kPaneGlobal + 16), m11 = ldf32(pane + kPaneGlobal + 20);
+            const float x = ldf32(pane + kPaneGlobal + 12), y = ldf32(pane + kPaneGlobal + 28);
+            const float w = ldf32(pane + kPaneSize) * std::hypot(m00, m10), h = ldf32(pane + kPaneSize + 4) * std::hypot(m01, m11);
+            if (std::isfinite(x) && std::isfinite(y) && w > 1.0f && h > 1.0f && w < 4000.0f && h < 4000.0f) {
+                const float r[4] = {0.5f + (x - w * 0.5f) / 1280.0f, 0.5f - (y + h * 0.5f) / 720.0f,
+                                    0.5f + (x + w * 0.5f) / 1280.0f, 0.5f - (y - h * 0.5f) / 720.0f};
+                std::lock_guard<std::mutex> lk(g_chart_mu);
+                std::memcpy(arrowL ? g_chart_panel.arrowL : g_chart_panel.arrowR, r, sizeof r);
+                (arrowL ? g_chart_arrowL_drawn : g_chart_arrowR_drawn) = game_frame() + 1;
+            }
+        }
+        if (icon || pic) {
+            const float m00 = ldf32(pane + kPaneGlobal), m01 = ldf32(pane + kPaneGlobal + 4);
+            const float m10 = ldf32(pane + kPaneGlobal + 16), m11 = ldf32(pane + kPaneGlobal + 20);
+            const float x = ldf32(pane + kPaneGlobal + 12), y = ldf32(pane + kPaneGlobal + 28);
+            const float w = ldf32(pane + kPaneSize) * std::hypot(m00, m10), h = ldf32(pane + kPaneSize + 4) * std::hypot(m01, m11);
+            if (std::isfinite(x) && std::isfinite(y) && w > 1.0f && h > 1.0f && w < 4000.0f && h < 4000.0f) {
+                const float r[4] = {0.5f + (x - w * 0.5f) / 1280.0f, 0.5f - (y + h * 0.5f) / 720.0f,
+                                    0.5f + (x + w * 0.5f) / 1280.0f, 0.5f - (y - h * 0.5f) / 720.0f};
+                char stage[8];
+                read_stage(stage);
+                std::lock_guard<std::mutex> lk(g_chart_mu);
+                std::memcpy(icon ? g_chart_panel.icon : g_chart_panel.chart, r, sizeof r);
+                (icon ? g_chart_icon_drawn : g_chart_pic_drawn) = game_frame() + 1;
+                std::memcpy(g_chart_stage, stage, 8);
+                static float logged[2][4] = {{-9, -9, -9, -9}, {-9, -9, -9, -9}};
+                float* l = logged[icon ? 0 : 1];
+                if (std::fabs(l[0] - r[0]) + std::fabs(l[1] - r[1]) + std::fabs(l[2] - r[2]) + std::fabs(l[3] - r[3]) > 0.02f) {
+                    std::memcpy(l, r, sizeof r);
+                    LOG("[vr] sea map's chart %s drawn at %.0f,%.0f to %.0f,%.0f of the GamePad screen (854x480)",
+                        icon ? "icon" : "picture", r[0] * 854, r[1] * 480, r[2] * 854, r[3] * 480);
+                }
+            }
+        }
+        // (chart_live) the selected chart's parts (TreMap_00's panes inside L_TreMap_00, not the sliding L_TreMapL_00 /
+        // L_TreMapR_00): the paper's global place and scale, the treasure mark's global place, and the own alphas (+0x45)
+        // of the mark, the first drawing layer and the layers' parent
+        const bool base = n == "P_TreMapBase_00", mark = !base && n == "P_TreasureMark_00";
+        const bool layer = !base && !mark && n == "P_DummyTreMap_00", pos = !base && !mark && !layer && n == "N_StandardPos_00";
+        if (base || mark || layer || pos) {
+            bool inCentre = false;
+            uint32_t up = ld32(pane + kPaneParent);
+            for (int i = 0; i < 10 && up >= mem::kMem2Start && up < mem::kMem2End; ++i, up = ld32(up + kPaneParent))
+                if (name_of(up) == "L_TreMap_00") { inCentre = true; break; }
+            if (inCentre) {
+                const uint64_t f = game_frame() + 1;
+                std::lock_guard<std::mutex> lk(g_chart_mu);
+                ChartParts& cp = g_chart_parts;
+                if (base) {
+                    cp.baseX = ldf32(pane + kPaneGlobal + 12), cp.baseY = ldf32(pane + kPaneGlobal + 28);
+                    cp.baseScale = std::hypot(ldf32(pane + kPaneGlobal), ldf32(pane + kPaneGlobal + 16));
+                    cp.baseFrame = f;
+                } else if (mark) {
+                    cp.markX = ldf32(pane + kPaneGlobal + 12), cp.markY = ldf32(pane + kPaneGlobal + 28);
+                    cp.markAlpha = ld8(pane + 0x45), cp.markFrame = f;
+                } else if (layer) {
+                    cp.layerAlpha = ld8(pane + 0x45);
+                } else {
+                    cp.posAlpha = ld8(pane + 0x45);
+                }
+            }
+        }
+    }
 #endif
     {
         // the game's HUD parts the port hides: a faded-out heart / rupee / magic display, the button cluster
@@ -1046,8 +1412,9 @@ extern "C" void hook_02877100(Cpu* c) {
             if (root != pane && root_on_tv(root)) return;
         }
     }
-    // 60 fps (generated, framegen.h): the first layout on the TV picture ends its scene (only while on)
-    if (framegen::requested() && !ld32(pane + kPaneParent)) gx2::emit(gx2::OP_FRAMEGEN_LAYOUT, {});
+    // 60 fps (generated, framegen.h), FXAA before the HUD: the first layout on the TV picture ends its
+    // scene (only while one of them is on; hud_layout.h)
+    if (!ld32(pane + kPaneParent) && hud_layout::marked()) gx2::emit(gx2::OP_HUD_LAYOUT, {});
     if (original()) { plain ? f_02877100_orig(c) : button_glyphs::draw_pane(c, f_02877100_orig); return; }
     uint32_t parent = ld32(pane + kPaneParent);
 #ifdef WWHD_VR
@@ -1383,3 +1750,37 @@ void aspect::ss_load_particles(ss::Reader r) {
         particle_bindings.emplace(emitter,ParticleBinding{key,read_particle_source(r)});
     }
 }
+
+namespace aspect {
+// (aspect.h) the game's UI scene changed: the layouts drawn in the next 120 game frames are logged (set_root_tv)
+void note_ui_scene_change(uint32_t descriptor) {
+    g_uiSceneDescriptor.store(descriptor, std::memory_order_relaxed);
+    g_uiSceneFrame.store(game_frame(), std::memory_order_relaxed);
+    g_uiSceneSeq.fetch_add(1, std::memory_order_release);
+}
+}  // namespace aspect
+
+// (2026-12-09) the chart panel and the selected chart for VR's handheld GamePad (aspect.h; recorded in hook_02877100)
+namespace aspect {
+bool sea_chart_panel(ChartPanel& out, const char** why) {
+    char stage[8];
+    read_stage(stage);
+    std::lock_guard<std::mutex> lk(g_chart_mu);
+    out = g_chart_panel;
+    out.arrows = g_chart_arrowL_drawn && g_chart_arrowR_drawn;
+    const char* no = !g_chart_icon_drawn ? "the chart icon not drawn yet" : !g_chart_pic_drawn ? "the chart picture not drawn yet"
+                     : std::memcmp(stage, g_chart_stage, 8) != 0 ? "the stage changed since the panel was drawn" : nullptr;
+    if (why) *why = no;
+    return !no;
+}
+bool chart_live(ChartLive& out) {
+    std::lock_guard<std::mutex> lk(g_chart_mu);
+    const ChartParts& p = g_chart_parts;
+    if (!p.baseFrame || !(p.baseScale > 0)) return false;
+    out.markX = (p.markX - p.baseX) / p.baseScale;
+    out.markY = (p.markY - p.baseY) / p.baseScale;
+    out.mark = p.markFrame == p.baseFrame && p.markAlpha > 0 && p.posAlpha > 0;
+    out.layers = float(p.layerAlpha) / 160.0f * float(p.posAlpha) / 255.0f;  // (160: the layers' alpha in TreMap_00.bflyt)
+    return true;
+}
+}  // namespace aspect

@@ -2,3 +2,4 @@
 0281B4EC  # JAudio DSP: 8-tap filter over 80 samples (hooks_audio.cpp filter8)
 0281B970  # JAudio DSP: mix with a volume ramp over 80 samples (hooks_audio.cpp mix_ramp)
 @027596D4  # the job manager waits for its worker (f_02759564): yields its core while it spins (hooks_jobwait.cpp)
+@027F99E0  # the game thread waits for update_ubo (finishFrame 027F9994), its lock just released: yields its core on a Quest (hooks_jobwait.cpp)

@@ -28,6 +28,9 @@
 #include <vector>
 
 void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// (gfx/vulkan/loader.cpp, weak: absent where the Vulkan loader is not linked in) the pipeline and shader-module
+// creations running at `at` (steady clock, ns) or ended in the `window` ns before it
+__attribute__((weak)) std::string vk_creates_near(uint64_t at, uint64_t window);
 
 namespace fast_cores {
 // The cores with the highest maximum clock (a Snapdragon 8 Elite has two at 4.47 GHz next to six at 3.53 GHz). At
@@ -241,6 +244,47 @@ inline void watch_loop() {
         log_all_threads();
     }
 }
+// (2026-12-08, Quest 3S players' logs: the GPU driver's shader-compiler threads, libllvm-qgl.so, spinning at about 80 %
+// of a core each all session on the three cores the game may use; in all three logs born right after our "Vulkan
+// twins" thread started, named "GX2 render" as the thread that started them) every thread born in the process, within
+// 100 ms of its birth: its id, the name it has then (a thread not ours carries its starter's name until it names
+// itself) and the pipeline and shader-module creations running or just ended then (vk_creates_near). The sampler's
+// "[perf] thread N: ... the GPU driver's shader compiler" line names the compiler's ids. The first 400 births; a
+// directory read every 100 ms (about 90 entries)
+inline void birth_loop() {
+    pthread_setname_np(pthread_self(), "thread births");
+    std::unordered_map<long, bool> seen;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool first = true;
+    int logged = 0;
+    for (;;) {
+        if (DIR* d = opendir("/proc/self/task")) {
+            while (dirent* e = readdir(d)) {
+                if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                const long tid = std::atol(e->d_name);
+                if (!seen.emplace(tid, true).second || first) continue;
+                if (logged >= 400) continue;
+                ++logged;
+                char path[96];
+                std::snprintf(path, sizeof path, "/proc/self/task/%ld/comm", tid);
+                const std::string name = read_line(path);
+                const auto now = std::chrono::steady_clock::now();
+                const uint64_t at = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+                const std::string creates = vk_creates_near ? vk_creates_near(at, 150000000ull) : std::string("(not tracked)");
+                log_msg("[thread] born %ld (named \"%s\" then) %.2f s after the watch began; creations running or ended in "
+                        "the 150 ms before: %s", tid, name.c_str(), std::chrono::duration<double>(now - t0).count(),
+                        creates.c_str());
+            }
+            closedir(d);
+        }
+        if (first) {
+            first = false;
+            log_msg("[thread] birth watch on: %zu threads already running (each new one logged with the pipeline "
+                    "creations around its birth; the first 400)", seen.size());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
 inline void watch_current_thread() {
     std::lock_guard<std::mutex> lock(g_watchMu);
     Watched w{long(syscall(SYS_gettid))};
@@ -248,7 +292,12 @@ inline void watch_current_thread() {
         if (o.tid == w.tid) return;  // (placed again: watched once)
     read_schedstat(w.tid, w.run, w.wait);
     g_watched.push_back(w);
-    static const bool started = [] { std::thread(watch_loop).detach(); return true; }();
+    static const bool started = [] {
+        std::thread(watch_loop).detach();
+        static const bool births = [] { const char* e = std::getenv("WWHD_THREAD_BIRTHS"); return !(e && *e == '0'); }();
+        if (births) std::thread(birth_loop).detach();  // (WWHD_THREAD_BIRTHS=0: off)
+        return true;
+    }();
     (void)started;
 }
 

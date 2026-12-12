@@ -27,6 +27,7 @@
 #include "../mods/compiler_notice.h"
 #include "../mods/manager.h"
 #include "../mods/packages.h"
+#include "../mods/play_context.h"
 #include "../mods/picked_source.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -130,6 +131,8 @@ struct State {
     std::vector<std::string> notices;
     std::string toast;           // shown over the game when the menu is closed
     double toast_until = 0;
+    bool toast_centre = false;   // larger, in the middle of the screen (mods::packages::Toast::centre)
+    int toast_album = 0;         // Toast::album: 1 posted, 2 the album seen open since; it goes when the album closes
     std::mutex picker_mutex;
     std::string picked_package;  // More > Install from a file
     std::string source_error;
@@ -175,8 +178,9 @@ inline bool selectable(const char* label, bool selected = false, ImGuiSelectable
 }
 // A collapsed section (tests can open them all: Host::expand_all)
 inline bool g_expand_all = false;
+inline std::string g_open_section;  // tests (WWHD_TEST_MODS_VIEW=more:<label>): this section drawn open
 inline bool section(const char* label) {
-    if (g_expand_all) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    if (g_expand_all || g_open_section == label) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
     const bool open = ImGui::CollapsingHeader(label);
     state().rects[label] = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
     return open;
@@ -422,10 +426,12 @@ inline bool source_ready(const Review& r) {
 }
 
 // ---------------------------------------------------------------- the flow (runs every frame, menu open or not)
-inline void notify(const std::string& text) {
+inline void notify(const std::string& text, bool centre = false, bool album = false) {
     auto& s = state();
     s.toast = text;
-    s.toast_until = ImGui::GetTime() + 6;
+    s.toast_centre = centre;
+    s.toast_album = album ? 1 : 0;
+    s.toast_until = ImGui::GetTime() + (centre ? 8 : 6);
 }
 inline std::string plain_failure(StepKind k) {
     switch (k) {
@@ -468,6 +474,7 @@ inline void start_download(const Host& h) {
                                                   observed);
             mods::catalogue::require(mods::packages::install(package.path().string(), error, &id), error);
             mods::packages::mark_experimental(id, entry.experimental);
+            mods::packages::mark_from_catalogue(id);
             fprintf(stderr, "[catalogue] installed %s\n", id.c_str());
         } catch (const std::exception& e) {
             error = e.what();
@@ -624,11 +631,18 @@ inline void tick(const Host& h, bool menu_open) {
     auto& j = s.job;
     auto& f = j.flow;
     const double now = ImGui::GetTime();
-    for (const auto& t : mods::packages::take_toasts()) notify(t);
+    for (const auto& t : mods::packages::take_toasts()) notify(t.text, t.centre, t.album);
+    if (s.toast_album && now < s.toast_until) {  // an album notice: gone with the album (once it was seen open)
+        const bool open = mods::playctx::album(mods::play_context());
+        if (open) s.toast_album = 2;
+        else if (s.toast_album == 2) s.toast_until = 0, s.toast_album = 0;
+    }
     if (startup_notice_pending() && !menu_open) {
         auto& n = startup_notice();
         n.shown = true;
         s.toast = n.text;
+        s.toast_centre = false;
+        s.toast_album = 0;
         s.toast_until = now + 12;  // a long line: read twice
     }
     adopt_resumed_run(now);
@@ -1042,12 +1056,14 @@ inline std::string unavailable_reason(const Host& h, const mods::catalogue::Entr
 inline bool on_controls_tab(std::string_view id) {
     return id == "mouse-camera" || id == "direct-camera" || id == "first-person";
 }
+// built-in switches drawn in a section of More instead of the built-in list
+inline bool in_more_section(std::string_view id) { return id == "classic-wind-waker"; }
 
 inline void builtin_list(Host& h) {
     muted(kAreaCaptions[kBuiltin]);
     if (!begin_list("builtin")) return;
     for (const auto& e : mods::manager::entries()) {
-        if (on_controls_tab(e.id)) continue;
+        if (on_controls_tab(e.id) || in_more_section(e.id)) continue;
         // the story system needs the Story Notebook package, which only the mod list provides
         if (e.id == "story-system" && !h.mod_downloads && !find_view(mods::packages::list(), mods::required::kStoryNotebook))
             continue;
@@ -1098,7 +1114,7 @@ inline void community_list(Host& h) {
         }
         for (const auto& v : list) {
             const auto* e = catalogue_entry(snap, v.id);
-            bool update = e && newer(e->version, v.version);
+            bool update = e && newer(e->version, v.version) && unavailable_reason(h, *e).empty();
             Row r = row(facts(v, update));
             auto view = v;
             std::string note;
@@ -1107,6 +1123,7 @@ inline void community_list(Host& h) {
                 r.switch_reason = "Part of the story system: turn off the story system (Built-in) to turn it off.";
                 note = "Part of the story system";
             }
+            if (v.trust_rebuilds) note = "Trust rebuilds is on";
             if (v.kind == "player-model") player_model_row(v, r, note);  // (chosen per save file on its page)
             const Host* host = &h;
             row_line(v.id, v.name, r, note, v.experimental, false, [view, host](bool on) { switch_package(view, on, host); });
@@ -1368,7 +1385,7 @@ inline void package_page(Host& h, const mods::packages::View& v) {
     auto& s = state();
     auto snap = s.loader.snapshot();
     const auto* entry = catalogue_entry(snap, v.id);
-    bool update = entry && newer(entry->version, v.version);
+    bool update = entry && newer(entry->version, v.version) && unavailable_reason(h, *entry).empty();
     PageFacts pf;
     pf.enabled = v.enabled;
     pf.active = v.active;
@@ -1440,6 +1457,14 @@ inline void package_page(Host& h, const mods::packages::View& v) {
         if (v.kind == "native" || v.kind == "guest" || !v.setup_tools.empty())
             muted(v.native_confirmed ? "Contains code that runs on your computer. You allowed this version."
                                      : "Contains code that runs on your computer. Switching it on asks you first.");
+        if (v.trust_rebuilds || v.can_trust_rebuilds) {  // developer mode for this mod (mods/packages.h)
+            bool trust = v.trust_rebuilds;
+            std::string error;  // (only offered when allowed)
+            if (ImGui::Checkbox("Trust rebuilds (developer mode)##trust_rebuilds", &trust) &&
+                !mods::packages::trust_rebuilds(v.id, trust, error))
+                fprintf(stderr, "[mods] %s\n", error.c_str());
+            muted("When you rebuild this mod, it loads without asking you again. Turn this off when you are not working on it.");
+        }
         if (entry) for (const auto& l : entry->licences) muted("Licence: " + l);
         for (const auto& d : v.dependencies) muted("Needs " + d);
         for (const auto& c : v.conflicts) muted("Can't be used with " + c);
@@ -1629,6 +1654,9 @@ inline void more(Host& h) {
         if (ImGui::Checkbox("Use code mods##code_mods_switch", &code)) mods::code::request(code);
         muted((std::string("Code mods need the game code rebuilt with mod support (") + mods::code::rebuild_duration() +
                ") and a restart. Installing a code mod turns this on by itself.").c_str());
+        // e.g. the decomp version built before code-mod support was switched on (mods::code::startup)
+        if (const auto code_status = mods::code::status(); !code_status.building && !code_status.error.empty())
+            muted(code_status.error.c_str());
         ImGui::Unindent();
     }
     if (section("Save backups")) {
@@ -1665,6 +1693,17 @@ inline void more(Host& h) {
         if (snap.failed && !snap.error.empty()) muted("Last check: " + snap.error);
         ImGui::Unindent();
     }
+    if (section("Speedrun")) {
+        ImGui::Indent();
+        // a built-in mod (mods/manager.cpp: saved, in profiles, off with "Switch all mods off"), shown only here
+        if (const auto* e = mods::manager::find("classic-wind-waker")) {
+            bool on = e->enabled();
+            if (ImGui::Checkbox(e->name, &on)) hostui::post([on] { mods::manager::set_enabled("classic-wind-waker", on); });
+            muted(e->description);
+            if (const char* o = getenv(e->startup_env)) muted(std::string(e->startup_env) + "=" + o + " overrides the saved choice at startup.");
+        }
+        ImGui::Unindent();
+    }
     if (h.cheats && section("Cheats")) {
         ImGui::Indent();
         h.cheats();
@@ -1694,10 +1733,11 @@ inline void apply_test_view(Host& h) {
     static bool done = false;
     if (done || !h.test) return;
     done = true;
-    const char* v = getenv("WWHD_TEST_MODS_VIEW");  // mods | more | page:<id>
+    const char* v = getenv("WWHD_TEST_MODS_VIEW");  // mods | more | more:<section> | page:<id>
     if (!v) return;
     std::string view = v;
     if (view == "more") go_area(kMore);
+    else if (view.starts_with("more:")) { go_area(kMore); g_open_section = view.substr(5); }
     else if (view == "community") go_area(kCommunity);
     else if (view.starts_with("page:")) {
         bool builtin = mods::manager::find(view.substr(5)) != nullptr;
@@ -1824,16 +1864,20 @@ inline void background(const Host& h) {
     else return;
     (void)h;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_Always);
+    const bool centre = f.phase != Phase::Working && s.toast_centre;
+    if (centre) ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.42f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    else ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.85f);
     ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(std::max(200.0f, ds.x - 32), FLT_MAX));
     if (ImGui::Begin("##mods_background", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoInputs)) {
+        if (centre) ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.6f);
         ImGui::PushTextWrapPos(std::min(ds.x - 48, ImGui::GetFontSize() * 26));
         ImGui::TextUnformatted(line.c_str());
         if (f.phase == Phase::Working) ImGui::ProgressBar(float(f.overall()), ImVec2(ImGui::GetFontSize() * 12, 4), "");
         ImGui::PopTextWrapPos();
+        if (centre) ImGui::PopFont();
     }
     ImGui::End();
 }

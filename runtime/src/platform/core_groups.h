@@ -14,6 +14,9 @@
 // nothing else of ours, sharing a core), and the other busy threads (the atlas's thread, the record worker, the
 // end-frame thread, the game's threads) on the other groups. Which thread draws what is unchanged: the pictures are.
 #pragma once
+#ifdef __ANDROID__
+#include "core_choice.h"
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +42,7 @@
 void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 namespace core_groups {
-enum class Role { Scene, Other };
+enum class Role { Scene, Other, Game, Worker };
 
 inline bool enabled() {
     static const bool on = [] {
@@ -51,6 +54,8 @@ inline bool enabled() {
 
 struct Layout {
     uint64_t scene = 0, other = 0, group = 0;
+    uint64_t game = 0;  // the game's main thread's own core (its logical processors), out of `other`
+    uint64_t workers = 0;  // the rest of its L3 group: the game's job workers, which run while it waits for them
     bool ok = false;
 };
 // (both systems) the layout from the L3 groups' and the cores' processor masks (the first 64 logical processors) and
@@ -68,6 +73,36 @@ inline Layout make_layout(const std::vector<uint64_t>& l3, const std::vector<uin
     int n = 0;
     for (uint64_t m = l.scene; m; m &= m - 1) ++n;
     l.ok = n >= 3 && l.other;
+    // (2026-12-06, the 90 fps investigation) the game's main thread on a core of its own. Its logic step takes 8 to 11 ms
+    // of a 90 Hz frame's 11.1 on its one thread, and it shared the other groups' cores with every other busy thread of
+    // ours (the atlas's, the record worker, update_ubo waking 8,000 times a second, the game's workers): moved across
+    // nine cores and its core taken up to 151 times in a frame (the slow-pass lines). The first core of the
+    // highest other group (not the first group, which takes most of the system's interrupts), both its logical
+    // processors, none of our other threads there; only if the other groups keep at least four logical processors
+    if (l.ok) {
+        uint64_t best = 0;
+        for (uint64_t m : l3)
+            if (m != l.group && !(m & 1) && (m & process) > best) best = m & process;
+        for (uint64_t c : cores) {
+            if (!best || (c & best) != c) continue;
+            // and none of our other threads in its whole L3 group either (2026-12-06, measured on the owner's Ryzen 9
+            // 3900X with a memory-bound 7 ms burst on the game's core: alone 7.1 ms; two busy cores of the same L3
+            // group 13.5 ms, twice as long; of another group 6.5; its own core's sibling 8.6). The logs' slow logic
+            // frames were the game's whole profile about twice as slow, and our record, worker and other threads ran
+            // on that group's other cores. Only if the remaining groups keep at least four logical processors; else
+            // just the core, as before
+            int leftGroup = 0, left = 0;
+            for (uint64_t m = l.other & ~best; m; m &= m - 1) ++leftGroup;
+            for (uint64_t m = l.other & ~c; m; m &= m - 1) ++left;
+            // (the rest of that group: the game's job workers, WorkerMgr/Worker1 and 2. They run while the game thread
+            // waits for their jobs (f_02759564), so they do not contend with it there, find the data it handed over in
+            // the L3 they share, and always have an idle core when a job comes: the longest stalls of the 22:31 log were
+            // that wait)
+            if (leftGroup >= 4) l.game = c, l.workers = best & ~c, l.other &= ~best;
+            else if (left >= 4) l.game = c, l.other &= ~c;
+            break;
+        }
+    }
     return l;
 }
 // a sysfs CPU list ("0-2,12-14") as a mask of the first 64 logical processors
@@ -166,9 +201,11 @@ inline const Layout& layout() {
         const Layout l = system_layout();
         if (l.group)
             log_msg("[threads] core groups: the render thread and the scene's drawing threads on %016llX (one logical "
-                    "processor a core of %016llX), the other busy threads on %016llX%s",
-                    (unsigned long long)l.scene, (unsigned long long)l.group, (unsigned long long)l.other,
-                    l.ok ? "" : " (not placed: under three cores there)");
+                    "processor a core of %016llX), the game's main thread alone on %016llX and its job workers on %016llX "
+                    "(that L3 group kept free of our other threads), the other busy threads on %016llX%s",
+                    (unsigned long long)l.scene, (unsigned long long)l.group, (unsigned long long)l.game,
+                    (unsigned long long)l.workers,
+                    (unsigned long long)l.other, l.ok ? "" : " (not placed: under three cores there)");
         return l;
     }();
     return l;
@@ -181,7 +218,8 @@ inline void place_current_thread(Role role, const char* name) {
 #ifdef WWHD_CORE_GROUPS
     const Layout& l = layout();
     if (!l.ok) return;
-    const uint64_t mask = role == Role::Scene ? l.scene : l.other;
+    const uint64_t mask = role == Role::Scene ? l.scene : role == Role::Game && l.game ? l.game
+                        : role == Role::Worker && l.workers ? l.workers : l.other;
 #ifdef _WIN32
     if (!SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(mask)))
         log_msg("[threads] %s: affinity %016llX not set (error %lu)", name, (unsigned long long)mask,
@@ -203,7 +241,14 @@ inline void place_current_thread(Role role, const char* name) {
     // to the scheduler, against 7 to 10 on a PC). The other threads (the atlas's, the end-frame thread) stay where the
     // system puts them: the "other" cores here are the slow ones, which the atlas's 650 to 800 draws a frame would
     // wait on. WWHD_VK_PLACE_THREADS=0 or WWHD_FAST_CORES=0: not placed
-    if (role == Role::Scene) perf_hint::pin_to_fastest_cores();
+    if (role == Role::Scene) {
+        perf_hint::pin_to_fastest_cores();
+#ifdef __ANDROID__
+        // (upstream #813, "Keep off the fastest cores", opt-in) a frame thread like the render thread it stands in for:
+        // otherwise the setting's keeper took the drawing threads for other threads and gave them the slow cores
+        core_choice::frame_thread(true);
+#endif
+    }
     (void)name;
 #else
     (void)role;

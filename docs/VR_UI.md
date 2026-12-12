@@ -57,3 +57,51 @@ or while Link climbs, is ignored: a click while turning or moving had switched t
 - `test_vr_ui`: the areas from a pane and its parents (including look-alikes), and the actions with no VR session,
   in play and in events;
 - `test_wrist_hud`: the wrist HUD.
+
+## The Auction's A meter (2026-12-06)
+
+A player's log from the Windfall auction (stage Orichh): the auctioneer's messages ran 7410 to 7416. Then "a bid
+accepted" (7417, `0x1CF9`) came again and again, and the B presses each opened "quit?" (7420, `0x1CFC`), the last
+one ending the auction (7455, `0x1D1F`, back to the sea). The player's own bid prompt (7418, `0x1CFA`) never came.
+
+From the game's code (decomp `daAuction_c::eventMainKai`):
+- **The bid round.** Each round is a meter that A presses fill (2 to 2.1 a press, to 100). Only a full meter brings
+  the bid prompt, where the left stick sets the number (the message window's number entry, starting at the current
+  bid + 1) and A bids.
+- **Why it was invisible.** In HD the meter is `Auction_00`'s `N_Meter_00`. `aspect_panes.h` gives it a HUD rule for
+  its place at the bottom edge, so VR hid it with the gameplay HUD in first person. The meter, and its "A" prompt, were
+  never seen.
+
+`vr_ui.h` `classify`: `N_Meter_00` is `Area::Other`, shown in first person too (`vr_test` checks it). The bid box
+(`N_AuctionRupy_00`, a slide rule, not a HUD one) was already shown.
+
+In the middle of the view (asked for the same day): `aspect.cpp` `calculate_auction` draws `Auction_00`'s meter
+just below the view's centre and its bid box just above it, at 0.6 of their TV size whatever the layouts are drawn at
+(first person; as the wind compass is). At the edges (the meter at the bottom, the bid box sliding to the top-left
+corner while bidding) they were outside what the lenses show. Logged once as `[vr] auction: its meter and bid box
+drawn in the middle of the view`.
+
+## The mini-games' displays (2026-12-09)
+
+An audit of the mini-games' 2D layouts (the 2D pack) against VR's rules found displays hidden as gameplay HUD in
+first person, or placed at the TV picture's edges, outside what the lenses show (as the Auction's meter was):
+
+| Mini-game (`mMiniGameType`) | Display | Before |
+|---|---|---|
+| Boat race (1) | the green timer `L_Time_00`; the result's time `BoatRaceResult_00` `N_Time_00` | hidden (HUD) |
+| Cannon game (3) | `CannonGame_00`: cannonballs left, targets, the cannon's angle | far corners |
+| Orca (6) | the hit counter `L_RupySwordCounter_00` | hidden (HUD) |
+| Mail sorting (7) | the green timer `L_Time_00` | hidden (HUD) |
+| Salvatore's, Sploosh Kaboom (8) | `BattleshipGame_00`: shots left, squids, score | near the edges |
+
+The game marks its own mini-games: `dComIfG_play_c::mMiniGameType` (gameInfo + `0x5CEA`), written only by them (the
+boat race's `Goal_Create` 1, `canon_wait` 3, `Auction_eventOrder` 5, `daNpc_Ji1_c::evn_game_mode_init` 6,
+`daNpc_Bmsw_c` / `daNpc_Btsw_c::shiwake_game_action` 7, `daNpc_So_c::cutMiniGameStart` 8), 0 everywhere else.
+
+- **Shown only during them** (`vr_ui.h` `minigame_display_shown`, `vr_test` checks it): the main HUD's timer and hit
+  counter are always loaded with the HUD, so they are shown only while `mMiniGameType` is not 0, and stay hidden as
+  before everywhere else (the timer's "0:00" at load-in among them). The other displays are the mini-games' own
+  layouts (no other layout has those panes), which the game shows only in them.
+- **In view** (`aspect.cpp` `calculate_minigame_ui`): each drawn as the edge HUD is, at `vr.hudInset` of the way from
+  the view's centre and `vr.hudSize` of its size, whatever the layouts are drawn at. Logged once each as
+  `[vr] mini-game: ... drawn in view`.

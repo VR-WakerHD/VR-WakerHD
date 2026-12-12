@@ -51,6 +51,7 @@ struct RoomScale {
 // (diagnostics, the tracking summary) standing walks, those not all taken, how far (game units), views held at his back
 struct HeadStats {
     uint32_t walks = 0, shortWalks = 0, backHeld = 0, floorHeld = 0;
+    uint32_t carriedWalks = 0;  // (moving ground: walks taken whole, the game's carry in his move: taken())
     float wanted = 0, taken = 0;
 };
 
@@ -112,15 +113,16 @@ public:
         room_.pendingXr = room_.pendingGame = {};
     }
     // a logic step done (Link's position after it): the origin of the last two steps, this step's walk by the share he
-    // took (walls). Returns what the room scale moved him this step (game units)
-    Vec3 step(Vec3 pos) {
+    // took (walls). `carried`: he stood on moving collision, which the game moved him with in his step (taken()).
+    // Returns what the room scale moved him this step (game units)
+    Vec3 step(Vec3 pos, bool carried = false) {
         room_.prev = room_.cur;
-        room_.cur = room_.cur + room_.pendingXr * taken(pos);
+        room_.cur = room_.cur + room_.pendingXr * taken(pos, carried);
         return take_pending();
     }
     // the same step again (true 60's preview): only the latest position. Returns the further move
-    Vec3 step_again(Vec3 pos) {
-        room_.cur = room_.cur + room_.pendingXr * taken(pos);
+    Vec3 step_again(Vec3 pos, bool carried = false) {
+        room_.cur = room_.cur + room_.pendingXr * taken(pos, carried);
         return take_pending();
     }
     // before Link's logic (room_scale_move): nothing turned about his eyes yet, no wall known
@@ -288,11 +290,24 @@ private:
     // cylinder (its centre about 20 units behind his eyes) stops his body before the eyes' line check would, and the
     // origin then moves only by what he took, so the rest of the lean stays in the view (towards the object, up to
     // kWallMargin from it: wall_lean_update) instead of the world sliding with the head
-    float taken(Vec3 pos) {
+    // (2026-12-08, the owner's log in Ganon's Tower's forest room: Link slid off a moving platform while you stood still,
+    // "body under the head: 253 standing steps moved, 230 not all taken (11 of 760 units)") on moving collision the game
+    // carries him in his step (daPy_lk_c::execute: dBgS::MoveBgCrrPos), so his move after the walk is the platform's,
+    // not a wall's: read as a wall it kept the origin back, and every step walked him the same head offset again, about
+    // 30 pushes a second across the platform and off it. There the walk is taken whole; walls were checked before it
+    // (room_scale_move: the line check from his eyes)
+    float taken(Vec3 pos, bool carried) {
         const float want = std::sqrt(room_.walkGame.x * room_.walkGame.x + room_.walkGame.z * room_.walkGame.z);
         const Vec3 from = room_.walkFrom, walk = room_.walkGame;
         room_.walkGame = {};
         if (!room_.walkStanding || !(want > 1e-3f) || !std::isfinite(from.x) || !std::isfinite(pos.x)) return 1.0f;
+        if (carried) {
+            ++stats_.walks;
+            ++stats_.carriedWalks;
+            stats_.wanted += want;
+            stats_.taken += want;
+            return 1.0f;
+        }
         const float along = ((pos.x - from.x) * walk.x + (pos.z - from.z) * walk.z) / want;
         const float k = std::clamp((want + along) / want, 0.0f, 1.0f);
         ++stats_.walks;

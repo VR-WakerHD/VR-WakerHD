@@ -35,9 +35,10 @@ const Backend& vulkan_backend() {
         Backend b{};
         b.api = Api::Vulkan;
         b.sky_clouds_begin = gfxvk::sky_clouds_begin;
-        // 60 fps (generated, reproj.cpp): called only for the ops emitted while WWHD_FRAMEGEN=1
+        // 60 fps (generated, reproj.cpp): called only for the ops emitted while WWHD_FRAMEGEN=1; the
+        // layout marker also while FXAA smooths the scene before the HUD (hud_layout.h)
         b.framegen_camera = gfxvk::reproj::note_camera;
-        b.framegen_layout = gfxvk::reproj::layout;
+        b.hud_layout = gfxvk::reproj::layout;
 #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
         b.init = [] {
             gfx::display_create_windows();
@@ -133,6 +134,7 @@ const Backend& vulkan_backend() {
         };
         b.frame_count = gfxvk::frame_count;
         b.request_tv_dump = gfxvk::request_tv_dump;
+        b.request_tv_dump_background = gfxvk::request_tv_dump_background;
         b.request_capture = gfxvk::request_capture;
         b.view_cut = gfxvk::motion_pass::note_cut;
         b.shutdown = gx2::shutdown_vulkan_caches;
@@ -155,6 +157,7 @@ const Backend& vulkan_backend() {
             case kFeatureScaleFilter: return gfxvk::graphics_feature_available(gfxvk::GraphicsFeature::ScaleFilter);
             case kFeatureCapture: return true;
             case kFeatureShaderHeadStart: return false;  // Metal shader cache only
+            case kFeatureShadowBlur: return true;
             }
             return true;
         };

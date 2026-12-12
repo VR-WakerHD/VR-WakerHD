@@ -20,6 +20,7 @@
 // Stage 3.1 waited for each draw; stage 3.2 overlaps.
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace draw_batch { struct Batch; }
 
@@ -62,8 +63,16 @@ struct Stats {
     uint64_t overlaps = 0, draws = 0, waited = 0, clears = 0, flushes = 0, sceneDraws = 0;
     uint64_t prepared = 0;  // textures made ready at the overlaps' starts
     double joinMs = 0;      // the render thread's waits at the joins
+    // (2026-12-06, the 90 fps investigation: "waited for" went from 0 to 25-232 draws a frame after a stage change and
+    // the frame rate followed it) the draws the render thread waited for: how long it waited, and what they turned out
+    // to be (view-independent after all, or drawn by eye 1 too)
+    double waitMs = 0;
+    uint64_t waitedShared = 0, waitedColour = 0;
 };
 Stats take_stats();
+// (diagnostics, with take_stats) the waited-for draws by their colour registers and shaders since the last call: why
+// atlas_draw_writes_no_colour did not prove them colourless ("" when none)
+std::string take_wait_census();
 void scene_draw();  // (render thread, diagnostics) a scene draw while the overlap runs
 
 }  // namespace gfxvk::atlas_thread

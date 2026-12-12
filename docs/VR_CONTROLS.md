@@ -390,6 +390,12 @@ pad read):
   above his head) or lands (`VOMIT_LAND` 0x99, or any other action). The view is anchored at the head facing his way, as
   after an event ("first person again").
 - Already in third person: nothing changes. A right stick click meanwhile hands the switch back to the player.
+- **The grips stay first person's** in the bud's third person (2026-12-06, a player's video in the Wind Temple: shot
+  out of a bud, the right grip pressed for the Deku Leaf on R did nothing). The log showed the presses; the
+  third-person controls had taken the right grip as the D-pad's grip and given the game no R. While the view is the
+  bud's (`g_budView.active`), the right grip is R as in first person, the left stick moves Link, and the left grip is
+  not the block. The right trigger is R there too, as in any third person. Logged as `[vr] Baba Bud: the right grip
+  held: R`.
 
 The log says `[vr] Baba Bud: third person (action ...)` and `first person again (action ...: gliding / landed)`.
 `vr_test` checks the switches. Not yet tried in the headset.
@@ -791,3 +797,16 @@ poses through a tracking gap are turned the same way.
 -90 to 90 degrees each. The log names the model and its values at the start: `[vr] controller profile: Quest 3S
 (vr.calibration.quest3s); calibration pitch 0, yaw 0, roll 0 degrees`. The `[vr] hand pose (left/right)` lines (every
 5 s) give the controller's and the drawn hand's angles a correction is read from.
+
+### Wind Temple springs: no launch while looking straight up (open, 2026-12-06)
+
+A player's video: on a Wind Temple spring (`daObjJump`, "Hjump"; it launches Link with the Baba Bud's own
+`VOMIT_JUMP` 0x98, so the bud's view switch above covers it), the Iron Boots taken off while looking straight up, and
+Link was not launched until the view came back level. From the game's code: the spring sets Link's
+`daPyFlg1_FORCE_VOMIT_JUMP` (`mNoResetFlg1` +0x3BC, bit 0x10; HD 02366B3C) only if he rides it when it has sprung
+up; his step acts on it only in an action that calls `checkNextMode` (the test at 023F1524), and the flag is cleared
+at the end of his step. Neither reads the camera, so what looking up changes is on Link's side. The logs had no
+per-step record of it, so `[vr spring]` lines now log each step for 10 s after the boots go on or off (any change of
+`mNoResetFlg0` +0x3B8) and whenever the force flag is set. Each line gives his action before and after his step, the
+flags, his height, the head's pitch, and how far VR moved him that step (`set_link_xz`: the room-scale walk and the
+turn about his eyes). It ends with "the force jump was NOT taken" when the flag was set but he did not jump.

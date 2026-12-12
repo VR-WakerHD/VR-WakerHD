@@ -4,7 +4,9 @@
 // The rays into a picture: vr_laser_draw.h. Each quad is one draw of two triangles made in the vertex shader (no
 // buffers), sampling the laser's picture (vr::laser_pixels, uploaded once into an image of its own), blended over the
 // picture premultiplied, as the compositor blends the quad layers. No depth, no culling (a quad seen from either side).
+#ifdef WWHD_VR  // (the whole file: a VR build's renderer part)
 #include "vr_laser_draw.h"
+#include "vr_mesh_buffer.h"
 
 #include "pass.h"
 #include "pipeline_trace.h"
@@ -196,6 +198,7 @@ VkPipeline pipeline_or_start(VkFormat format) {
         if (!g_started.insert(uint32_t(format)).second) return VK_NULL_HANDLE;
     }
     std::thread([format] {
+        vr_mesh_buffer::name_worker("VR laser pipe");
         const auto t0 = std::chrono::steady_clock::now();
         int expected = 0;
         if (g_prep.compare_exchange_strong(expected, 1)) prepare();
@@ -385,3 +388,4 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkImageView targetView, VkForm
 }
 
 }  // namespace gfxvk::vr_laser_draw
+#endif  // WWHD_VR

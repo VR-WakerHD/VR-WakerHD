@@ -33,8 +33,10 @@ private:
 };
 // Empty admission means eight queued jobs already exist; caller must use Exact
 // admission fallback, never omit a draw because this queue is full.
+// overflow: admitted past the eight (a VR session's draws, which are left out while their pipeline is made rather than
+// waited for: shaders.cpp)
 std::optional<ShaderCompileTicket> request_shader_compile(const std::string& source,
-    ShaderStage stage, uint64_t frame, uint64_t key, bool background = true);
+    ShaderStage stage, uint64_t frame, uint64_t key, bool background = true, bool overflow = false);
 // Only the immutable source and stage enter the compiler. No guest memory,
 // register state, shader-cache maps, or Vulkan handles are borrowed by a job.
 ShaderCompileResult compile_shader(const std::string& source, ShaderStage stage,

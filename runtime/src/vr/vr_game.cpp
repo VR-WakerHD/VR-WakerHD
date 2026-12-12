@@ -57,6 +57,7 @@
 #include "vr_arm.h"
 #include "vr_bindings.h"
 #include "vr_camera.h"
+#include "vr_chart_copy.h"
 #include "vr_head.h"
 #include "vr_ik.h"
 #include "vr_locomotion.h"
@@ -102,7 +103,12 @@ void set_link_facing(uint32_t link, int16_t facing) {
 // end of the execute before), so a move written to current.pos alone before his logic was undone. Room scale's walk
 // and the turn about his eyes (room_scale_move) never moved him; both are written to both now, as his facing is
 const uint32_t kKeptPos = GD(0x1046CD48);  // l_debug_keep_pos (cXyz)
+float g_vrXZMoved = 0;  // (the spring diagnostic: how far VR moved Link this step, set_link_xz's moves summed)
 void set_link_xz(uint32_t link, float x, float z) {
+    {
+        const float ox = float(ldf32(link + kPos)), oz = float(ldf32(link + kPos + 8));
+        if (std::isfinite(ox) && std::isfinite(oz)) g_vrXZMoved += std::hypot(x - ox, z - oz);
+    }
     stf32(link + kPos, x);
     stf32(link + kPos + 8, z);
     stf32(kKeptPos, x);
@@ -186,7 +192,8 @@ uint32_t play() { return GD(0x1046F0B0); }
 // Link conducts with the Wind Waker: the game's metronome (dComIfGp_setMetronomeOn, play +0x5BD1), set by
 // daPy_lk_c::procTactWait_init and cleared at the song's end, a cancel or a talk (gfx/gamepad_ui_state.cpp reads it
 // too). While it is on, the sticks and hands play the Wind Waker (vr_baton.h, docs/VR_WIND_WAKER.md)
-constexpr uint32_t kPlayMetronome = 0x5BD1;
+// (upstream v0.6, the Japanese game: dComIfG_play_c moved from +0x5AB0; GI() maps a canonical USA offset)
+#define kPlayMetronome GI(0x5BD1u)
 bool conducting() { return ld8(play() + kPlayMetronome) != 0; }
 constexpr uint8_t kWindWakerItem = 0x22;  // the Wind Waker's item number (the save's and the wheel's)
 // normal play for the view: also while Link conducts, which the game shows with a camera of its own (an event to
@@ -204,7 +211,8 @@ bool talk_first_person();
 bool redead_first_person();
 bool play_view() { return aspect::gameplay_or_conducting() || talk_first_person() || redead_first_person(); }
 // Link looks through the telescope (player status 0 TELESCOPE_LOOK, play +0x5CD8 bit 0x200000; docs/VR_TELESCOPE.md)
-constexpr uint32_t kPlayPlayerStatus0 = 0x5CD8, kTelescopeLook = 0x200000;
+#define kPlayPlayerStatus0 GI(0x5CD8u)
+constexpr uint32_t kTelescopeLook = 0x200000;
 // the camera view (docs/VR_CONTROLS.md, "Third-person view"): first person (the head at Link's eyes, his head hidden)
 // or the game's own third-person camera with the head looking around it, toggled by a right stick click; normal play
 // only (events, cutscenes, menus have their own camera either way)
@@ -252,7 +260,8 @@ bool telescope_view() {
 // Link aims the Picto Box or the Deluxe Picto Box (docs/VR_PICTO_BOX.md): player status 1 PICTO_BOX_AIM (play +0x5CDC
 // bit 8), set by daPy_lk_c::procScope_init, the telescope's own procedure (its other mode: TELESCOPE_LOOK). The same
 // first-person subject camera and the same zoom (the left stick's Y narrows its field of view) as the telescope
-constexpr uint32_t kPlayPlayerStatus1 = 0x5CDC, kPictoBoxAim = 0x8;
+#define kPlayPlayerStatus1 GI(0x5CDCu)
+constexpr uint32_t kPictoBoxAim = 0x8;
 bool picto_aim() { return (ld32(play() + kPlayPlayerStatus1) & kPictoBoxAim) != 0; }
 bool picto_view() {
     const bool aim = picto_aim();
@@ -450,7 +459,7 @@ constexpr uint32_t kRollCutCentre = 0x7314;  // daPy_lk_c::m370C: the point the 
 // dComIfG_play_c::mDoStatus (the A button's action) at play + 0x5BB7 in HD, as setSpecialBattle (023EC478) stores the
 // parry's 0x1A and mods/play_context.h has it; 0x4917 before (the GameCube's place), never the parry's or the jump
 // attack's, so a swing never parried (a play test's 3 parries all by A, no window seen; 2026-11-05)
-constexpr uint32_t kPlayDoStatus = 0x5BB7;
+#define kPlayDoStatus GI(0x5BB7u)
 constexpr uint8_t kDoStatusParry = 0x1A;    // dActStts_PARRY_e
 // (2026-11-10, a player's logs and "they always expected A to be pressed first": 5 parries began from a swing just
 // before the window and 2 from a flick of the sword hand, none from A) the sword no longer starts a parry: a swing's
@@ -786,6 +795,40 @@ constexpr uint32_t kArrowModel = 0x3B0;              // daArrow_c::mpModel
 constexpr uint32_t kArrowKeptMtx = 0x7CC, kArrowState = 0xB0;  // (kArrowState: 0 on the bow, 1 shot)
 constexpr uint32_t kGlowModel = 0x3B4;                         // daArrow_Lighteff_c's model
 struct ArrowGlow { uint32_t actor = 0, arrow = 0, model = 0; } g_arrowGlow;  // (the effect set this step, and whose)
+// (2026-12-08, the owner: "final boss fight we can't deflect the light arrows with our shield") a light arrow coming at
+// Link (Zelda's, shot at him in the final battle): an arrow with a light effect (arrow_glow_placed) that is not his own
+// on the bow and nears him fast enough to be in flight, within kIncomingArrowRange. While one comes and the shield is
+// raised, the raised shield holds the game's guard (ZR) as the grip does, and he crouches behind it.
+// The guard is needed (2026-12-09, a tester's video and log; it was removed in 0a47caf0 on a wrong reading and every
+// arrow then shocked him through the raised shield): an enemy's arrow asks in its execute (daArrow_c::_execute 02052E1C,
+// his vtable +60) whether he guards, daPy_lk_c::checkPlayerGuard (the crouch 0xC / 0xD, the guard slide 0x6D, the locked-on
+// shield pose), and not guarding it makes itself unguardable (its attack +0x6F 11: dCcD_GObjInf::ChkAtNoGuard), so
+// dCcS::ChkShield refuses it whatever the tracked shield says, Link takes the shock (procElecDamage 0x6C) and the reflect
+// never runs. Guarding, the tracked shield's check (shield_check) decides, and a reflected one goes at Ganondorf
+// (reflect_*, hooks_arrow.cpp)
+constexpr float kIncomingArrowRange = 1500.0f;  // game units from his chest
+constexpr uint64_t kIncomingArrowHold = 4;      // steps the guard stays after the arrow was last seen coming
+// (2026-12-09, the owner's play log: Link crouched and stood again and again while Zelda only aimed) the arrow on her
+// bow has the light effect too and drifted nearer with her, 6 to 7 units a step (log lines 60646..60671: 1233, 1226,
+// 1220 units). A shot one covers about 250 a step: the swept box of each light arrow the shield check met was 253 to
+// 263 units along its path. Only an arrow nearing him at least this fast a step counts as coming
+constexpr float kIncomingArrowSpeed = 60.0f;    // game units a step
+struct IncomingArrow {
+    uint32_t arrow = 0;
+    uint64_t step = 0;
+    float dist = 0;
+    uint64_t closing = 0;
+    uint32_t slowLogged = 0;  // (diagnostics) the arrow last logged as nearing too slowly to be shot
+} g_incomingArrow;
+// (2026-12-09, the owner: "he shouldnt get slower when crouching during this fight only") while the light arrow's guard
+// crouches him on the final battle's stage (GTower), the stick moves him at his normal speed: the game gets no stick (a
+// crouch with the stick is a crawl) and back_slide moves him by g_backSlide, as walking backwards does (his full run speed
+// at a full push, walls checked). g_moveSlide: this read's stick as that slide, kept from the movement for the guard
+// (2026-12-09, the owner's play log: Ganondorf (profile 0xF6) and Zelda's light arrows are on GTower, the tower's top;
+// GanonK is the climb up to it. "GanonK" before: none of the final battle's rules ever applied)
+constexpr const char* kFinalBattleStage = "GTower";
+bool g_guardStep = false;
+Vec3 g_moveSlide{};
 struct ArrowRest { bool valid = false; Vec3 inHand; } g_arrowRest;  // the rest with the side the arrow was drawn on
 struct ArrowShotMtx { uint32_t arrow = 0; float m[12]; } g_arrowShot;  // the shot step's, for its first step of flight
 bool bow_aim(Vec3& from, Vec3& dir, bool* onArrow = nullptr) {
@@ -1452,6 +1495,13 @@ Pose handheld_device(const handheld::HandheldConfig& hc, int h, const Pose& head
 bool g_hhNoSwing[2] = {};
 // the touch into the game (filter_pad, after the rest of the pad's handling): while touching, where (0..1)
 bool g_hhTouching = false;
+// (2026-12-09, the owner: "the arrows are too sensitive i press it once and it scrolls down 10 items, 1 press should just
+// move it 1 time"; the log: each press on a paging arrow beside the sea map's chart, held 230 to 430 ms as a VR touch is,
+// paged 2 to 4 charts: one at the press, then one every ~3 pad reads (100 ms) while held, the game's own repeat; a
+// GamePad tap is about 100 ms) a touch that begins on a paging arrow reaches the game for kArrowReads pad reads only:
+// one press, one page. Set by update_handheld, read by filter_pad (the same thread, update first)
+bool g_hhArrowPress = false;
+constexpr int kArrowReads = 2;
 float g_hhU = 0, g_hhV = 0;
 // the sword hand's recent places (tracking space) and when, for its velocity (bombs thrown with it)
 struct HandSample { Vec3 pos; float t = 0; };
@@ -1525,7 +1575,7 @@ const uint32_t kSavePtr = GD(0x101F84DC);
 constexpr uint32_t kSaveMaxLife = 0x20, kSaveLife = 0x22, kSaveRupees = 0x24, kSaveSelectKeys = 0x29, kSaveMaxMagic = 0x33, kSaveMagic = 0x34, kSaveItems = 0x5C,
                    kSaveGot = 0x71, kSaveArrows = 0x89, kSaveBombs = 0x8A, kSaveBeast = 0x96, kSaveBait = 0x9E,
                    kSaveReserve = 0xA6, kSaveBeastNum = 0xBC, kSaveBaitNum = 0xC4;
-constexpr uint32_t kPlaySelectItems = 0x5BBB;  // play's mSelectItem[5]: the item numbers on X, Y, R as actors read them
+#define kPlaySelectItems GI(0x5BBBu)  // play's mSelectItem[5]: the item numbers on X, Y, R as actors read them
 // hdMenuItem itemForSlot's table (0262F880): 57 entries of 16 bytes, {item number, icon frame, ...}
 const uint32_t kIconTable = GD(0x100E7AB8);
 constexpr int kIconTableEntries = 57;
@@ -2307,7 +2357,8 @@ bool blur_head_turn(float a[6]) {
 // Read only while Link rides it (player status 0 SHIP_RIDE): then it exists. Its frame is its actor's position and
 // shape_angle (logic only, never blended in place), sampled once a logic step and blended as its model is drawn; its
 // geometry (the mast, the figurehead's head, Link's seat) from its models in its own frame, until it holds still
-constexpr uint32_t kPlayShip = 0x5B3C, kShipRide = 0x10000;
+#define kPlayShip GI(0x5B3Cu)
+constexpr uint32_t kShipRide = 0x10000;
 constexpr uint32_t kShipShapeAngle = 0x328;                    // fopAc_ac_c::shape_angle (x, y, z)
 constexpr uint32_t kShipBodyAnm = 0x3B4, kShipHeadAnm = 0x3B8;  // mpBodyAnm, mpHeadAnm (mDoExt_McaMorf)
 constexpr uint32_t kMorfModel = 0x90;                          // mDoExt_McaMorf::mpModel
@@ -4812,12 +4863,150 @@ void sword_hit_feedback(const Config& c, uint32_t cps, uint32_t target, int hand
         double(h.amplitude), double(h.seconds));
 }
 
+void hook_pull_diag_before(uint32_t link);
+void hook_pull_diag_after(uint32_t link, Cpu* cpu);
+void spring_diag_before(uint32_t link);
+void spring_diag_after(uint32_t link);
+// Link stands on moving collision (a lift, a moving platform): the game's own test before his step carries him with it
+// (daPy_lk_c::execute 0240D204..0240D230: dComIfG_Bgsp()->ChkPolySafe(his ground, Link + 0x4AC), then ChkMoveBG
+// 024EEABC; the carry itself, dBgS::MoveBgCrrPos, at 0240D254 and 0240D278). Read after his step: the ground he is on now
+constexpr uint32_t kBgsInInfo = 0x12A0, kLinkGround = 0x4AC;
+bool on_moving_ground(Cpu* cpu, uint32_t link) {
+    if (!cpu || !link) return false;
+    const Cpu kept = *cpu;
+    bool moving = false;
+    if (const uint32_t info = guest_call(cpu, kGameInfo)) {
+        const uint32_t bgs = info + kBgsInInfo, ground = link + kLinkGround;
+        if (guest_call(cpu, GC(0x02008254), {bgs, ground}) != 0) moving = guest_call(cpu, GC(0x024EEABC), {bgs, ground}) != 0;
+    }
+    *cpu = kept;
+    return moving;
+}
+
+// (diagnostics, the final battle: how the fight with Ganondorf goes and why its finish does or does not come) Read from
+// his actor (d_a_gnd; HD cking.rpx USA), only on the final battle's stage (GTower), logged on change; nothing written. What the game does:
+// - damage_check (021594B0): Zelda's light arrow on his chest (+0x137C) stuns him; sword hits on his head (+0x1250) or
+//   body (+0x1120) take health (+0x3A1, s8) by the attack's power; any sword cut counts. Health floors: phase (+0x60C)
+//   0 never below 50 from the sword (an arrow at 26..50 sets +0x60D 1: the phase change, action 4); phase 1 never below
+//   25 (then phase 2); phase 2 down to 0.
+// - damage (02158F10, action 11, the stagger): at its end, health under 25 in phase 2 with Link within 600 units
+//   (HIO +0x74) and within 90 degrees of his facing (player_view_check 021547B0): his last attack (action 5).
+// - attack_last (02158134, action 5): the wind-up (animation 82) and the swing (81) open the parry of type 4 (+0x172F
+//   copied to +0x3C4 each step by daGnd_Execute 02155FE4) past frame 10 of the wind-up and in frames 1..30 of the
+//   swing, from any distance (+0x3B4 10000+). A in it: changeSpecialBattle (023E54D4) sets Link +0x3BC bit 0x20000000
+//   (no parry move) and his next step goes to action 30 (finish 02158E80): the end. His swing hits in frames 6..10.
+// - The prompt (setSpecialBattle 023EC370) needs Link locked on to him and not guarding (checkPlayerGuard 02443728:
+//   action 0xC, 0xD, 0x6D or the upper body's guard animation 22/27): a raised shield's locked-on guard (ZR) keeps it shut.
+constexpr int16_t kProfGanondorf = 0xF6;
+constexpr uint32_t kGndHealth = 0x3A1, kGndAction = 0x3EA, kGndSub = 0x3EC, kGndPhase = 0x60C, kGndPhaseChange = 0x60D;
+constexpr uint32_t kGndArrowState = 0x172E, kGndParryNext = 0x172F, kLinkSpecialFlags = 0x3BC;
+constexpr uint32_t kLinkFinishFlag = 0x20000000;  // set by the type-4 parry's A (changeSpecialBattle)
+constexpr uint32_t kLinkUpperAnime = 0x5888;      // (u16) checkPlayerGuard's guard animations 22 and 27
+constexpr float kGndLastAttackReach = 600.0f;
+const char* gnd_action_name(int a) {
+    switch (a) {
+        case 0: return "moving (0)";
+        case 4: return "the phase change (4)";
+        case 5: return "his last attack (5): the A parry finishes him";
+        case 10: return "defending (10)";
+        case 11: return "staggered (11)";
+        case 20: return "waiting in an event (20)";
+        case 21: return "waiting (21)";
+        case 30: return "the finish (30)";
+        default: return nullptr;
+    }
+}
+bool link_guarding(uint32_t link) {
+    const uint32_t proc = ld32(link + kCurProc);
+    const uint16_t upper = ld16(link + kLinkUpperAnime);
+    return proc == 0xC || proc == 0xD || proc == 0x6D || upper == 22 || upper == 27;
+}
+void ganon_watch(uint32_t link) {
+    static uint32_t ganon = 0;
+    static uint64_t scanAt = 0;
+    static int lastAction = -1, lastSub = -1, lastHealth = -999, lastPhase = -1, lastParry = -1, lastArrow = -1;
+    static bool lastPrompt = false, lastGuard = false, lastFlag = false, lastLocked = false;
+    const char* stageNow = stage_name();
+    if (!stageNow || std::strncmp(stageNow, kFinalBattleStage, 8) != 0) {
+        ganon = 0;
+        lastAction = lastSub = lastPhase = lastParry = lastArrow = -1;
+        lastHealth = -999;
+        return;
+    }
+    const uint64_t step = interp::logic_steps();
+    if (ganon && (step % 15 == 0) && (!gh_actor_live(ganon) || int16_t(ld16(ganon + kActorName)) != kProfGanondorf)) {
+        LOG("[vr ganon] Ganondorf %08X gone from the actor list", ganon);
+        ganon = 0;
+    }
+    if (!ganon) {
+        if (step < scanAt) return;
+        scanAt = step + 30;
+        uint32_t n = ld32(kGhActorQueue);
+        for (int k = 0; n && k < 2048; k++, n = ld32(n + 8)) {
+            if (n < 0x10000000 || n >= 0x50000000) break;
+            const uint32_t a = ld32(n + 0xC);
+            if (a >= 0x10000000 && a < 0x50000000 && int16_t(ld16(a + kActorName)) == kProfGanondorf) { ganon = a; break; }
+        }
+        if (!ganon) return;
+        lastAction = lastSub = lastPhase = lastParry = lastArrow = -1;
+        lastHealth = -999;
+        LOG("[vr ganon] Ganondorf found: %08X", ganon);
+    }
+    const int action = int16_t(ld16(ganon + kGndAction)), sub = int16_t(ld16(ganon + kGndSub));
+    const int health = int8_t(ld8(ganon + kGndHealth)), phase = int8_t(ld8(ganon + kGndPhase));
+    const int parry = ld8(ganon + kBtAttackType), arrow = int8_t(ld8(ganon + kGndArrowState));
+    const Vec3 d = ld_vec(link + kPos) - ld_vec(ganon + kPos);
+    const float dist = std::sqrt(d.x * d.x + d.z * d.z);
+    const int16_t toLink = int16_t(std::lround(std::atan2(d.x, d.z) * 32768.0 / 3.14159265358979));
+    const int facing = std::abs(int(int16_t(toLink - int16_t(ld16(ganon + kShapeAngleY))))) * 180 / 32768;
+    const bool locked = ld32(link + kLockOnActor) == ganon, guard = link_guarding(link);
+    const uint32_t pl = play();
+    const bool prompt = pl && ld8(pl + kPlayDoStatus) == kDoStatusParry;
+    const bool flag = (ld32(link + kLinkSpecialFlags) & kLinkFinishFlag) != 0;
+    if (health != lastHealth || phase != lastPhase) {
+        LOG("[vr ganon] health %d (was %d), phase %d%s; Link %.0f units away, %d degrees off his facing", health,
+            lastHealth == -999 ? health : lastHealth, phase,
+            phase == 0 ? " (the sword can't take him below 50)" : phase == 1 ? " (not below 25)" : " (down to 0)",
+            double(dist), facing);
+    }
+    if (action != lastAction) {
+        const char* name = gnd_action_name(action);
+        LOG("[vr ganon] action %s%s (from %d); health %d, phase %d; Link %.0f units away, %d degrees off his facing; "
+            "locked on to him %s, guarding %s", name ? name : "", name ? "" : std::to_string(action).c_str(), lastAction,
+            health, phase, double(dist), facing, locked ? "yes" : "no", guard ? "yes" : "no");
+        // the stagger over without his last attack, when it could have come: why
+        if (lastAction == 11 && action != 5 && action != 30 && health < 25 && phase == 2)
+            LOG("[vr ganon] the stagger ended without his last attack: it needs Link within %.0f units (%.0f) and within 90 "
+                "degrees of his facing (%d)", double(kGndLastAttackReach), double(dist), facing);
+    }
+    if (sub != lastSub && (action == 5 || action == 30))
+        LOG("[vr ganon] action %d step %d (%s)", action, sub,
+            action == 5 ? (sub == 1 ? "the wind-up" : sub == 2 ? "the swing" : "begun") : "the finish");
+    if (parry != lastParry && parry)
+        LOG("[vr ganon] parry of type %d open%s; locked on to him %s, guarding %s, the prompt %s", parry,
+            parry == 4 ? " (the finishing one: A ends the fight)" : parry == 1 ? " (the jump over him)" : parry == 2 ? " (the roll round him)" : "",
+            locked ? "yes" : "no", guard ? "yes (it keeps the prompt shut)" : "no", prompt ? "up" : "not up");
+    if (parry == 4) {
+        if (guard != lastGuard || locked != lastLocked || prompt != lastPrompt)
+            LOG("[vr ganon] in his last attack: locked on to him %s, guarding %s, the prompt %s", locked ? "yes" : "no (lock on to him)",
+                guard ? "yes (the raised shield's guard: no prompt; lower it, lock on with the trigger)" : "no",
+                prompt ? "up: A finishes him" : "not up");
+    }
+    if (flag && !lastFlag) LOG("[vr ganon] the finishing parry taken (Link's flag set): the finish begins");
+    if (arrow != lastArrow && lastArrow != -1)
+        LOG("[vr ganon] the light arrow's state %d -> %d (1: stunned by it, 2: blocked by him)", lastArrow, arrow);
+    lastAction = action, lastSub = sub, lastHealth = health, lastPhase = phase, lastParry = parry, lastArrow = arrow;
+    lastPrompt = prompt, lastGuard = guard, lastFlag = flag, lastLocked = locked;
+}
 void link_executed(uint32_t link, Cpu* cpu) {
     GameWorkTimer workTimer(GameWork::Execute);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)
+    if (link) hook_pull_diag_after(link, cpu);
+    if (link) spring_diag_after(link);
     if (link) god_hands_link_step(link, cpu);  // (the God Hands: Link taken off the boat, held, thrown)
     if (link) bomb_step(link);
     if (link) arrow_fall_step(link);
     if (!link) return;
+    ganon_watch(link);  // (diagnostics: the final battle, logged on change)
     // (the spin attacks' view turn, asked for: "have the camera follow the sword animation as it turns") the game's own
     // sword tip as his animation put it, taken before this hook writes the tracked blade over it (below): its direction
     // from him, flat
@@ -4859,6 +5048,16 @@ void link_executed(uint32_t link, Cpu* cpu) {
         g_gameSwordYaw.store(NAN, std::memory_order_relaxed);
     }
     const Config c = config();
+    // (before the lock: the game's own code runs for it) the ground he stands on moves him: the room scale's share taken
+    const bool carried = running() && on_moving_ground(cpu, link);
+    {
+        static bool was = false;
+        if (carried != was) {
+            was = carried;
+            LOG("[vr] body under the head: Link %s moving ground (action 0x%X)%s", carried ? "on" : "off", ld32(link + kCurProc),
+                carried ? ": the game carries him; his standing steps are taken whole (walls checked before each)" : "");
+        }
+    }
     std::unique_lock<std::mutex> lock(g_mutex);
     test_wheel(link);
     (void)picto_view();  // (its log, also outside VR)
@@ -4875,7 +5074,7 @@ void link_executed(uint32_t link, Cpu* cpu) {
     } else if (step != g_link.step) {
         g_link.prevPos = g_link.pos;
         g_link.pos = pos;
-        g_link.roomPush = g_head.step(pos);  // (walls: the origin takes what he took)
+        g_link.roomPush = g_head.step(pos, carried);  // (walls: the origin takes what he took)
         g_link.prevEyeOffset = g_link.eyeOffset;  // (the eye point as drawn at the end of the step before: anchor)
         g_link.prevEyeHeight = g_link.eyeHeight;
         g_link.prevHeading = g_link.heading;
@@ -4884,7 +5083,7 @@ void link_executed(uint32_t link, Cpu* cpu) {
         g_link.turnCur = g_head.turn_total();  // (his facing takes this step's view: link_executing)
     } else {
         g_link.pos = pos;  // the same step again (true 60's preview): only the latest position
-        g_link.roomPush = g_link.roomPush + g_head.step_again(pos);
+        g_link.roomPush = g_link.roomPush + g_head.step_again(pos, carried);
     }
     // his own movement this step (the game's), without the room-scale move: standing still is still standing
     const Vec3 gameMoved = g_link.pos - g_link.prevPos - g_link.roomPush;
@@ -5376,6 +5575,12 @@ void link_executed(uint32_t link, Cpu* cpu) {
             }
             aWas = g_padA;
             if (aStep && parry_move_proc(proc)) aStep = 0;
+            if (aStep && step >= aStep + 4 && aType == 4) {
+                // (Ganondorf's finishing parry starts no move: changeSpecialBattle only sets Link's flag; ganon_watch logs it)
+                LOG("[vr] parry: A in Ganondorf's finishing window (type 4: no parry move; Link's finish flag %s)",
+                    (ld32(link + kLinkSpecialFlags) & kLinkFinishFlag) ? "set" : "not set");
+                aStep = 0;
+            }
             if (aStep && step >= aStep + 4) {
                 LOG("[vr] parry: A in the window did nothing: action 0x%X then (0x%X now), the enemy's frame %.1f, its "
                     "window from %.1f, attack type %u", aProc, proc, double(aNow), double(aStart), aType);
@@ -5761,9 +5966,11 @@ void link_executed(uint32_t link, Cpu* cpu) {
             }
         }
         if (physicalBegan)
-            LOG("[vr] physical sword: a swing cuts (%s) at step %llu: the blade at %.2f m/s, the hand %.2f m/s (%s)",
+            LOG("[vr] physical sword: a swing cuts (%s) at step %llu: the blade at %.2f m/s, the hand %.2f m/s (%s); the hand's "
+                "path %.2f m up, %.2f across, %.2f forward",
                 cutType == kCutThrust ? "a thrust" : cutType == kCutRight ? "right" : "left", (unsigned long long)step, double(blade.valid ? blade.speed : 0.0f),
-                double(g_swing.speed()), handSwing ? "the hand's swing" : "the blade's speed");
+                double(g_swing.speed()), handSwing ? "the hand's swing" : "the blade's speed", double(g_physicalPath.y),
+                double(g_physicalPath.x), double(-g_physicalPath.z));
     }
     // the hammer's front swing made by the hand (vr_sword.h hammer_hold): its attack's first step, what it hit, and held
     // on past the game's end of it. First person and tracked only, as the capsules below
@@ -6902,7 +7109,95 @@ void update_handheld(const Config& c, const xr::Views* head, float dt) {
         buzz(finger, 0.08f, 0.01f);
         LOG("[vr] handheld GamePad: touch let go (%s)", te.why);
     }
-    g_hhTouching = te.touching;
+    // (2026-12-08, the owner: "clicking the chart should display the chart ... and X on the corner should close it";
+    // 2026-12-09: "a copied overlay on to our tablet with the X button to close", "it should always be the full treasure
+    // map", "we just want the charts", "for all charts") the treasure chart copy. The HD game shows a chart only small in
+    // the sea map menu's left panel (TreMap_00 there), and tapping the chart (event 0x5F, 0269B330) only marks its spot
+    // on the sea map the first time. A tap on the panel's chart icon or chart picture (aspect::sea_chart_panel, where the
+    // game drew them) shows VR's copy of that chart filling the screen (vr_chart_copy.h: composed from the game's own
+    // pictures of the chart's sea square, with the treasure mark where the game puts it), with a close button touched
+    // as the screen's other buttons: that touch closes it and does not reach the game. The tap reaches the game as before.
+    // A tap: down on the chart, up within 0.7 s, at most 60 pixels away (the owner's log, 2026-12-09: 22 touches on the
+    // chart drifted 5 to 90 pixels, the game paging on none of them; 20 was far too few), the game not paging the charts meanwhile (the selected chart and
+    // the icon's place the same). Closed by its X, the sea map leaving the GamePad screen, or the tablet put away
+    bool closeTouch = false;
+    {
+        static bool open = false, closing = false, tapOk = false;
+        static float downU = 0, downV = 0, downIcon = 0;
+        static int downChart = -1;
+        static std::chrono::steady_clock::time_point downAt{};
+        aspect::ChartPanel cp;
+        const char* panelWhy = nullptr;
+        const bool panel = aspect::sea_chart_panel(cp, &panelWhy);  // (cp: the last place drawn, even when false)
+        auto inside = [](const float* r, float u, float v, float pad) {
+            return u >= r[0] - pad && u <= r[2] + pad && v >= r[1] - pad && v <= r[3] + pad;
+        };
+        // (the chart picture only below the icon's row: the paging arrows stand either side of the icon, down to its
+        // bottom, over the picture's top)
+        auto on_chart = [&](float u, float v, float pad) {
+            return inside(cp.icon, u, v, pad) || (inside(cp.chart, u, v, pad) && v > cp.icon[3]);
+        };
+        if (open && (!panel || !g_hh.held())) {
+            open = false;
+            LOG("[vr] handheld GamePad: the chart copy closed (%s)", !panel ? "the sea map left the GamePad screen" : "the tablet put away");
+        }
+        if (te.down && open && handheld::close_button_hit(te.u, te.v)) {
+            open = false, closing = true;
+            buzz(finger, 0.35f, 0.02f);
+            LOG("[vr] handheld GamePad: the chart copy closed by its X (the GamePad picture again)");
+        }
+        if (te.down && !open && !closing) {
+            downU = te.u, downV = te.v, downAt = std::chrono::steady_clock::now();
+            const bool onChart = on_chart(te.u, te.v, 0);
+            tapOk = panel && g_hh.held() && onChart;
+            downChart = tapOk ? chart_copy::selected_chart() : -1;
+            downIcon = cp.icon[0];
+            if (onChart && !tapOk)  // (every check named: a tap on the chart is never dropped without the reason)
+                LOG("[vr] handheld GamePad: a touch on the chart at %.0f, %.0f not followed: %s", double(te.u * handheld::kScreenPixelsX),
+                    double(te.v * handheld::kScreenPixelsY), !panel ? panelWhy : "the tablet not held (coming out or going back)");
+            // the paging arrows: one press, one page (g_hhArrowPress, filter_pad)
+            const float pad = 6.0f / float(handheld::kScreenPixelsX);
+            g_hhArrowPress = panel && cp.arrows && !onChart && (inside(cp.arrowL, te.u, te.v, pad) || inside(cp.arrowR, te.u, te.v, pad));
+            if (g_hhArrowPress)
+                LOG("[vr] handheld GamePad: the %s paging arrow pressed: the game sees the press for %d pad reads (one page)",
+                    inside(cp.arrowL, te.u, te.v, pad) ? "left" : "right", kArrowReads);
+        }
+        if (!te.touching && !te.down) g_hhArrowPress = false;
+        if (te.up && !open && tapOk) {
+            const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - downAt).count();
+            const float moved = std::hypot((te.u - downU) * float(handheld::kScreenPixelsX), (te.v - downV) * float(handheld::kScreenPixelsY));
+            const int chartNow = chart_copy::selected_chart();
+            const bool paged = chartNow != downChart || !panel || std::fabs(cp.icon[0] - downIcon) * float(handheld::kScreenPixelsX) > 3.0f;
+            const float pad = 20.0f / float(handheld::kScreenPixelsX);
+            const bool onChart = panel && on_chart(te.u, te.v, pad);
+            const char* why = !g_hh.held() ? "the tablet not held" : ms > 700.0f ? "held over 0.7 s" : moved > 60.0f ? "moved over 60 pixels"
+                              : paged ? "the game paged the charts" : !onChart ? "let go off the chart" : downChart < 0 ? "no chart selected" : nullptr;
+            int square = 0, kind = 0;
+            aspect::ChartLive live;
+            if (!why && !chart_copy::chart_square(downChart, square, kind)) why = "the chart not in the game's chart table";
+            if (!why && !aspect::chart_live(live)) why = "the chart's parts not drawn yet";
+            if (!why && !chart_copy::compose(downChart, square, live)) why = "no sea square for this chart (not a treasure chart)";
+            if (why) {
+                LOG("[vr] handheld GamePad: a touch on the chart (%.0f, %.0f to %.0f, %.0f, %.0f ms, moved %.0f px) not taken as a "
+                    "tap: %s", double(downU * handheld::kScreenPixelsX), double(downV * handheld::kScreenPixelsY),
+                    double(te.u * handheld::kScreenPixelsX), double(te.v * handheld::kScreenPixelsY), double(ms), double(moved), why);
+            } else {
+                open = true;
+                buzz(finger, 0.3f, 0.02f);
+                LOG("[vr] handheld GamePad: the chart copy shown (chart %d, kind %d, sea square %d; tapped %.0f ms, moved %.0f px; "
+                    "the treasure mark %s at %.0f, %.0f of the chart; its X closes it)", downChart, kind, square, double(ms), double(moved),
+                    live.mark ? "shown" : "not shown by the game", double(live.markX), double(live.markY));
+            }
+        }
+        if (te.up) tapOk = false;
+        if (closing && !te.touching) closing = false;  // (the closing touch let go)
+        closeTouch = closing;
+        v.overlay = open;
+    }
+    // (2026-12-08) no touch reaches the game while the tablet shows the chart copy: the GamePad screen under it (the
+    // map screen) is unseen, and a touch there would press it. The X is handled above; g_hhTouching is read only by the
+    // pad's touch (filter_pad_controllers)
+    g_hhTouching = te.touching && !closeTouch && !v.overlay;
     g_hhU = te.u, g_hhV = te.v;
     v.hover = te.hover, v.touching = te.touching, v.u = te.u, v.v = te.v, v.distance = te.distance;
     v.linkK = kNow;
@@ -7060,7 +7355,7 @@ void update_laser(const Config& c, const xr::Views* head);  // (the aiming laser
 // a partner controlled (the Command Melody): the play's player 0 not Link (mPlayerInfo[0].mpPlayer, mpPlayerPtr[0])
 static bool command_mode() {
     const uint32_t pl = play();
-    const uint32_t player = pl ? ld32(pl + 0x5B2C) : 0, link = pl ? ld32(pl + 0x5B34) : 0;
+    const uint32_t player = pl ? ld32(pl + GI(0x5B2C)) : 0, link = pl ? ld32(pl + GI(0x5B34)) : 0;
     return player && link && player != link;
 }
 static void filter_pad_controllers(input::PadState& s) {
@@ -7110,8 +7405,9 @@ static void filter_pad_controllers(input::PadState& s) {
             {
                 const HeadStats hs = g_head.take_stats();
                 if (hs.walks)
-                    LOG("[vr] body under the head: %u standing steps moved, %u not all taken (%.0f of %.0f units); views "
-                        "held at his back %u times", hs.walks, hs.shortWalks, double(hs.taken), double(hs.wanted), hs.backHeld);
+                    LOG("[vr] body under the head: %u standing steps moved, %u not all taken (%.0f of %.0f units), %u on "
+                        "moving ground; views held at his back %u times", hs.walks, hs.shortWalks, double(hs.taken),
+                        double(hs.wanted), hs.carriedWalks, hs.backHeld);
                 if (hs.floorHeld)
                     LOG("[vr] view held above the ground Link stands on %u times (the head tracked lower than his feet)",
                         hs.floorHeld);
@@ -7281,7 +7577,11 @@ static void filter_pad_controllers(input::PadState& s) {
     // steer or move Link meanwhile. Its own binding (R) is not given there
     const bool thirdPlay = aspect::gameplay_camera() && !gfx::display_gamepad_menu_open() && !subject_zoom_view() &&
                            !conducting();
-    const bool gripDpad = left_grip_dpad(boatCtl, g_thirdPerson.load(), thirdPlay);
+    // (a Baba Bud's third person, switched from first person for the jump: the grips stay first person's, the right
+    // grip R, the item on it. 2026-12-06, a player's video in the Wind Temple: shot out of a bud, the right grip pressed
+    // for the Deku Leaf on R did nothing; the log showed the presses, taken there as the third-person D-pad's grip)
+    const bool budThird = g_budView.active && g_thirdPerson.load();
+    const bool gripDpad = left_grip_dpad(boatCtl, g_thirdPerson.load() && !budThird, thirdPlay);
     const int dpadSide = dpad_grip_side(boatCtl);
     const bool ghHolding = [] { std::lock_guard<std::mutex> lock(g_ghMu); return g_ghGrab.held; }();
     // (not while the God Hands are on in the Free Roam Camera: their grips take and hold, and the D-pad's buttons pressed
@@ -7351,7 +7651,13 @@ static void filter_pad_controllers(input::PadState& s) {
     // On foot (since 2026-11-10, asked for): the right grip is the D-pad (held, the left stick picks; outside play, an
     // event or a menu, the right grip alone is D-pad up, the Wind Waker), the left grip held is the game's block, ZR
     // (Link crouches behind the shield, as the original game's R). On the boat the right grip is the D-pad too
-    if (g_thirdPerson.load()) {
+    if (budThird) {
+        static bool budGripWas = false;
+        const bool budGrip = (held & (1u << int(Action::MainGrip))) != 0;
+        if (budGrip != budGripWas)
+            LOG("[vr] Baba Bud: the right grip %s", budGrip ? "held: R (the item on R, as in first person)" : "let go");
+        budGripWas = budGrip;
+    } else if (g_thirdPerson.load()) {
         const Action leftGrip = c.leftHanded ? Action::MainGrip : Action::OffGrip;
         const Action rightGrip = c.leftHanded ? Action::OffGrip : Action::MainGrip;
         held &= ~(1u << int(leftGrip));
@@ -7969,6 +8275,7 @@ static void filter_pad_controllers(input::PadState& s) {
             g_haveWanted = true;
         }
     }
+    g_moveSlide = {};
     if (g_baton.conducting()) {
         float x = 0, y = 0;
         baton_stick(baton.dir[0], x, y);  // the note: a full push its way (not scaled by vr.moveSpeed)
@@ -8039,6 +8346,8 @@ static void filter_pad_controllers(input::PadState& s) {
                 l && g_link.valid ? double(float(ldf32(l + kPos + 4))) : 0.0);
         }
         g_backSlide = {};
+        // (the stick as back_slide's slide, for the light arrow's guard on the final battle's stage: g_guardStep)
+        if (haveHead) g_moveSlide = rotate(yaw_quat(yaw_of(head.head.orientation)), Vec3{move.x, 0, -move.y}) * c.moveSpeed;
         // (not on the boat: seen in the player's log, 2026-11-06, "moving while aiming: Link moved by the stick (action
         // 0x8D)" with the bow at the tiller; VR's slide would move him off his seat)
         const bool aimStep = !step && g_stickPushed && haveHead && g_head.calibrated() && first_person_play() &&
@@ -8101,6 +8410,8 @@ static void filter_pad_controllers(input::PadState& s) {
                             g_input.hand[off].active && g_held.shieldOnHand;
         if (!usable) {
             down = holding = haveUpRef = false;
+            if (g_guardStep) LOG("[vr] shield: moving at normal speed while crouched ends (the shield not usable)");
+            g_guardStep = false;
         } else {
             const Vec3 rel = rotate(conjugate(yaw_quat(g_bodyYaw)), g_input.hand[off].grip.position - head.head.position);
             // the motion, not fixed heights (a play test: only 5 of many lowers and raises reached 0.55 m down and back
@@ -8266,8 +8577,82 @@ static void filter_pad_controllers(input::PadState& s) {
                 LOG("[vr] shield: %s", lockedGuard ? "raised and locked on: the guard (ZR held)"
                                                    : attacking ? "an attack: the guard let go for it" : "the locked-on guard ends");
             lockedGuardWas = lockedGuard;
-            if (guardGrip || lockedGuard) s.buttons |= pad::kZR;
+            // a light arrow coming at him (g_incomingArrow: Zelda's in the final battle): the shield guards while it flies,
+            // so the arrow stays guardable and the game reflects it off the Mirror Shield. (2026-12-09, the owner's play log:
+            // two light arrows struck the shield's face dead centre with the hand 0.52 and 0.53 m under the head, just past
+            // the lowered height kShieldDown, and shocked him: "the shield was up at the arrows distance ... why would you
+            // expect a player to raise it higher than that?"; "it should just be for this fight") On the final battle's
+            // stage, raised or lowered: where the shield is decides; elsewhere the shield must be raised, as before. The
+            // guard only makes the arrow guardable; whether it is blocked stays the tracked shield's own check
+            // (shield_check: the panel, and on the final battle's stage under it to the floor), so an arrow the shield
+            // is not in front of still hits
+            const char* stageNow = stage_name();
+            const bool finalBattle = stageNow && std::strncmp(stageNow, kFinalBattleStage, 8) == 0;
+            const bool arrowGuard = (!down || finalBattle) && g_incomingArrow.closing &&
+                                    step <= g_incomingArrow.closing + kIncomingArrowHold;
+            static bool arrowGuardWas = false;
+            if (arrowGuard != arrowGuardWas)
+                LOG("[vr] shield: %s", arrowGuard ? (down ? "against the light arrow, the shield held low: the guard (ZR held) "
+                                                            "while it comes (where the shield is decides the block)"
+                                                          : "raised against the light arrow: the guard (ZR held) while it comes")
+                                                  : "the light arrow's guard ends");
+            arrowGuardWas = arrowGuard;
+            if (guardGrip || lockedGuard || arrowGuard) s.buttons |= pad::kZR;
+            // on the final battle's stage he keeps his speed while that guard crouches him: the stick moves him itself
+            // (back_slide), the game given none (with it the crouch is a crawl). Only the arrow's guard: the grip's block
+            // and the locked-on guard stay the game's
+            const bool guardStep = arrowGuard && !guardGrip && !lockedGuard && finalBattle;
+            if (guardStep != g_guardStep)
+                LOG("[vr] shield: %s", guardStep ? "the light arrow's guard on the final battle's stage: Link moved at his "
+                                                   "normal speed while crouched (the stick his, not the game's)"
+                                                 : "moving at normal speed while crouched ends");
+            g_guardStep = guardStep;
+            if (guardStep) {
+                s.lx = s.ly = 0;
+                g_stickBack = false;
+                g_backSlide = g_moveSlide;
+            }
 
+        }
+        // No lock-on with the bow or the boomerang in his hand (first person; reported with a video, 2026-12-07: locked
+        // on first, then the bow taken out: the arrow apart from the string; the boomerang: no targets to mark). Locked
+        // on the game uses their locked-on versions, the bow's 0x95 and the boomerang's 0x81, where VR archery never
+        // measures the bow in the hand (only in the aim 0x94, bow_aim_proc) and the boomerang has no reticles (only in
+        // 0x80). ZL is not given while either is held (hold targeting: the lock ends); still locked on kNoLockPress
+        // steps later (switch targeting), one press of ZL lets it go. The re-lock presses are cancelled meanwhile
+        {
+            constexpr uint64_t kNoLockPress = 2;
+            static uint64_t withheldFrom = 0, pressedAt = 0;
+            const uint32_t lk = g_link.link && g_link.valid ? g_link.link : 0;
+            const uint16_t handItem = lk ? ld16(lk + 0x69B0) : 0;
+            const bool noLock = lk && first_person_play() && (bow_in_hand(handItem) || handItem == kItemBoomerang);
+            if (noLock) {
+                if (!withheldFrom) {
+                    withheldFrom = step;
+                    pressedAt = 0;
+                    if (locked_on(lk))
+                        LOG("[vr] lock-on: let go, the %s taken out (action 0x%X); ZL not given while it is held",
+                            handItem == kItemBoomerang ? "boomerang" : "bow", unsigned(ld32(lk + kCurProc)));
+                }
+                s.buttons &= ~pad::kZL;
+                g_lockLostAt = 0;
+                if (locked_on(lk) && step >= withheldFrom + kNoLockPress && (!pressedAt || step >= pressedAt + 15)) {
+                    s.buttons |= pad::kZL;  // (switch targeting: a press lets go; one try every 0.5 s while it holds)
+                    pressedAt = step;
+                    LOG("[vr] lock-on: still locked on with ZL let go (switch targeting): ZL pressed once to let go");
+                }
+                static uint32_t procWas = 0;
+                static bool lockWas = false;
+                const uint32_t proc = ld32(lk + kCurProc);
+                const bool lockNow = locked_on(lk);
+                if (lockWas && !lockNow) LOG("[vr] lock-on: gone with the %s in hand (action 0x%X)",
+                                             handItem == kItemBoomerang ? "boomerang" : "bow", unsigned(proc));
+                if (proc != procWas && step <= withheldFrom + 60 && (procWas == 0x95 || procWas == 0x81))
+                    LOG("[vr] lock-on: the item's action 0x%X -> 0x%X after the lock let go", unsigned(procWas), unsigned(proc));
+                procWas = proc, lockWas = lockNow;
+            } else {
+                withheldFrom = 0;
+            }
         }
         if (g_lockLostAt && (s.buttons & pad::kZL) && first_person_play()) {
             if (g_relockTries < kRelockTries && step >= g_lockLostAt + kRelockFirst + kRelockEvery * g_relockTries) {
@@ -8788,9 +9173,14 @@ bool rope_catch_blocked(Cpu* cpu, uint32_t link) {
     }
     return true;
 }
+// (a vine wall: the way Link faced as he took hold, controlled_angle_hook; off as soon as he is in any other action)
+bool g_onVine = false;
+int16_t g_vineFacing = 0;
 int16_t controlled_angle_hook(int16_t original) {
     if (!running()) return original;
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_link.valid || !g_link.link || ld32(g_link.link + kCurProc) < 0x3D || ld32(g_link.link + kCurProc) > 0x40)
+        g_onVine = false;
     if (!g_head.calibrated() || !g_haveWanted || !g_haveCameraHeading || !aspect::gameplay_camera()) return original;
     if (g_thirdPerson.load()) return original;  // third person: the stick moves relative to the game's camera
     if (!g_stickPushed) {
@@ -8815,6 +9205,23 @@ int16_t controlled_angle_hook(int16_t original) {
             loggedProc = proc;
             LOG("[vr] movement: action 0x%X (%s): the stick from the way Link faces, wherever you look", proc,
                 proc <= 0x31 ? "a ledge" : proc <= 0x34 ? "pushing or pulling" : proc <= 0x3C ? "a ladder" : "a vine wall");
+        }
+        // (2026-12-05, a player's report with a video and log: "In first person you can't move left or right on the vines
+        // in the Earth Temple ... up and down though"; third person works. The log: CLIMB_MOVE_SIDE 0x40 entered 15 times,
+        // each followed by CLIMB_MOVE_UP_DOWN 0x3F, and "faced past 100 degrees from the view ... action 0x40") on a vine
+        // wall the stick is read against the way Link faced when he took hold of it (the wall), kept until he leaves it:
+        // read against his facing now, his body turning in the side move turned the stick's left or right into up or down,
+        // and the side move ended at once. WWHD_VR_VINE_LATCH=0: his facing now, as before
+        static const bool vineLatch = [] { const char* e = std::getenv("WWHD_VR_VINE_LATCH"); return !(e && *e == '0'); }();
+        const bool vine = proc >= 0x3D && proc <= 0x40;
+        if (vineLatch && vine) {
+            if (!g_onVine) {
+                g_onVine = true;
+                g_vineFacing = int16_t(ld16(g_link.link + kShapeAngleY));
+                LOG("[vr] movement: on a vine wall: the stick kept to the way Link faced as he took hold (%.0f degrees) "
+                    "until he leaves it", double(g_vineFacing) * 180.0 / 32768.0);
+            }
+            return controlled_angle(s16_to_radians(g_vineFacing), g_angleOffset);
         }
         return controlled_angle(s16_to_radians(int16_t(ld16(g_link.link + kShapeAngleY))), g_angleOffset);
     }
@@ -9037,7 +9444,21 @@ void link_arms(uint32_t link) {
     // own frame (his position and heading): through the stride's bob (measured 8 to 17 units a second; a 9-unit dead zone),
     // following real changes of posture over 0.3 s. Only where his bones are drawn changes, never his position,
     // collision or animation; third person and events show the game's own.
-    if (running() && play_view() && !g_thirdPerson.load() && !c.showBody) {
+    // Not while he crouches or crawls (daPyProc CROUCH_DEFENSE 0x0C to CRAWL_END 0x12): this runs inside his model's calc
+    // (jointCB1), and the game then takes his head's top from the head joint moved here (execute: mpCLModel->calc,
+    // mHeadTopPos from CL_JNT_HEAD_JNT + 40, checkRoofRestart at once). Ducking into a crawl the head drops fast and the
+    // hold, lagging 0.3 s, lifted the skeleton up to 12 units: in a crawl tunnel his head's top was then above the
+    // roof and the game's roof check voided him out mid-crawl (CRAWL_MOVE 0x10; it skips only the crawl's start and
+    // end), a quarter heart lost: the owner's logs, the Windfall rat holes (stage Pnezumi) 2026-12-04 and 2026-12-06.
+    // The view follows those postures anyway (eye_height_follows); the hold starts afresh after them
+    const uint32_t holdProc = ld32(link + kCurProc);
+    const bool lowPosture = holdProc >= 0x0C && holdProc <= 0x12;
+    if (lowPosture && g_bodySeeded) {
+        g_bodySeeded = false;
+        LOG("[vr] body hold: off while Link crouches or crawls (action 0x%X): his head as the game animates it, for its "
+            "roof check", holdProc);
+    }
+    if (running() && play_view() && !g_thirdPerson.load() && !c.showBody && !lowPosture) {
         const uint16_t n = ld16(block + 0x2C);
         const Vec3 head = read(kHeadJointIndex).pos;
         const Vec3 fwd = heading_dir(stepHeading), right = heading_right(stepHeading);
@@ -9194,13 +9615,19 @@ void link_arms(uint32_t link) {
         // hands' gap changes in the animation (procHangMove: mNormalSpeed from mLeftHandPos and mRightHandPos, read from
         // the hand joints right after this hook); at the controllers that gap hardly changed, and he could not move left
         // or right in first person (a player's video, 2026-11-09: "Can't Ledge Shimmy")
-        const bool hanging = hang_proc(armProc);
+        // (2026-12-05, a player's report and two logs: "In first person you can't move left or right on the vines in the
+        // Earth Temple ... up and down though", third person works; Link stayed in CLIMB_MOVE_SIDE 0x40 for seconds without
+        // moving, the arms re-aimed to the controllers meanwhile) on a vine wall (CLIMB_UP_START 0x3D .. CLIMB_MOVE_SIDE
+        // 0x40) too: the game's pose, his hands on the vines, as on a ledge
+        const bool vineWall = armProc >= 0x3D && armProc <= 0x40;
+        const bool hanging = hang_proc(armProc) || vineWall;
         const bool tracked = haveHead && hand.active && !carrying && !facesAway && !hanging;
         {
             static bool wasTracked[2] = {};
             if (tracked != wasTracked[side]) {
                 wasTracked[side] = tracked;
                 const char* why = tracked ? "follows the controller again"
+                                  : hanging && vineWall ? "stops: Link climbs a vine wall (the game's pose: his hands move him along it)"
                                   : hanging ? "stops: Link hangs from a ledge (the game's pose: his hands move him along it)"
                                   : carrying ? "stops: Link carries something overhead (the game's carry pose)"
                                   : facesAway ? "stops: Link faces away from the head (walking backwards)"
@@ -9217,11 +9644,11 @@ void link_arms(uint32_t link) {
                 if (!tracked && g_armsOk && c.armIK && g_head.calibrated() && g_input.valid && !play_view()) {
                     // which of normal play's conditions failed (aspect.cpp play_camera) and Link's action: a Quest 3
                     // report had both arms drop and Link stop while walking backwards, with no log of why
-                    const uint32_t pl = play(), l = ld32(pl + 0x5B34);
+                    const uint32_t pl = play(), l = ld32(pl + GI(0x5B34));
                     LOG("[vr] %s arm: not normal play: Link's action 0x%X, event %u, controlled %d, flags 5BB2 %u 5BB3 %u "
                         "514C %u, 101F36CC %u, 101EA069 %u", side ? "right" : "left", l ? ld32(l + kCurProc) : 0u,
-                        unsigned(ld8(pl + 0x5292)), int(l && ld32(pl + 0x5B2C) == l), unsigned(ld8(pl + 0x5BB2)),
-                        unsigned(ld8(pl + 0x5BB3)), unsigned(ld8(pl + 0x5140 + 12)), unsigned(ld32(GD(0x101F36CC))),
+                        unsigned(ld8(pl + 0x5292)), int(l && ld32(pl + GI(0x5B2C)) == l), unsigned(ld8(pl + GI(0x5BB2))),
+                        unsigned(ld8(pl + GI(0x5BB3))), unsigned(ld8(pl + 0x5140 + 12)), unsigned(ld32(GD(0x101F36CC))),
                         unsigned(ld8(GD(0x101EA069))));
                 }
             }
@@ -9853,6 +10280,15 @@ constexpr uint32_t kHookshotTopMtx = 0xD778;       // daHookshot_c's top matrix 
 constexpr float kHookshotRestUnits = 50.0f;        // the actor's top this near the tip's rest: in the barrel (resting it reads
                                                   // 0 or 21.9 on alternate draws; fired, 100 and more)
 struct HookshotTip { bool rest = false; Joint local; } g_hookshotTip;
+// (2026-12-06) the hookshot's pull, step by step (hook_pull_diag_*: a player's video, Link through the Wind Temple's wall
+// at a target); the tip's writes counted here
+struct HookPullDiag {
+    Vec3 before{}, lastAfter{};
+    bool haveLast = false;
+    uint32_t procBefore = 0;
+    uint64_t tailUntil = 0;
+    int lines = 0, tipWrites = 0, tipMisread = 0;
+} g_hookDiag;
 // (2026-11-15) the hookshot's muzzle and barrel, from its model in the game's files (Link.bfres "hookshot", read with
 // gcmodel_tool extents): the barrel's mesh runs along the model's +X from -7.66 to 24.27 units, centred on its Y and Z
 // axes; its front end, (24.27, 0, 0), is the hookshot's point (the hook's head, X -0.79 to 18.00 on its tip joint,
@@ -9874,7 +10310,15 @@ void hookshot_tip_begin(uint32_t link) {
     g_hookshotTip.local.rot = normalize(conjugate(root.rot) * tip.rot);
     g_hookshotTip.local.scale = tip.scale;
     g_hookshotTip.local.pos = rotate(conjugate(root.rot), tip.pos - root.pos);
-    g_hookshotTip.rest = length(actorTip - tip.pos) < kHookshotRestUnits;
+    // (2026-12-06, a player's log: through every pull "out ... 900 units" and "in the barrel ... 0.0 units" alternated,
+    // 578 times each: on a draw without a new calculation the tip joint still held the game's last setting, the hook's
+    // own place, so the hook far out read as resting, and hookshot_tip_end put the tip back by the hand) resting also
+    // needs the hook near the hookshot's own muzzle, from its root as the game calculated it (kHookMuzzleX on +X)
+    const Vec3 muzzle = root.pos + rotate(root.rot, Vec3{kHookMuzzleX * root.scale.x, 0, 0});
+    const bool nearTip = length(actorTip - tip.pos) < kHookshotRestUnits;
+    const bool nearMuzzle = finite(muzzle) && length(actorTip - muzzle) < 2.0f * kHookshotRestUnits;
+    if (nearTip && !nearMuzzle) ++g_hookDiag.tipMisread;
+    g_hookshotTip.rest = nearTip && nearMuzzle;
     static int logged = -1;
     if (int(g_hookshotTip.rest) != logged) {
         logged = int(g_hookshotTip.rest);
@@ -9899,6 +10343,7 @@ void hookshot_tip_end(uint32_t link) {
     matrix_from_joint(tip, m);
     for (int i = 0; i < 12; ++i) stf32(mtx + kHookshotTip * 48 + i * 4, m[i]);
     st16(block + kMtxBlockFlags, uint16_t(ld16(block + kMtxBlockFlags) | kMatricesChanged));
+    ++g_hookDiag.tipWrites;
 }
 
 // The shield in the off hand turned by its controller (docs/VR_HELD_ITEMS.md, "The shield's orientation"): flush with
@@ -11120,13 +11565,19 @@ bool frame_correct(uint32_t model, uint32_t n, uint32_t* w, float t) {
 // not these)
 void filter_pad(input::PadState& s) {
     filter_pad_controllers(s);
+    // (upstream v0.6 Automatic prompts follow the device in use: the VR controllers are a controller; without this a
+    // key or mouse button used last kept keyboard pictures on screen while playing with the VR controllers)
+    if (running()) input_map::note_controller_in_use();
     // the handheld GamePad's touch (update_handheld): the game's own touch screen, as the GamePad window's mouse is;
     // only while the finger is on it (otherwise the desktop's touch, or none, is left as it was)
-    if (g_hhTouching && running()) {
+    static int arrowReads = 0;
+    if (g_hhTouching && running() && !(g_hhArrowPress && arrowReads >= kArrowReads)) {
         s.touch = true;
         s.tx = std::clamp(g_hhU, 0.0f, 1.0f);
         s.ty = std::clamp(g_hhV, 0.0f, 1.0f);
+        if (g_hhArrowPress) ++arrowReads;  // (a paging arrow's press: released to the game after kArrowReads reads)
     }
+    if (!g_hhTouching || !g_hhArrowPress) arrowReads = 0;
     static uint32_t held = 0;
     if (!running()) {  // (the desktop: the overlay's own gate, as before)
         held = 0;
@@ -11187,7 +11638,7 @@ void logic_step_starting() {
     blade_push_step_start();  // (the blade's lean drawn last step put back before any actor's logic)
     if (!running()) return;
     log_culling_callback();
-    constexpr uint32_t kPlayPlayer0 = 0x5B2C;  // mPlayerInfo[0].mpPlayer
+    const uint32_t kPlayPlayer0 = GI(0x5B2C);  // mPlayerInfo[0].mpPlayer
     constexpr uint32_t kPadTrigger = 0x18, kTrigB = 0x2, kTrigReturn = 0x20;
     const uint32_t pl = play();
     const uint32_t pad = ld32(GD(0x101F5088));  // the game pad's state (as mods/turbo.cpp)
@@ -11324,6 +11775,7 @@ struct Pushed {
     bool haveFloor = false;
     float overFloor = NAN, floorY = 0;
     bool groundEnemy = true, groundSet = false;  // (on the floor or under gravity when first touched: not a flier)
+    bool frozen = false, frozenLogged = false;   // (an enemy frozen by an ice arrow: blade_push_before)
     // what was asked of the game last step and what it did
     Vec3 lastAdded;        // our part of its push field last step (taken back out where the game does not clear it)
     Vec3 asked;            // our move last step (along the floor, and the vertical)
@@ -11349,6 +11801,13 @@ struct Pushed {
 };
 constexpr int kPushedMax = 24;
 Pushed g_pushed[kPushedMax];
+// (2026-12-07, the owner: "regular enemies also tip over too ... make sure no enemy can tip over") the kinds whose own
+// code set their tilt (shape angle x or z) while our lean was on: our lean was then never put back (blade_push_step_start
+// puts it back only where the angle is still ours) and each push step added another, until the enemy lay on its side.
+// Such a kind gets no lean from then on (as the flying enemies' list), found at run time for every enemy
+bool g_ownTilt[0x10000] = {};
+// (no lean onto a body already tilted this far about x or z, whatever tilted it: a lean never adds up past it)
+constexpr int16_t kLeanTiltMax = int16_t(30.0f * 32768.0f / 180.0f);
 // the debug view's contact
 struct PushDebug {
     bool on = false;
@@ -11397,9 +11856,27 @@ void blade_push_step_start() {
         if (!p.leanOn) continue;
         p.leanOn = false;
         if (!guest_ok(p.actor, kActorShapeZ + 2)) continue;
-        // (only where the actor left our value: if its own code set its angle meanwhile, that stays)
-        if (int16_t(ld16(p.actor + kActorShapeX)) == p.wroteX) st16(p.actor + kActorShapeX, uint16_t(int16_t(p.wroteX - p.leanX)));
-        if (int16_t(ld16(p.actor + kActorShapeZ)) == p.wroteZ) st16(p.actor + kActorShapeZ, uint16_t(int16_t(p.wroteZ - p.leanZ)));
+        // (where the actor left our value: put back exactly. Where its own code set the angle meanwhile: our lean taken
+        // off what it made of it while that is still nearer the leaned value than the one before our lean (it smoothed
+        // or added to our value), left as it is when the actor put it back itself; and that kind leans no more, g_ownTilt)
+        const int16_t nowX = int16_t(ld16(p.actor + kActorShapeX)), nowZ = int16_t(ld16(p.actor + kActorShapeZ));
+        bool own = false;
+        auto put_back = [&](uint32_t off, int16_t now, int16_t wrote, int16_t lean) {
+            if (now == wrote) { st16(p.actor + off, uint16_t(int16_t(wrote - lean))); return; }
+            if (!lean) return;
+            own = true;
+            const int16_t before = int16_t(wrote - lean);
+            if (std::abs(int(int16_t(now - wrote))) < std::abs(int(int16_t(now - before))))
+                st16(p.actor + off, uint16_t(int16_t(now - lean)));
+        };
+        put_back(kActorShapeX, nowX, p.wroteX, p.leanX);
+        put_back(kActorShapeZ, nowZ, p.wroteZ, p.leanZ);
+        if (own && !g_ownTilt[uint16_t(p.name)]) {
+            g_ownTilt[uint16_t(p.name)] = true;
+            LOG("[vr push] kind %04X (actor %08X) sets its own tilt: no lean from the push from now on (x %d -> %d, z %d -> %d "
+                "in its step; our lean %d, %d)", unsigned(uint16_t(p.name)), p.actor, int(p.wroteX), int(nowX), int(p.wroteZ),
+                int(nowZ), int(p.leanX), int(p.leanZ));
+        }
     }
 }
 
@@ -11477,11 +11954,81 @@ void blade_push_blocks(Cpu* cpu, uint32_t link, const PushBlade& b, int tool) {
 // these (the extras) are not on the list, so left alone too. Push blocks take the game's own push (blade_push_blocks)
 constexpr uint32_t kActorAttention = 0x39C;  // fopAc_ac_c attention flags
 constexpr uint32_t kAttnFlagEnemy = 0x4, kAttnFlagTalk = 0x2 | 0x8, kAttnFlagCarry = 0x10;
+// (2026-12-05) the companions Link carries, by the game's own object name table (dStage_searchName 025C109C: entries
+// {name[8], process u16, subtype u8}): Medli "Md1", Makar "Cb1". Read once, at the first push step (blade_push_before)
+int16_t g_companionKinds[2] = {-1, -1};
+bool g_companionsRead = false;
+int16_t g_phantomGanonKind = -1;  // (read_companion_kinds: by his name in the game's table)
+void read_companion_kinds(Cpu* cpu) {
+    if (g_companionsRead || !cpu) return;
+    g_companionsRead = true;
+    static const uint32_t scratch = mem::host_alloc(16, 16);
+    if (!scratch) return;
+    // (2026-12-08) and Phantom Ganon, Fganon (d_a_fganon): a ghost the blade goes through, as a Poe (ghost_kind)
+    const char* names[3] = {"Md1", "Cb1", "Fganon"};
+    int16_t kinds[3] = {-1, -1, -1};
+    const Cpu saved = *cpu;
+    for (int i = 0; i < 3; ++i) {
+        std::memset(mem::ptr(scratch), 0, 16);
+        std::memcpy(mem::ptr(scratch), names[i], std::strlen(names[i]));
+        const uint32_t entry = guest_call(cpu, GC(0x025C109C), {scratch});
+        if (entry && guest_ok(entry, 12)) kinds[i] = int16_t(ld16(entry + 8));
+    }
+    *cpu = saved;
+    g_companionKinds[0] = kinds[0], g_companionKinds[1] = kinds[1];
+    g_phantomGanonKind = kinds[2];
+    LOG("[vr push] companions never pushed: Medli (Md1) kind %04X, Makar (Cb1) kind %04X (the game's object name table; "
+        "Medli 016F also by her kind)", unsigned(uint16_t(g_companionKinds[0])), unsigned(uint16_t(g_companionKinds[1])));
+    if (g_phantomGanonKind >= 0)
+        LOG("[vr push] ghosts never pushed: Poe 00D4, Wizzrobe 00D0, Phantom Ganon (Fganon) kind %04X",
+            unsigned(uint16_t(g_phantomGanonKind)));
+    else
+        LOG("[vr push] ghosts never pushed: Poe 00D4, Wizzrobe 00D0; Phantom Ganon (Fganon) not found in the object name table");
+}
+// the kinds seen as enemies (their attention's enemy flag), to know one frozen by an ice arrow (frozen_enemy)
+int16_t g_enemyKindsSeen[64] = {};
+int g_enemyKindsN = 0;
+void note_enemy_kind(int16_t kind) {
+    for (int i = 0; i < g_enemyKindsN; ++i)
+        if (g_enemyKindsSeen[i] == kind) return;
+    if (g_enemyKindsN < 64) g_enemyKindsSeen[g_enemyKindsN++] = kind;
+}
+// (2026-12-06, a player's video and log: a Moblin frozen by an ice arrow, the game's "Pick Up" on it, was lifted by the
+// push (9.4 units a step), given back mid-air, and its frozen self moved it down 10 units a step with no floor stop; it
+// tipped over and lay half under the floor) frozen: the game lets Link carry it (the carry flag, which let the push in) and
+// it is an enemy (its enemy flag, or its kind seen with it)
+bool frozen_enemy(uint32_t actor) {
+    const uint32_t attn = ld32(actor + kActorAttention);
+    if (!(attn & kAttnFlagCarry)) return false;
+    if (attn & kAttnFlagEnemy) return true;
+    const int16_t kind = int16_t(ld16(actor + kActorName));
+    for (int i = 0; i < g_enemyKindsN; ++i)
+        if (g_enemyKindsSeen[i] == kind) return true;
+    return false;
+}
 bool push_allowed(uint32_t actor) {
     const uint32_t attn = ld32(actor + kActorAttention);
     const int16_t kind = int16_t(ld16(actor + kActorName));
+    if (attn & kAttnFlagEnemy) note_enemy_kind(kind);
     const bool throwable = kind == 0x1C5 || kind == 0x1C6 || kind == 0x1C7 || kind == 0x1C8;
-    const bool ok = !(attn & kAttnFlagTalk) && ((attn & (kAttnFlagEnemy | kAttnFlagCarry)) || throwable);
+    // (2026-12-05, the owner with a log: "our do not push NPC logic isnt working, Medli still gets pushed": Medli, kind
+    // 016F, was left alone at first (attention flags 0), then pushed and lifted once Link could carry her in the Earth
+    // Temple: her carry flag let her in as a thing he can carry, and she has no talk flag then) a companion Link carries
+    // is a character, never pushed, whatever her flags
+    // Medli and Makar: by the game's name table (read_companion_kinds), Medli also by the kind seen in the log
+    const bool companion = kind == 0x16F || (kind >= 0 && (kind == g_companionKinds[0] || kind == g_companionKinds[1]));
+    // (2026-12-05, the owner with a log: "ghost enemies like the poes can be pushed too, they are ghosts so we should put
+    // them on the ignore list": 104 push lines on kind 00D4 in the Earth Temple) a Poe (profile 0xD4, daPw_c; aspect.cpp
+    // kPoe) is a ghost: the blade goes through it, never pushed
+    // The Wizzrobe too (asked for the same day, "like the ghost Poes": it floats and warps), profile 0xD0
+    // (story_enemies_more.h's Wizzrobe row; its fireballs are the same class, left alone with it)
+    const bool wizzrobe = kind == 0xD0;
+    // (2026-12-08, the owner: "we need to add one more ghost enemy in there, Phantom Ganon") Fganon (d_a_fganon), kind
+    // 00F1 (the game's object name table in cking.rpx, 101EE274; the same table gives Medli 016F), also by his name there
+    // (read_companion_kinds); his energy balls are another actor (Fgmahou), still pushed as before
+    const bool phantomGanon = kind == 0xF1 || (g_phantomGanonKind >= 0 && kind == g_phantomGanonKind);
+    const bool ghost = kind == 0xD4 || wizzrobe || phantomGanon;
+    const bool ok = !companion && !ghost && !(attn & kAttnFlagTalk) && ((attn & (kAttnFlagEnemy | kAttnFlagCarry)) || throwable);
     if (!ok) {  // (each kind once: what it was left alone as)
         static int16_t logged[64] = {};
         static int n = 0;
@@ -11490,7 +12037,11 @@ bool push_allowed(uint32_t actor) {
         if (!seen && n < 64) {
             logged[n++] = kind;
             LOG("[vr push] actor %08X (kind %04X) left alone by the push: %s (attention flags %08X)", actor,
-                unsigned(uint16_t(kind)), (attn & kAttnFlagTalk) ? "a character Link can talk to"
+                unsigned(uint16_t(kind)), phantomGanon ? "Phantom Ganon: a ghost, the blade goes through him, as a Poe"
+                                          : wizzrobe ? "a Wizzrobe (or its fireball): the blade goes through it, as a Poe"
+                                          : ghost ? "a ghost (a Poe): the blade goes through it"
+                                          : companion ? "a companion (Medli or Makar), a character even when he can carry them"
+                                          : (attn & kAttnFlagTalk) ? "a character Link can talk to"
                                           : "not an enemy, a thing he can carry or a throwable (an extra, a scenery actor)",
                 attn);
         }
@@ -11501,6 +12052,7 @@ bool push_allowed(uint32_t actor) {
 void blade_push_before(Cpu* cpu, uint32_t ccs) {
     for (Pushed& p : g_pushed) p.have = false, p.top = -1e9f, p.inCo = false;
     if (!running() || !ccs) return;
+    read_companion_kinds(cpu);
     const uint64_t step = interp::logic_steps();
     // (the push field: the game zeroes it this step, in cCcS::ClrCoHitInf 0200D3B8 at the start of its collision pass,
     // only for the bodies in its push list; for the rest our last step's is taken back out now, after the actor's execute
@@ -11616,6 +12168,13 @@ void blade_push_before(Cpu* cpu, uint32_t ccs) {
             p->radius = body.radius;
             p->name = int16_t(ld16(actor + kActorName));
             p->weight = ld8(stts + kSttsWeight);
+            p->frozen = frozen_enemy(actor);
+            if (p->frozen && !p->frozenLogged) {
+                p->frozenLogged = true;
+                LOG("[vr push] actor %08X (kind %04X) frozen (the game lets Link carry it): pushed along the floor only, "
+                    "kept on it and upright (attention flags %08X)", actor, unsigned(uint16_t(p->name)),
+                    ld32(actor + kActorAttention));
+            }
             {
                 // (the shield: marked so, and the blade in front of the enemy, within 45 degrees of its facing)
                 const uint32_t sp = target ? ld32(obj + kObjShieldSPrm) : 0;
@@ -11744,7 +12303,14 @@ void blade_push_before(Cpu* cpu, uint32_t ccs) {
             vi.ownVy = p.ownVy;
             vi.ownGravity = std::isfinite(ownGravity) ? ownGravity : 0.0f;
             vi.aboveStart = p.baseSet ? pos.y - p.baseY : NAN;
-            if (p.immovable || !p.tookEver) {
+            if (p.frozen) {
+                // a frozen enemy: never lifted and never left in the air (its frozen self falls with no floor stop): held
+                // on the floor, put back onto it when off it either way
+                p.moveY = p.haveFloor && std::isfinite(p.overFloor) && std::fabs(p.overFloor) < 40.0f
+                              ? std::clamp(-p.overFloor, -20.0f, 20.0f) : 0.0f;
+                p.vertical = blade_push::Vertical::None;
+                p.state.falling = false, p.state.vy = 0;
+            } else if (p.immovable || !p.tookEver) {
                 // (never moved up or down before the game has moved it by our push: an upward strike's lift waits two
                 // steps for that proof, then is dropped)
                 p.moveY = 0, p.vertical = blade_push::Vertical::None;
@@ -11917,7 +12483,21 @@ void blade_push_after(Cpu* cpu) {
         p.checkAsk = moved > 0.01f;
         // turned by an off-centre push: its facing and its way of moving (only one the game has moved by our push)
         const bool moves = p.tookEver && !p.refuses && !p.immovable;
-        if (moves && std::fabs(p.resp.turnDeg) > 0.01f) {
+        // (2026-12-05, the owner: "pushing the bat enemy rotates them upside down, for this enemy lets make is to the push
+        // doesn't effect their orientation") the bat (kind 00D7) keeps its orientation: no turn, no lean. Its own code sets
+        // its body's tilt as it flies, so the lean we drew was not ours to put back at the next step (blade_push_step_start
+        // takes it off only where the angle is still ours) and stayed; each stagger's lean (up to staggerLeanDeg, 26
+        // degrees; 104 staggers in the owner's log) added to the last until it was upside down. The push still moves it
+        // (2026-12-05, the owner: "the Kargaroc, Keese, Peahat, are all flying enemies, and we should make sure they don't
+        // rotate when we push them, see what we did for bats") flying enemies keep their orientation: the Keese 00D7 (the
+        // "bat", normal and fire), the Peahat 00D1 (and the Seahat, the same class) and the Kargaroc 00B5 (the game's
+        // profiles: story_enemy_ownership.cpp descriptors, story_enemies_more.h the Kargaroc's row); the Bubble 00CF too
+        // (asked for, the Red Bubble: a flying skull; the Blue Bubble is the same class)
+        const uint16_t kindId = uint16_t(p.name);
+        // a frozen enemy too (2026-12-06: tipped over and lay half under the floor): its frozen self does not stand it up
+        const bool keepsOrientation =
+            p.frozen || kindId == 0x00D7 || kindId == 0x00D1 || kindId == 0x00B5 || kindId == 0x00CF;
+        if (moves && !keepsOrientation && std::fabs(p.resp.turnDeg) > 0.01f) {
             const int16_t d = int16_t(p.resp.turnDeg * 32768.0f / 180.0f);
             st16(p.actor + kActorAngleY, uint16_t(int16_t(ld16(p.actor + kActorAngleY)) + d));
             st16(p.actor + kActorShapeY, uint16_t(int16_t(ld16(p.actor + kActorShapeY)) + d));
@@ -11926,7 +12506,9 @@ void blade_push_after(Cpu* cpu) {
         // the lean, drawn this step only (its shape's angle about x and z, put back at the next step's start: its logic
         // never sees it; an actor that draws without its shape's angle simply does not lean)
         const int16_t lx = int16_t(p.state.leanX * 32768.0f / kPi), lz = int16_t(p.state.leanZ * 32768.0f / kPi);
-        if (moves && (lx || lz)) {
+        const int16_t tiltX = int16_t(ld16(p.actor + kActorShapeX)), tiltZ = int16_t(ld16(p.actor + kActorShapeZ));
+        const bool tilted = std::abs(int(tiltX)) > kLeanTiltMax || std::abs(int(tiltZ)) > kLeanTiltMax;
+        if (moves && !keepsOrientation && !g_ownTilt[kindId] && !tilted && (lx || lz)) {
             p.leanX = lx, p.leanZ = lz;
             p.wroteX = int16_t(int16_t(ld16(p.actor + kActorShapeX)) + lx);
             p.wroteZ = int16_t(int16_t(ld16(p.actor + kActorShapeZ)) + lz);
@@ -12055,14 +12637,31 @@ int shield_check(uint32_t atInf, uint32_t tgInf) {
     const float speed = finite(v) ? length(v) : 0.0f;
     const bool intoFace = speed > 0.01f && dot(v, p.face) < 0.0f;
     const bool front = midAlong > 0.0f || intoFace;
-    const bool blocked = meets && front;
+    // (2026-12-09, the owner: "no light arrows can pass below the shield"; "just for this fight you can extend the light
+    // arrow block for the shield all the way to the floor") on the final battle's stage (GTower), a light arrow coming
+    // at him (g_incomingArrow: Zelda's; its attack's collider at the arrow's +0x4B8) is blocked by the shield and by
+    // everything under it to the floor: from the front, the box's point nearest the shield's centre no higher than the
+    // centre and no farther beside it, flat, than the shield's own reach (kShieldRadius + kReach). Past the side it
+    // still passes; every other attack, and anywhere else, stays the panel's
+    constexpr uint32_t kArrowAtCps = 0x4B8;
+    const char* stageNow = stage_name();
+    const bool finalBattle = stageNow && std::strncmp(stageNow, kFinalBattleStage, 8) == 0;
+    const bool lightArrow = finalBattle && g_incomingArrow.arrow && atInf == g_incomingArrow.arrow + kArrowAtCps;
+    bool under = false;
+    if (lightArrow && front && !meets) {
+        const Vec3 off = q - p.centre;
+        const Vec3 flat = off - p.face * dot(off, p.face);  // (across the face)
+        const float beside = std::sqrt(flat.x * flat.x + flat.z * flat.z);
+        under = off.y <= 0.0f && beside <= kShieldRadius + kReach;
+    }
+    const bool blocked = (meets && front) || under;
     static int lines = 0;
-    if (lines < 400) {
+    if (lines < 4000) {
         ++lines;
         LOG("[vr] shield check: %s (the attack %.1f units across the shield's face from its centre, %.1f in front of it; "
             "its centre %.1f in front, moving %s; box %.0f x %.0f x %.0f; radius %.0f)",
-            blocked ? "on the shield's front: blocked" : meets ? "on the shield but from behind: not blocked"
-                                                         : "missed the shield: not blocked",
+            under ? "a light arrow under the shield: blocked (to the floor, the final battle)" : blocked ? "on the shield's front: blocked"
+            : meets ? "on the shield but from behind: not blocked" : "missed the shield: not blocked",
             double(across), double(along), double(midAlong), intoFace ? "into the face" : speed > 0.01f ? "not into it" : "(no vector)",
             double(hi.x - lo.x), double(hi.y - lo.y), double(hi.z - lo.z), double(kShieldRadius));
     }
@@ -12119,10 +12718,6 @@ static void menu_pad(const xr::InputState& in, bool leftHanded, float* v) {
     const Action lX = leftHanded ? Action::MainPrimary : Action::OffPrimary, lY = leftHanded ? Action::MainSecondary : Action::OffSecondary;
     const Action lGrip = leftHanded ? Action::MainGrip : Action::OffGrip, rGrip = leftHanded ? Action::OffGrip : Action::MainGrip;
     const Action lTrig = leftHanded ? Action::MainTrigger : Action::OffTrigger, rTrig = leftHanded ? Action::OffTrigger : Action::MainTrigger;
-    v[face_input(kA)] = bit(rA);
-    v[face_input(kB)] = bit(rB);
-    v[face_input(kX)] = bit(lX);
-    v[face_input(kY)] = bit(lY);
     v[kPadLB] = bit(lGrip);
     v[kPadRB] = bit(rGrip);
     v[kPadLT] = bit(lTrig);
@@ -12137,6 +12732,10 @@ static void menu_pad(const xr::InputState& in, bool leftHanded, float* v) {
     v[kPadDDown] = ry < -0.6f ? 1.0f : 0.0f;
     v[kPadDLeft] = rx < -0.6f ? 1.0f : 0.0f;
     v[kPadDRight] = rx > 0.6f ? 1.0f : 0.0f;
+    // the menu's confirm / back / X / Y last (upstream's Menu confirm / back bindings, #858): bound to a shoulder, a
+    // trigger, a stick direction or the D-pad, they join that input's value instead of being overwritten by it
+    for (const auto& [action, from] : {std::pair{kA, rA}, std::pair{kB, rB}, std::pair{kX, lX}, std::pair{kY, lY}})
+        v[menu_input(action)] = std::max(v[menu_input(action)], bit(from));
 }
 
 // Each pass, before the game's (interp.cpp, game thread): while the VR menu is open the pass only draws (the game
@@ -12280,6 +12879,70 @@ void arrow_glow_shot(uint32_t arrow) {
 void arrow_glow_placed(uint32_t glow, uint32_t arrow) {
     g_arrowGlow = {};
     if (glow && arrow) g_arrowGlow = {glow, arrow, ld32(glow + kGlowModel)};
+    // (a light arrow coming at Link: g_incomingArrow)
+    const uint32_t link = g_link.link;
+    if (!glow || !arrow || !link || arrow == ld32(link + kKeptEquipActor)) return;
+    const Vec3 a = ld_vec(arrow + kPos), chest = ld_vec(link + kPos) + Vec3{0, 60.0f, 0};
+    if (!finite(a) || !finite(chest)) return;
+    const float d = length(a - chest);
+    const uint64_t step = interp::logic_steps();
+    IncomingArrow& in = g_incomingArrow;
+    // (2026-12-09, the owner: the crouch from the arrow's first sight, not after two) shot (its state 1; 0 while on a
+    // bow, Zelda's while she aims) and flying at him (its heading, from its angles as bow_aim reads them, within
+    // kShotAtLinkCos of the way to his chest): the guard begins at once. The closing speed below still counts from the
+    // next sight, should the state or the heading read otherwise
+    constexpr float kShotAtLinkCos = 0.82f;  // (about 35 degrees)
+    bool shotAtHim = false;
+    if (ld32(arrow + kArrowState) == 1 && d > 1.0f) {
+        const float ax = s16_to_radians(int16_t(ld16(arrow + kShapeAngleY - 2))),
+                    ay = s16_to_radians(int16_t(ld16(arrow + kShapeAngleY)));
+        const Vec3 heading{std::sin(ay) * std::cos(ax), -std::sin(ax), std::cos(ay) * std::cos(ax)};
+        shotAtHim = finite(heading) && dot(heading, (chest - a) * (1.0f / d)) >= kShotAtLinkCos;
+    }
+    auto coming = [&](const char* why) {
+        if (!in.closing || step > in.closing + kIncomingArrowHold)
+            LOG("[vr] shield: a light arrow %08X coming at Link, %.0f units away (%s; not his own): a raised shield guards",
+                arrow, double(d), why);
+        in.closing = step;
+    };
+    if (in.arrow != arrow) {
+        in = {arrow, step, d, 0, 0};
+        if (shotAtHim && d < kIncomingArrowRange) coming("first seen: shot and flying at him");
+        return;
+    }
+    if (step <= in.step) return;  // (another pass of the same step)
+    const float perStep = (in.dist - d) / float(step - in.step);  // nearer by, a step
+    if (perStep > 1.0f && perStep < kIncomingArrowSpeed && d < kIncomingArrowRange && in.slowLogged != arrow) {
+        in.slowLogged = arrow;
+        LOG("[vr] shield: a light arrow %08X nearing Link only %.1f units a step, %.0f units away (on a bow, not shot: "
+            "a shot one moves about 250): no guard", arrow, double(perStep), double(d));
+    }
+    if ((perStep >= kIncomingArrowSpeed || (shotAtHim && perStep > 0.0f)) && d < kIncomingArrowRange) {
+        in.slowLogged = 0;  // (the same actor is used again for her next arrow: its aim logged again)
+        coming(perStep >= kIncomingArrowSpeed ? "closing fast" : "shot and flying at him");
+    }
+    in.step = step;
+    in.dist = d;
+}
+// (2026-12-09, the owner: every deflected light arrow flies at Ganondorf) ShieldReflect sends the arrow at him only
+// when the attention system is locked onto him (02053B90 LockonTruth, 02053BA4 the lock-on actor is the one found);
+// otherwise along Link's facing plus his body's angle (+0x32A + 0x3D2, pitch +0x3D0), where in VR his facing follows
+// the head: a good deflection missed unless the player looked straight at him. The locked-on way also aims its pitch at
+// him, tells him of it (his +0xB0 set to 35), sets the arrow's timer (+0x724) and starts the effect (+0x728)
+bool reflect_to_ganon(uint32_t arrow, uint32_t ganon) {
+    if (!arrow || !ganon || !first_person_play()) return false;
+    LOG("[vr] light arrow %08X reflected off the shield: sent at Ganondorf %08X (the game's locked-on way)", arrow, ganon);
+    return true;
+}
+uint16_t reflect_yaw(uint32_t arrow, uint32_t link, uint32_t ganon, uint16_t gameYaw) {
+    if (!link || !ganon) return gameYaw;
+    const Vec3 from = ld_vec(link + kPos), to = ld_vec(ganon + kPos);
+    const float dx = to.x - from.x, dz = to.z - from.z;
+    if (!finite(from) || !finite(to) || dx * dx + dz * dz < 1.0f) return gameYaw;
+    const uint16_t yaw = uint16_t(int16_t(std::lround(std::atan2(dx, dz) * (32768.0f / kPi))));
+    LOG("[vr] light arrow %08X: heading %.0f degrees (Link's facing gave %.0f)", arrow,
+        double(int16_t(yaw)) * 180.0 / 32768.0, double(int16_t(gameYaw)) * 180.0 / 32768.0);
+    return yaw;
 }
 uint32_t parry_widen(uint32_t link, uint32_t saved[3]) {
     if (!link || !first_person_play()) return 0;
@@ -12705,6 +13368,11 @@ bool conducting_view() { return running() && conducting(); }
 // telescope's has, is shown while one is aimed, as the telescope's while looking through it)
 bool telescope_looking() { return subject_zoom_view(); }
 
+void hud_inset_size(float& inset, float& size) {
+    const Config c = config();
+    inset = c.hudInset;
+    size = c.hudSize;
+}
 bool hud_layout(float& inset, float& size) {
     inset = size = 1;
     if (!running() || !aspect::gameplay_camera() || subject_zoom_view() || gfx::display_gamepad_menu_open()) return false;
@@ -12809,6 +13477,114 @@ float free_distance(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to) {
     Vec3 at;
     if (!line_hit(cpu, link, from, to, at)) return -1;
     return length(Vec3{at.x - from.x, 0, at.z - from.z});
+}
+// (2026-12-06, a player's video: in the Wind Temple's tower, first person, a hookshot to a wall target put Link outside
+// the wall, where he fell and voided out, twice; the log had no place of his during a pull) each step of a pull
+// (HOOKSHOT_MOVE 0x84, HOOKSHOT_FLY 0x85) and 1.5 s after: where Link was before and after his logic, what moved him
+// between steps (outside his logic), where the hook is, and the game's own line check across his move at his waist:
+// the step he crosses a wall and what moved him then. At most 3000 lines a run
+// Spring diagnostic (2026-12-06, a player's video, "Look Up no Spring": on a Wind Temple spring in first person, the
+// Iron Boots taken off while looking straight up, Link was not launched until the view came back level). The spring
+// (daObjJump mode_l_u, HD 02366B04) sets Link's daPyFlg1_FORCE_VOMIT_JUMP (mNoResetFlg1 +0x3BC, bit 0x10) only if he
+// rides it as it springs up, and his step acts on it only in an action that calls checkNextMode (023F1524); it is
+// cleared at his step's end. Neither the spring nor that check reads the camera, so what looking up changes is on
+// his side: this logs, per step, for 10 s after each change of mNoResetFlg0 (+0x3B8: the Iron Boots' flag is one of
+// its bits) and around the force flag: his action before and after his step, the flags, his height, the head's pitch,
+// and how far VR moved him that step (the room-scale walk and the turn about his eyes, set_link_xz)
+constexpr uint32_t kNoResetFlg0 = 0x3B8, kNoResetFlg1 = 0x3BC, kForceVomitJump = 0x10;
+struct SpringDiag {
+    uint32_t flg0 = 0, procBefore = 0, flg1Before = 0;
+    bool seeded = false, logBefore = false;
+    uint64_t tailUntil = 0;
+    int lines = 0;
+    float yBefore = 0;
+} g_springDiag;
+float head_pitch_degrees() {  // g_mutex held
+    xr::Views v;
+    if (!game_views(display_time(), v)) return NAN;
+    const Vec3 f = rotate(v.head.orientation, Vec3{0, 0, -1});
+    return std::asin(std::clamp(f.y, -1.0f, 1.0f)) * 180.0f / kPi;
+}
+void spring_diag_before(uint32_t link) {  // g_mutex held, after VR's moves of him, before his logic
+    SpringDiag& d = g_springDiag;
+    // (the Wind Temple only, stage "kaze", where the springs are: elsewhere the flags change in ordinary play and the
+    // first test run spent all its lines on Windfall and the sea before reaching a spring)
+    const char* st = stage_name();
+    if (!st || std::strncmp(st, "kaze", 4) != 0) {
+        d.logBefore = false;
+        return;
+    }
+    const uint32_t flg0 = ld32(link + kNoResetFlg0), flg1 = ld32(link + kNoResetFlg1), proc = ld32(link + kCurProc);
+    const uint64_t step = interp::logic_steps();
+    if (!d.seeded) d.seeded = true, d.flg0 = flg0;
+    const uint32_t changed = flg0 ^ d.flg0;
+    d.flg0 = flg0;
+    if (changed) d.tailUntil = step + 300;
+    d.procBefore = proc, d.flg1Before = flg1, d.yBefore = float(ldf32(link + kPos + 4));
+    d.logBefore = (step < d.tailUntil || (flg1 & kForceVomitJump)) && d.lines < 4000;
+    if (!d.logBefore) return;
+    ++d.lines;
+    LOG("[vr spring] step %llu before his step: action 0x%X, flags0 %08X (changed %08X), force jump %s, height %.1f, "
+        "head pitch %.0f degrees, VR moved him %.1f units this step, first person %s",
+        (unsigned long long)step, proc, flg0, changed, (flg1 & kForceVomitJump) ? "SET" : "no", double(d.yBefore),
+        double(head_pitch_degrees()), double(g_vrXZMoved), first_person_play() ? "yes" : "no");
+}
+void spring_diag_after(uint32_t link) {  // after his logic
+    SpringDiag& d = g_springDiag;
+    if (!d.logBefore) return;
+    d.logBefore = false;
+    const uint32_t proc = ld32(link + kCurProc), flg1 = ld32(link + kNoResetFlg1);
+    LOG("[vr spring]   after his step: action 0x%X->0x%X, force jump %s, height %.1f (%+.1f)%s", d.procBefore, proc,
+        (flg1 & kForceVomitJump) ? "still set" : "clear", double(ldf32(link + kPos + 4)),
+        double(float(ldf32(link + kPos + 4)) - d.yBefore),
+        (d.flg1Before & kForceVomitJump) && proc != 0x98 ? ": the force jump was NOT taken" : "");
+}
+
+void hook_pull_diag_before(uint32_t link) {
+    if (!running() || link != g_link.link) return;
+    g_hookDiag.before = ld_vec(link + kPos);
+    g_hookDiag.procBefore = ld32(link + kCurProc);
+}
+void hook_pull_diag_after(uint32_t link, Cpu* cpu) {
+    if (!running() || link != g_link.link) return;
+    const uint32_t proc = ld32(link + kCurProc);
+    const uint64_t step = interp::logic_steps();
+    const bool pull = proc == 0x84 || proc == 0x85 || g_hookDiag.procBefore == 0x84 || g_hookDiag.procBefore == 0x85;
+    if (pull) g_hookDiag.tailUntil = step + 45;
+    if (!pull && step > g_hookDiag.tailUntil) {
+        g_hookDiag.haveLast = false;
+        return;
+    }
+    const Vec3 before = g_hookDiag.before, after = ld_vec(link + kPos);
+    const float between = g_hookDiag.haveLast ? length(before - g_hookDiag.lastAfter) : 0.0f;
+    g_hookDiag.lastAfter = after;
+    g_hookDiag.haveLast = true;
+    if (g_hookDiag.lines >= 3000 || !finite(before) || !finite(after)) return;
+    ++g_hookDiag.lines;
+    Vec3 hook{NAN, NAN, NAN};
+    const uint32_t actor = ld32(link + kKeptEquipActor);
+    if (actor && guest_ok(actor, kHookshotTopMtx + 48)) {
+        float m[12];
+        for (int i = 0; i < 12; ++i) m[i] = float(ldf32(actor + kHookshotTopMtx + i * 4));
+        hook = joint_from_matrix(m).pos;
+    }
+    const Vec3 waist{0, 50.0f, 0};
+    Vec3 at{};
+    const bool wall = length(after - before) > 0.5f && line_hit(cpu, link, before + waist, after + waist, at);
+    char wallText[96];
+    if (wall)
+        std::snprintf(wallText, sizeof wallText, "YES, hit at %.1f %.1f %.1f", double(at.x), double(at.y), double(at.z));
+    else
+        std::snprintf(wallText, sizeof wallText, "no");
+    LOG("[vr hook pull] step %llu action 0x%X->0x%X: Link %.1f %.1f %.1f, moved %.1f by his logic, %.1f between steps "
+        "(outside it); the hook %.1f %.1f %.1f, %.1f away; a wall across his move: %s; tip writes %d, misread %d; first "
+        "person %d",
+        (unsigned long long)step, g_hookDiag.procBefore, proc, double(after.x), double(after.y), double(after.z),
+        double(length(after - before)), double(between), double(hook.x), double(hook.y), double(hook.z),
+        double(finite(hook) ? length(hook - after) : -1.0f), wallText, g_hookDiag.tipWrites, g_hookDiag.tipMisread,
+        int(first_person_play()));
+    g_hookDiag.tipWrites = 0;
+    g_hookDiag.tipMisread = 0;
 }
 // the game's line check from `from` to `to` (game units): true on a hit, `at` the hit point
 bool line_hit(Cpu* cpu, uint32_t link, Vec3 from, Vec3 to, Vec3& at) {
@@ -13010,13 +13786,19 @@ float back_slide_speed(uint32_t link) {
 }
 void back_slide(uint32_t link, Cpu* cpu) {  // g_mutex held
     // (the controllers' input lost or play changed since the pad read: that read's slide is not kept)
-    if ((!g_backStep && !g_aimStep) || !g_input.valid || !first_person_play() || !g_link.valid ||
+    if ((!g_backStep && !g_aimStep && !g_guardStep) || !g_input.valid || !first_person_play() || !g_link.valid ||
         link != g_link.link || !g_link.offsetSeeded)
         return;
     const uint32_t proc = ld32(link + kCurProc);
-    // (walking backwards: standing only, walking he stops first, the game having no stick; aiming: its aims)
-    if (g_aimStep ? !mods::camera_mouse::aiming_item(proc)
-                  : (proc != 4 && proc != 5 && proc != kProcGrabWait && proc != kProcGrabHeavyWait)) return;
+    // (walking backwards: standing only, walking he stops first, the game having no stick; aiming: its aims; the light
+    // arrow's guard on the final battle's stage: standing (4, 5), the crouch and its slide (0xC, 0xD); not walking (6),
+    // where the game still moves him as he slows: both would move him twice as fast)
+    if (g_guardStep) {
+        if (proc != 0x0C && proc != 0x0D && proc != 4 && proc != 5) return;
+    } else if (g_aimStep ? !mods::camera_mouse::aiming_item(proc)
+                         : (proc != 4 && proc != 5 && proc != kProcGrabWait && proc != kProcGrabHeavyWait)) {
+        return;
+    }
     Vec3 game = to_game_dir(g_map, g_backSlide) * back_slide_speed(link);
     game.y = 0;
     const float want = length(game);
@@ -13141,8 +13923,66 @@ bool shield_light_pass(uint32_t packet, float m[12]) {
     return true;
 }
 
+// The hookshot never catches what Link's body cannot reach (2026-12-06: the owner, "the fix needs to be link cant fall
+// through the wall"; a player's video in the Wind Temple, Link pulled out of the level; the owner's log at sea: pulled
+// through a platform's side, "a wall across his move: YES", and voided out at once on landing). The game's hook
+// (daHookshot_c) flies from the hookshot's muzzle, his left hand plus 22 units (mHookshotRootPos), and catches the first
+// surface on that line; the pull (procHookshotFly) then moves his body by the step along muzzle-to-hook with his own
+// wall correction thrown away, and any end of the pull puts him 35 units from the hook (its release branch). In the
+// game the hand is beside his body, so what the hook reaches his body reaches too. In VR the hand is the controller's,
+// past a wall's edge or round a corner while his body is behind it: the hook caught a surface his body could not get to,
+// and the pull and its release took his body through the wall. So when the hook catches (its mode Mode_Pull 3, the
+// actor's parameter +0xB0, set by its own step) and before his step starts the pull, the game's line check runs from his
+// body (kHookBodyHeight over his feet) to kHookReachShort short of the hook; a wall on it sends the hook back as the game
+// does for a surface it cannot hold (Mode_Return 2: procPlayerPull returns it), so he stays where he is
+constexpr uint32_t kActorParam = 0xB0, kHookModeReturn = 2, kHookModePull = 3;
+constexpr float kHookBodyHeight = 50.0f, kHookReachShort = 45.0f;
+void hook_catch_guard(uint32_t link, Cpu* cpu) {
+    const uint32_t proc = ld32(link + kCurProc);
+    if (proc == 0x85 || game_item(link) != kItemHookshot) return;  // (already pulling: the catch was checked before it)
+    const uint32_t hook = ld32(link + kKeptEquipActor);
+    if (!hook || ld32(hook + kActorParam) != kHookModePull) return;
+    const Vec3 hookAt = ld_vec(hook + kPos), feet = ld_vec(link + kPos);
+    const Vec3 body = feet + Vec3{0, kHookBodyHeight, 0};
+    const Vec3 d = hookAt - body;
+    const float len = length(d);
+    if (!finite(hookAt) || !finite(body) || !(len > kHookReachShort + 1.0f)) return;
+    const Vec3 to = body + d * ((len - kHookReachShort) / len);
+    Vec3 at;
+    if (!line_hit(cpu, link, body, to, at)) return;
+    st32(hook + kActorParam, kHookModeReturn);
+    static int logged = 0;
+    if (++logged <= 20)
+        LOG("[vr] hookshot: its catch at %.1f %.1f %.1f refused: a wall at %.1f %.1f %.1f between Link's body and it "
+            "(%.0f units from him, the hook %.0f; the hand reached past it): the hook comes back, Link stays (action 0x%X)",
+            double(hookAt.x), double(hookAt.y), double(hookAt.z), double(at.x), double(at.y), double(at.z),
+            double(length(at - body)), double(len), proc);
+}
+
+// Fire, ice and light arrows as fast as normal ones (asked for, 2026-12-06, a player's video: 3 s between magic shots,
+// 1 s between normal ones). The game's own wait: a magic arrow's effect (daArrow_Lighteff_c) sets Link's
+// daPyFlg1_USE_ARROW_EFFECT (mNoResetFlg1 +0x3BC, bit 0x2000; HD 02057AF4) once the arrow is shot and clears it only
+// when it is deleted (02057610): 60 steps after the arrow hits, about 100 if it hits nothing. The bow's reload
+// (checkNextActionBowReady, 023EB45C) makes no next arrow while it is set, and that is the flag's only reader in the
+// game's code (every load of +0x3BC tested for 0x2000 searched). Cleared here, before Link's step reads it; the magic
+// each arrow costs is the game's, as before (daArrow_c::arrowUseMp)
+constexpr uint32_t kUseArrowEffect = 0x2000;  // (kNoResetFlg1: the spring diagnostic, above)
+void magic_arrow_no_wait(uint32_t link) {
+    static uint32_t lifted = 0;
+    const uint32_t f = ld32(link + kNoResetFlg1);
+    if (!(f & kUseArrowEffect) || !bow_in_hand(ld16(link + 0x69B0))) return;
+    st32(link + kNoResetFlg1, f & ~kUseArrowEffect);
+    if (++lifted <= 5 || lifted % 50 == 0)
+        LOG("[vr] bow: a fire, ice or light arrow's wait on the next arrow lifted (the game's arrow-effect flag cleared, "
+            "%u steps so far: set again each step while an arrow flies)", lifted);
+}
+
 void link_executing(uint32_t link, Cpu* cpu) {
     GameWorkTimer workTimer(GameWork::Execute);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)
+    if (link) hook_pull_diag_before(link);
+    g_vrXZMoved = 0;
+    if (running() && link) magic_arrow_no_wait(link);
+    if (running() && link && cpu) hook_catch_guard(link, cpu);
     test_body_follow(link);
     if (running() && link) {
         god_hands_link_before(link, cpu);  // (held in a God Hand's palm: set before his logic too)
@@ -13158,6 +13998,7 @@ void link_executing(uint32_t link, Cpu* cpu) {
         }
         room_scale_move(link, cpu);
         back_slide(link, cpu);
+        spring_diag_before(link);  // (after VR's own moves of him this step: they are in it)
         rope_swing_watch(link);
         rope_turn_to_view(link);
     }

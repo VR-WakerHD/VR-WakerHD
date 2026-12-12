@@ -21,6 +21,7 @@
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
+#include "launcher_theme.h"
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +46,7 @@
 #include <openxr/openxr_platform.h>
 #endif
 
+#include "launcher_xr.h"  // (Show Launcher in Headset: the launcher's picture on a panel in the headset, desktop builds)
 #include "extract_runner.h"
 #include "dll_loader.h"
 #include "gfx/vulkan/ngx_core.h"
@@ -56,6 +58,11 @@
 #include "vr/vr_config.h"
 #include "vr/vr_settings_file.h"
 #include "steamvr_binding.h"
+#include "../installer/gui/path_text.h"  // (a typed, pasted or dropped path: quotes, file:// URLs, ~)
+#if defined(__linux__) && !defined(__ANDROID__)
+// (the Extract game tab's Browse buttons on Linux: the installer's own picker, not SDL's; linux_pick_async.h)
+#include "../installer/gui/linux_pick_async.h"
+#endif
 #include <fstream>
 #include <sstream>
 
@@ -81,6 +88,9 @@ std::string settings_path() {
     return host::config_dir() + "/settings.ini";
 }
 std::string launcher_path() { return host::config_dir() + "/vr-launcher.ini"; }
+// (2026-12-08) Show Launcher in Headset (launcher_xr.h): the launcher's own setting, launcher.showInHeadset in
+// vr-launcher.ini, written as soon as the checkbox changes (not with Save: it is the launcher's, not the game's)
+bool g_showInHeadset = false;
 bool replace(const std::string& from, const std::string& to) { return host::replace_file(from, to); }
 std::string utf8(const std::filesystem::path& p) {
     const auto u = p.u8string();
@@ -740,6 +750,8 @@ bool game_running() {
 }
 
 void start_game(const std::string& exe, const std::string& gameDir, bool vrStart, bool vrTest = false) {
+    // (Show Launcher in Headset) the launcher's panel gone and the headset let go before the game starts: it is the game's
+    headset_panel::panel().stop();
 #ifdef __ANDROID__
     // the game activity with the same arguments the desktop launcher gives wwhd; the launcher then closes
     (void)exe;
@@ -836,6 +848,10 @@ void load() {
     S.gameExe.clear();
     S.gameDir.clear();
     S.launcherFile.get("launcher.gameExe", S.gameExe);
+    {
+        std::string v;
+        g_showInHeadset = headset_panel::kSupported && S.launcherFile.get("launcher.showInHeadset", v) && v == "1";
+    }
     S.launcherFile.get("launcher.gameDir", S.gameDir);
     if (!g_argGame.empty()) S.gameDir = g_argGame;  // (setup's: the game it just prepared)
     S.savedGameExe = S.gameExe;
@@ -911,6 +927,17 @@ bool save() {
 }
 
 // the settings file kept as it is, recorded as this build's (not asked again)
+// (Show Launcher in Headset) the checkbox written to vr-launcher.ini at once, the file's other keys kept
+void save_show_in_headset() {
+    vr::settings::File lf;
+    std::string err;
+    lf.load(launcher_path(), err);
+    lf.set("launcher.showInHeadset", g_showInHeadset ? "1" : "0");
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::u8path(launcher_path()).parent_path(), ec);
+    if (!lf.save(launcher_path(), err, replace)) S.error = "The launcher's own settings were not saved: " + err;
+    S.launcherFile.set("launcher.showInHeadset", g_showInHeadset ? "1" : "0");
+}
 bool keep_old_settings() {
     if (game_running()) { S.error = "Close the game first: it rewrites its settings file."; return false; }
     vr::settings::File f;
@@ -958,8 +985,17 @@ bool fresh_settings(std::string& backup) {
 // ---------------------------------------------------------------------------------------------
 // widgets
 
+// (2026-12-08) the screens' scale (launcher_theme.h apply_style): widths in the sections follow it
+float g_k = 1.0f;
+// a section's heading: Bree Serif, the logo's letters, over a rule
+void heading(const char* text) {
+    ImGui::Dummy(ImVec2(0, ImGui::GetStyle().ItemSpacing.y * 0.4f));
+    ImGui::PushFont(lt::g_fonts.display, ImGui::GetFontSize() * 1.28f);
+    ImGui::SeparatorText(text);
+    ImGui::PopFont();
+}
 void help(const char* text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.7f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Text, lt::v4(lt::kMuted));
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
 }
@@ -1161,8 +1197,8 @@ void set_psvr2_binding(const std::string& gameExe) {
     g_psvr2Message = "Set: SteamVR uses the game's PS VR2 binding (Create is the menu) the next time it starts. The settings "
                      "before are kept in steamvr.vrsettings.wwhd-backup.";
 }
-void psvr2_section() {
-    ImGui::SeparatorText("PS VR2 Sense controllers (SteamVR)");
+[[maybe_unused]] void psvr2_section() {
+    heading("PS VR2 Sense controllers (SteamVR)");
     if (ImGui::Button("Use the game's PS VR2 controller binding")) set_psvr2_binding(find_game(S.gameExe));
     if (!g_psvr2Message.empty()) ImGui::TextWrapped("%s", g_psvr2Message.c_str());
     help("SteamVR has no controller profile of its own for the PS VR2 Sense controllers and maps the game's buttons onto "
@@ -1213,21 +1249,10 @@ void headset_section() {
         else
             ImGui::TextDisabled("Headset profile: decided when the game starts (Detect Headset shows it here)");
         if (found && !S.config.headsetOverride) ImGui::TextWrapped("From %s.", id.reason.c_str());
-        ImGui::Checkbox("Headset override", &S.config.headsetOverride);
-        ImGui::BeginDisabled(!S.config.headsetOverride);
-        int sel = 0;
-        const char* names[std::size(vr::kOverrideModels)];
-        for (size_t i = 0; i < std::size(vr::kOverrideModels); ++i) {
-            names[i] = vr::headset_name(vr::kOverrideModels[i]);
-            if (vr::kOverrideModels[i] == S.config.headsetModel) sel = int(i);
-        }
-        ImGui::SetNextItemWidth(220);
-        if (ImGui::Combo("Headset", &sel, names, int(std::size(names)))) S.config.headsetModel = vr::kOverrideModels[sel];
-        ImGui::EndDisabled();
         help("The game tells the headset from what its OpenXR runtime reports (a Quest 3S apart from a Quest 3) and uses "
              "that headset's profile: its controllers' calibration and, on a Quest, the Quest's tracking fixes. A Quest "
-             "seen through SteamVR does not say which Quest it is: it gets the generic profile. Headset override uses the "
-             "headset chosen here instead. Resolution, refresh rates and field of view always come from the runtime. "
+             "seen through SteamVR does not say which Quest it is: it gets the generic profile. Resolution, refresh rates "
+             "and field of view always come from the runtime. "
              "The game's log says which profile it used and why ([vr] headset profile).");
     }
 #ifdef __ANDROID__
@@ -1239,38 +1264,30 @@ void headset_section() {
          "read the refresh rate it runs at. That rate is then selected (Graphics) with the frame rate capped at it "
          "(Capped 90 FPS at 90 Hz). A found headset is not yet a running VR session: the game starts that, and says in "
          "its log ([vr] lines) and settings overlay whether it runs.");
-    psvr2_section();
+    // (2026-12-08, the owner's list) the PS VR2 controller binding button is no longer shown (psvr2_section)
 #endif
 }
 
 void tab_general() {
-    ImGui::SeparatorText("Start");
+    // (2026-12-08, the launcher redesign) Play in VR and Play flat are on the main menu; "Start in VR" is no longer
+    // shown here (the owner's list): vr.enabled keeps its saved value
     const std::string exe = find_game(S.gameExe);
     const bool running = game_running();
+    heading("VR test");
     ImGui::BeginDisabled(running || exe.empty());
-    if (ImGui::Button("Play VR", ImVec2(180, 40))) {
-        if (!changed() || save()) start_game(exe, S.gameDir, true);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Play Flat", ImVec2(180, 40))) {
-        if (!changed() || save()) start_game(exe, S.gameDir, false);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("VR Weapons Test", ImVec2(240, 40))) {
+    if (ImGui::Button("VR Weapons Test")) {
         if (!changed() || save()) start_game(exe, S.gameDir, true, true);
     }
     ImGui::EndDisabled();
+    help("Unsaved changes are saved first. Once you load your save, Link goes to Forsaken Fortress with every item "
+         "(--vr-test); your world comes back as it was when you leave it (F1 > VR > Leave). docs/VR_TEST_ENVIRONMENT.md");
     if (running) ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "The game is running (started from here).");
     if (!g_launch.message.empty())
         ImGui::TextColored(g_launch.error ? ImVec4(1, 0.5f, 0.4f, 1) : ImVec4(0.8f, 0.8f, 0.8f, 1), "%s", g_launch.message.c_str());
-    help("Unsaved changes are saved first. The game also starts without the launcher: --vr / --no-vr choose for one start, "
-         "\"Start in VR\" below for every start. VR test: once you load your save, Link goes to Forsaken Fortress with every "
-         "item (--vr-test); your world comes back as it was when you leave it (F1 > VR > Leave). docs/VR_TEST_ENVIRONMENT.md");
-    ImGui::Checkbox("Start in VR (also without the launcher)", &S.config.enabled);
 
 #ifdef __ANDROID__
     // Android: the headset's own OpenXR runtime, and the app's own game program; the game's folder and the setup
-    ImGui::SeparatorText("Game");
+    heading("Game");
     {
         const std::string dir = S.gameDir.empty() ? android_files() + "/game" : expand_home(S.gameDir);
         std::error_code ec;
@@ -1280,22 +1297,22 @@ void tab_general() {
         else ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "No game files there yet: extract them in the Extract Game tab, or "
                                                           "use the app's setup.");
     }
-    ImGui::SeparatorText("Headset");
+    heading("Headset");
     headset_section();
-    ImGui::SeparatorText("Setup");
+    heading("Setup");
     if (ImGui::Button("Set up your game (the app's setup screens)")) android_call("openSetup", nullptr);
     help("The app's own setup: choose your game files, and (in builds with it) prepare the game on this device.");
     if (ImGui::Button("Open the VR documentation"))
         SDL_OpenURL("https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp/blob/main/docs/VR_ANDROID.md");
     return;
 #endif
-    ImGui::SeparatorText("OpenXR");
+    heading("OpenXR");
     ImGui::Text("Active runtime: %s", S.runtime.manifest.empty() ? "none set" : S.runtime.name.empty() ? "set (unnamed)" : S.runtime.name.c_str());
     if (!S.runtime.manifest.empty()) help(S.runtime.manifest.c_str());
     else help("Install an OpenXR runtime (SteamVR, Monado, WiVRn, Meta Quest Link, Windows Mixed Reality) and make it the active one.");
     headset_section();
 
-    ImGui::SeparatorText("Game");
+    heading("Game");
     char buf[1024];
     std::snprintf(buf, sizeof buf, "%s", S.gameExe.c_str());
     if (ImGui::InputText("Game program", buf, sizeof buf)) S.gameExe = buf;
@@ -1318,7 +1335,7 @@ void tab_general() {
 
 // the wrist displays (docs/VR_WRIST_HUD.md): which, their size, when they show and each one's place on its wrist
 void tab_wrist_displays(vr::Config& c) {
-    ImGui::SeparatorText("Wrist HUD");
+    heading("Wrist HUD");
     ImGui::Checkbox("Hearts on top of the left wrist", &c.armHearts);
     ImGui::Checkbox("Item buttons under the left wrist", &c.wristItems);
     ImGui::Checkbox("Magic on top of the right wrist", &c.wristMagic);
@@ -1336,9 +1353,10 @@ void tab_wrist_displays(vr::Config& c) {
     }
 }
 
-void tab_camera() {
+// (2026-12-08, the launcher redesign) the menu panel, the handheld GamePad and the wrist HUD: their own section
+void tab_menus() {
     auto& c = S.config;
-    ImGui::SeparatorText("Menu panel (pause, item, map and bag menus)");
+    heading("Menu panel (pause, item, map and bag menus)");
     choice("Show the GamePad screen", c.gamepadScreen, {"While its menus are open", "Always", "Never", "Handheld at your hip"});
     if (c.gamepadScreen == vr::GamePadScreen::Handheld) {
         ImGui::Checkbox("Take it from your hips", &c.gamepadHolster);
@@ -1366,24 +1384,12 @@ void tab_camera() {
         c.gamepadScreen = d.gamepadScreen; c.menuPlacement = d.menuPlacement; c.menuDistance = d.menuDistance;
         c.menuHeight = d.menuHeight; c.menuScale = d.menuScale; c.menuCurvature = d.menuCurvature;
     }
-    ImGui::SeparatorText("Title, file select and cutscenes");
-    slider("Title and file select distance", "vr.menuZoomOut", c.menuZoomOut, "%.2fx");
-    ImGui::Checkbox("Look around in cutscenes", &c.cutsceneFollow);
-    slider("Cutscene camera distance", "vr.cutsceneZoomOut", c.cutsceneZoomOut, "%.2fx");
-    slider("Cutscene and dialogue text distance", "vr.textZoomOut", c.textZoomOut, "%.2fx");
-    slider("Cutscene and dialogue text height", "vr.textHeight", c.textHeight, "%+.2f");
-    slider("Telescope eyepiece size", "vr.telescopeSize", c.telescopeSize, "%.2fx");
-    slider("Picto Box viewfinder size", "vr.pictoBoxSize", c.pictoBoxSize, "%.2fx");
-    help("Textboxes and subtitles of conversations and cutscenes: smaller around the centre of the view (as if farther "
-         "away) and higher or lower (share of half the view's height). The gameplay HUD keeps its size.");
-    help("How much farther the game's own camera is from what it shows (1.5 = 50 % farther). The gameplay view is not affected.");
-    if (restore_button("scenes")) {
-        const vr::Config d;
-        c.menuZoomOut = d.menuZoomOut; c.cutsceneFollow = d.cutsceneFollow; c.cutsceneZoomOut = d.cutsceneZoomOut;
-        c.textZoomOut = d.textZoomOut; c.textHeight = d.textHeight; c.telescopeSize = d.telescopeSize;
-        c.pictoBoxSize = d.pictoBoxSize;
-    }
-    ImGui::SeparatorText("Player camera (normal play)");
+    tab_wrist_displays(c);
+}
+
+void tab_camera() {
+    auto& c = S.config;
+    heading("Player camera (normal play)");
     {
         int view = c.startThirdPerson ? 1 : 0;
         if (ImGui::Combo("View at the start", &view, "First person (Link's eyes)\0Third person (the game's camera)\0"))
@@ -1396,11 +1402,6 @@ void tab_camera() {
          "headsets' lenses show. Lower brings it nearer the centre.");
     slider("HUD size", "vr.hudSize", c.hudSize, "%.2fx");
     help("The HUD's size: 1 is the game's own, 0.5 half of it. The hearts on the arm have their own size below.");
-    slider("Height offset", "vr.heightOffset", c.heightOffset, "%+.2f m");
-    help("Seated play: raise the view with the height offset (the view is calibrated to your eye height at each recentre).");
-    slider("View forward / back", "vr.eyeForward", c.eyeForward, "%+.2f m");
-    help("First person: the view in front of (+) or behind (-) Link's eyes, as the game places them. 0 is his eyes; "
-         "behind them shows less of his body when you look down.");
     {
         // the scale in use: matched to Link's arms (from your arm length) or set directly; moving the slider sets it
         int mode = c.matchLinkBody ? 0 : 1;
@@ -1417,10 +1418,6 @@ void tab_camera() {
     help("Game units per real metre. Lower: the world looks bigger around you; higher: smaller (100 is about the game's "
          "own size, Link about 1.2 m tall). Matched: from your arm length (Controllers), so your hands are drawn where "
          "they are; moving the slider sets the scale directly.");
-    slider("Lean limit", "vr.maxHeadOffset", c.maxHeadOffset, "%.2f m");
-    help("How far your head may lean or walk away from Link before the view is held back. Recentre: hold both thumbstick "
-         "clicks for a moment in the game (or Settings > VR > Recentre). The view also recentres on Link at every stage "
-         "change.");
     ImGui::Checkbox("Show Link's head in first person", &c.showBody);
     ImGui::Checkbox("True size (your own height)", &c.trueSize);
     help("First person: you see from your own eye height, not Link's (about 1 m up), in his world at its normal scale, "
@@ -1434,32 +1431,18 @@ void tab_camera() {
     ImGui::Checkbox("Hide Link's arms", &c.hideArms);
     help("First person: his arms are not drawn, his hands (and whatever is in them) are. With Hide Link's body as well, "
          "only the hands are left. Also in the game: F1 > VR.");
-    ImGui::Checkbox("Free shield rotation", &c.shieldFreeRotation);
-    help("On (the default): the shield turns with your hand, rolling and twisting with the wrist. Off: it stays upright, "
-         "flush with the body, and only turns to where the controller points. Also in the game: F1 > VR.");
-    {
-        bool look = c.moveDirection == vr::MoveDirection::Head;
-        if (ImGui::Checkbox("Move where you look", &look))
-            c.moveDirection = look ? vr::MoveDirection::Head : vr::MoveDirection::LeftHand;
-        help("On (the default): pushing the left stick forward walks Link the way your head faces. Off: he walks the way "
-             "the left controller points, so you can look around while you walk. Also in the game: F1 > VR.");
-    }
     help("The field of view is always your headset's own; it is not a setting.");
     if (restore_button("camera")) {
         const vr::Config d;
-        c.startThirdPerson = d.startThirdPerson; c.hudInset = d.hudInset; c.hudSize = d.hudSize; c.heightOffset = d.heightOffset;
-        c.eyeForward = d.eyeForward;
-        c.matchLinkBody = d.matchLinkBody; c.unitsPerMetre = d.unitsPerMetre; c.maxHeadOffset = d.maxHeadOffset;
+        c.startThirdPerson = d.startThirdPerson; c.hudInset = d.hudInset; c.hudSize = d.hudSize;
+        c.matchLinkBody = d.matchLinkBody; c.unitsPerMetre = d.unitsPerMetre;
         c.showBody = d.showBody;
         c.trueSize = d.trueSize;
         c.playerHeight = d.playerHeight;
         c.hideBody = d.hideBody;
         c.hideArms = d.hideArms;
-        c.shieldFreeRotation = d.shieldFreeRotation;
-        c.moveDirection = d.moveDirection;
     }
-    tab_wrist_displays(c);
-    ImGui::SeparatorText("Comfort");
+    heading("Comfort");
     choice("Turning", c.turn, {"Snap", "Smooth"});
     if (c.turn == vr::Turn::Snap) slider("Snap angle", "vr.snapDegrees", c.snapDegrees, "%.0f degrees");
     else slider("Turn speed", "vr.smoothDegreesPerSecond", c.smoothDegreesPerSecond, "%.0f degrees/s");
@@ -1468,14 +1451,7 @@ void tab_camera() {
          "last one turned on, so stick turns are as smooth as head turns. Off: the view's turn steps at the frame rate. Virtual "
          "Desktop: set its Synchronous Spacewarp off (not automatic), or it can replace these frames with its own, which don't "
          "follow the stick. Also in the game: F1 > VR.");
-    ImGui::Checkbox("Steady hands while turning", &c.handsLayer);
-    help("On (the default): with Smooth Camera while Turning, Link's hands, sword, shield and what he holds are sent to the headset "
-         "as a layer of their own, so they stay steady while the world turns. Only at 30 and 45 fps; nothing runs at a real "
-         "90. Off: his hands turn with the world. Also in the game: F1 > VR.");
     slider("Movement speed", "vr.moveSpeed", c.moveSpeed, "%.2fx");
-    slider("Body turns after", "vr.bodyFollowDegrees", c.bodyFollowDegrees, "%.0f degrees");
-    help("Standing still in first person, Link turns to face where you look once your head has turned this far from "
-         "his body, and stops within 5 degrees of your view.");
     ImGui::Checkbox("Turn the view in spin attacks", &c.spinCamera);
     help("First person: the view turns round with Link during the spin attack and the Hurricane Spin. Off keeps the view "
          "still while he spins. Also in the game: F1 > VR.");
@@ -1488,30 +1464,39 @@ void tab_camera() {
         const vr::Config d;
         c.turn = d.turn; c.snapDegrees = d.snapDegrees; c.smoothDegreesPerSecond = d.smoothDegreesPerSecond;
         c.turnSmoothing = d.turnSmoothing;
-        c.handsLayer = d.handsLayer;
-        c.moveSpeed = d.moveSpeed; c.bodyFollowDegrees = d.bodyFollowDegrees;
+        c.moveSpeed = d.moveSpeed;
         c.spinCamera = d.spinCamera;
         c.spinSpeed = d.spinSpeed;
+    }
+    heading("Title, file select and cutscenes");
+    slider("Title and file select distance", "vr.menuZoomOut", c.menuZoomOut, "%.2fx");
+    ImGui::Checkbox("Look around in cutscenes", &c.cutsceneFollow);
+    slider("Cutscene camera distance", "vr.cutsceneZoomOut", c.cutsceneZoomOut, "%.2fx");
+    slider("Cutscene and dialogue text distance", "vr.textZoomOut", c.textZoomOut, "%.2fx");
+    slider("Cutscene and dialogue text height", "vr.textHeight", c.textHeight, "%+.2f");
+    help("Textboxes and subtitles of conversations and cutscenes: smaller around the centre of the view (as if farther "
+         "away) and higher or lower (share of half the view's height). The gameplay HUD keeps its size.");
+    help("How much farther the game's own camera is from what it shows (1.5 = 50 % farther). The gameplay view is not affected.");
+    if (restore_button("scenes")) {
+        const vr::Config d;
+        c.menuZoomOut = d.menuZoomOut; c.cutsceneFollow = d.cutsceneFollow; c.cutsceneZoomOut = d.cutsceneZoomOut;
+        c.textZoomOut = d.textZoomOut; c.textHeight = d.textHeight;
     }
 }
 
 void tab_controls() {
     auto& c = S.config;
-    ImGui::SeparatorText("Hands");
+    heading("Hands");
     ImGui::Checkbox("Left-handed (sword in the left hand)", &c.leftHanded);
     slider("Stick dead zone", "vr.stickDeadZone", c.stickDeadZone, "%.2f");
-    ImGui::SeparatorText("Wind Waker");
-    ImGui::Checkbox("Start the song by itself (first person)", &c.batonAutoStart);
-    help("1.5 s after you raise the Wind Waker, change the beat or finish a measure, the song starts as if you had played "
-         "its first note. Off: it starts with your first note, as in the game.");
+    heading("Wind Waker");
     ImGui::Checkbox("Conduct with your hands too", &c.batonHands);
-    slider("Hand reach for a direction", "vr.batonHandReach", c.batonHandReach, "%.2f m");
     slider("Song screen size", "vr.batonUiSize", c.batonUiSize, "%.2fx");
     help("While conducting, the left stick plays the notes and the right stick the beat, as on the GamePad. With "
          "this on, the hand holding the wand (the sword hand) plays the notes with 8 cm strokes up, down, left or right "
          "(its trigger holds the middle note), and the other hand sets the beat by where it is across your body: out, "
          "middle or in, three bands each twice the reach wide (a stick pushed wins over its hand).");
-    ImGui::SeparatorText("Buttons: which GamePad button each controller input presses");
+    heading("Buttons: which GamePad button each controller input presses");
     help("Sword hand = the right controller (left when left-handed). The game decides what a button does where (A talks, "
          "opens, picks up; ZL targets; ZR shields...).");
     std::vector<const char*> names;
@@ -1526,56 +1511,14 @@ void tab_controls() {
             for (int k = 0; k < int(names.size()); ++k)
                 if (vr::kButtonNames[k].bit == S.bindings.button[i]) sel = k;
             ImGui::PushID(i);
-            ImGui::SetNextItemWidth(200);
+            ImGui::SetNextItemWidth(200 * g_k);
             if (ImGui::Combo("##b", &sel, names.data(), int(names.size()))) S.bindings.button[i] = vr::kButtonNames[sel].bit;
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
     if (restore_button("buttons")) S.bindings = vr::Bindings{};
-    ImGui::SeparatorText("Fixed in this version");
-    ImGui::BulletText("Movement: left stick (with the dead zone above). Turning: right stick (Camera tab).");
-    ImGui::BulletText("Sword: swing the sword-hand controller (the sword-hand secondary button also presses B).");
-    ImGui::BulletText("Recentre: both thumbstick clicks held together.");
-    ImGui::BulletText("Aiming the bow, hookshot and boomerang: the right stick while aiming.");
-    ImGui::SeparatorText("Not supported yet");
-    ImGui::BulletText("Direct shortcuts for the inventory and the map: open them through the pause menu (menu button) or");
-    ImGui::TextUnformatted("    bind a button to the GamePad button the game uses for them.");
-    ImGui::BulletText("Touching the GamePad panel with a controller.");
-    ImGui::BulletText("Aiming items with the controller's pointing direction.");
-    ImGui::SeparatorText("Swing sensitivity");
-    slider("Hand speed to start a swing", "vr.swingStartSpeed", c.swingStartSpeed, "%.1f m/s");
-    slider("Hand speed that ends it", "vr.swingEndSpeed", c.swingEndSpeed, "%.1f m/s");
-    slider("Fast for at least", "vr.swingMinTime", c.swingMinTime, "%.2f s");
-    help("A swing starts when your sword hand moves this fast for this long, and ends when it slows below the end speed. "
-         "Lower speeds catch slower swings; too low and ordinary hand movement starts them.");
-    slider("Side slice: hand travel", "vr.swingAcrossDistance", c.swingAcrossDistance, "%.2f m");
-    slider("Down swing: hand travel", "vr.swingDownDistance", c.swingDownDistance, "%.2f m");
-    help("Link attacks (animation and sound) once a swing has carried your hand this far across (left to right or right "
-         "to left) or down. Lower is more sensitive; very low lets vigorous wrist turns count. Thrusts, upward swings and "
-         "wind-ups do not attack.");
-    slider("Pause between swings", "vr.swingCooldown", c.swingCooldown, "%.2f s");
-    help("After a swing, another the same way waits this long (one back the other way does not).");
-    if (restore_button("sensitivity")) {
-        const vr::Config d;
-        c.swingStartSpeed = d.swingStartSpeed; c.swingEndSpeed = d.swingEndSpeed; c.swingMinTime = d.swingMinTime;
-        c.swingAcrossDistance = d.swingAcrossDistance; c.swingDownDistance = d.swingDownDistance;
-        c.swingCooldown = d.swingCooldown;
-    }
-    ImGui::SeparatorText("Sword and arms");
-    slider("Sword tilt", "vr.gripPitchDegrees", c.gripPitchDegrees, "%.0f degrees");
-    help("The blade's angle up from where your controller points.");
-    slider("Sword wrist straight", "vr.swordWristStraight", c.swordWristStraight, "%.2f");
-    help("1: Link's sword hand stays in line with his forearm and the sword turns with it; 0: the hand turns to hold the "
-         "sword as your controller does (the wrist may bend).");
-    slider("Skull Hammer roll", "vr.hammerRollDegrees", c.hammerRollDegrees, "%.0f degrees");
-    help("The Skull Hammer turned about its handle. 180 (the default): its flat end faces down; 0: its face points "
-         "away from the top of your controller.");
-    slider("Hit vibration", "vr.hapticStrength", c.hapticStrength, "%.2f");
-    ImGui::Checkbox("Sword follows the controller", &c.trackedSword);
-    ImGui::Checkbox("Physical sword", &c.physicalSword);
-    help("While your sword hand swings, the blade cuts grass and hits enemies along its path, without Link's attack "
-         "animation (as in Twilight Princess VR). Full swings still play his attack.");
+    heading("Item wheel and arms");
     ImGui::Checkbox("Item wheel", &c.itemWheel);
     choice("Item wheel puts items on", c.itemWheelButton, {"X (shield hand primary)", "Y (shield hand secondary)", "R (sword hand grip)"});
     ImGui::Checkbox("Choose items by hand", &c.itemWheelHand);
@@ -1590,16 +1533,11 @@ void tab_controls() {
     help("Allows VR arms and hands to move more freely by reducing constraints imposed by the player body model: Link's "
          "hands go where your controllers are even beyond his shoulders' reach (his arms move out from his shoulders), "
          "and his wrists turn as far as yours. Takes effect at once, also while playing.");
-    ImGui::Checkbox("Aiming laser", &c.aimLaser);
-    help("A red line from the bow, hookshot, boomerang or grappling hook in the sword hand to where it aims; a bright "
-         "dot where the game takes the target. They aim where that controller points.");
-    slider("Your arm length", "vr.realArmLength", c.realArmLength, "%.2f m");
-    help("Shoulder to the middle of your fist, arm straight. With the world sized to Link it sets the world scale.");
     if (restore_button("sword")) {
         const vr::Config d;
-        c.leftHanded = d.leftHanded; c.stickDeadZone = d.stickDeadZone; c.batonHands = d.batonHands; c.batonHandReach = d.batonHandReach; c.swingStartSpeed = d.swingStartSpeed; c.swingFullDegrees = d.swingFullDegrees; c.swingAcrossDistance = d.swingAcrossDistance; c.swingDownDistance = d.swingDownDistance;
-        c.swingEndSpeed = d.swingEndSpeed; c.gripPitchDegrees = d.gripPitchDegrees; c.swordWristStraight = d.swordWristStraight; c.hammerRollDegrees = d.hammerRollDegrees; c.hapticStrength = d.hapticStrength;
-        c.trackedSword = d.trackedSword; c.physicalSword = d.physicalSword; c.itemWheel = d.itemWheel; c.itemWheelButton = d.itemWheelButton; c.itemWheelHand = d.itemWheelHand; c.itemWheelDistance = d.itemWheelDistance; c.armIK = d.armIK; c.detachedArms = d.detachedArms; c.aimLaser = d.aimLaser; c.realArmLength = d.realArmLength;
+        c.leftHanded = d.leftHanded; c.stickDeadZone = d.stickDeadZone; c.batonHands = d.batonHands; c.batonUiSize = d.batonUiSize;
+        c.itemWheel = d.itemWheel; c.itemWheelButton = d.itemWheelButton; c.itemWheelHand = d.itemWheelHand;
+        c.itemWheelDistance = d.itemWheelDistance; c.armIK = d.armIK; c.detachedArms = d.detachedArms;
     }
 }
 
@@ -1633,7 +1571,7 @@ std::string auto_pick_text() {
 // VR upscaling and frame synthesis (docs/VR_UPSCALING.md, docs/VR_FRAME_SYNTHESIS.md)
 void tab_graphics_upscaling() {
     auto& c = S.config;
-    ImGui::SeparatorText("Upscaling, frame synthesis and dynamic resolution");
+    heading("Upscaling, frame synthesis and dynamic resolution");
     {
         // VR upscaling (docs/VR_UPSCALING.md)
         // the choices shown (DLSS is not one: docs/VR_DLSS.md; a saved "dlss" shows and runs as Auto)
@@ -1732,7 +1670,7 @@ void tab_graphics_dlls() {
             if (std::find(dlls.begin(), dlls.end(), p) == dlls.end()) dlls.push_back(p);
         g_dllPicked.clear();
     }
-    ImGui::SeparatorText("Extra DLLs");
+    heading("Extra DLLs");
     if (dlls.empty()) help("None chosen.");
     for (size_t i = 0; i < dlls.size(); ++i) {
         ImGui::PushID(int(i));
@@ -1759,7 +1697,7 @@ void tab_graphics_dlls() {
 
 void tab_graphics() {
     auto& c = S.config;
-    ImGui::SeparatorText("Headset");
+    heading("Headset");
     bool known, ext;
     float detected;
     {
@@ -1877,7 +1815,7 @@ void tab_graphics() {
              "frame-rate mode keeps the wired headset's rules. Detect Headset sets it." " Also in the game: F1 > VR.");
     ImGui::Checkbox("Frame interpolation for VR (at the headset's rate: 90 fps at 90 Hz)", &c.autoFrameRate);
     help("Switches interpolation on for the VR session when it is off; the game logic stays at 30 steps per second.");
-    ImGui::SeparatorText("Screen effects in the headset");
+    heading("Screen effects in the headset");
     {
         bool noBlur = !c.screenBlur, noBloom = !c.bloom;
         if (ImGui::Checkbox("Disable screen blur", &noBlur)) c.screenBlur = !noBlur;
@@ -1916,7 +1854,7 @@ void tab_graphics() {
              "grass and trees farther than that are not drawn (less GPU time). 70% by default on a Quest, 100% (the "
              "original) elsewhere. Also in the game: F1 > VR.");
     }
-    ImGui::SeparatorText("Game picture (the game's own graphics settings)");
+    heading("Game picture (the game's own graphics settings)");
     int res = 0;
     for (int i = 0; i < 5; ++i)
         if (S.graphics.resScale == kResScales[i]) res = i;
@@ -1933,7 +1871,7 @@ void tab_graphics() {
          "game: F1 > Graphics > Shader cache and F1 > VR.");
     tab_graphics_upscaling();
     tab_graphics_dlls();
-    ImGui::SeparatorText("Diagnostics");
+    heading("Diagnostics");
     ImGui::Checkbox("GamePad window on the desktop too", &c.desktopGamePad);
     help("Off (faster): while VR runs the GamePad screen is shown only in the headset; presenting its desktop window "
          "cost about 8 ms of every frame.");
@@ -2024,6 +1962,15 @@ struct Install {
     std::mutex pickMutex;
     int pickWhat = -1;
     std::string picked;
+    // (desktop) why a picker, a typed path or a dropped file did not take, shown under the source; the path boxes'
+    // text while they are edited
+    std::string pathProblem;
+    std::string typedSource, typedDiscKey, typedCommonKey, typedDest;
+    int shownFrame = -100;  // (the last frame the tab was drawn: a dropped file is used only while it is shown)
+#if defined(__linux__) && !defined(__ANDROID__)
+    std::shared_ptr<linux_picker::Pending> linuxPick;  // the pick open (main thread only)
+    int linuxPickWhat = -1;
+#endif
     bool confirmOverwrite = false, confirmCleanup = false;
 #ifdef __ANDROID__
     // Android: what the system's file picker gives is a content:// link, not a path the extractor can open. It is
@@ -2067,17 +2014,89 @@ void pick(Pick what) {
     if (what != kPickDest) SDL_ShowOpenFileDialog(picked, tag, g_window, nullptr, 0, nullptr, what == kPickSource);
     return;
 #endif
+    static const SDL_DialogFileFilter games[] = {{"Wii U games (.wud, .wux, .wua)", "wud;wux;wua"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter keys[] = {{"Key files (.key, .bin, .txt)", "key;bin;txt"}, {"All files", "*"}};
+    const std::string start = what == kPickDest ? (!I.dest.empty() ? I.dest : I.source.empty() ? std::string() :
+                                                   utf8(std::filesystem::u8path(I.source).parent_path()))
+                              : I.source.empty() ? std::string() : utf8(std::filesystem::u8path(I.source).parent_path());
+    I.pathProblem.clear();
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux: the installer's own picker (the portal, listened to before it can answer, then GTK, zenity, kdialog) on
+    // a worker thread; install_update takes its answer. SDL's own Linux dialog lost the portal's answer or took a
+    // failure for a cancel, and Browse did nothing (Niri, SteamOS: the installer's report, 2026-12-09)
+    static bool envLogged = false;
+    if (!envLogged) envLogged = true, SDL_Log("[launcher] file picker: session: %s", linux_picker::describe_environment().c_str());
+    linux_picker::Request rq;
+    rq.folder = what == kPickDest;
+    rq.title = what == kPickDest ? "Choose where to extract the game" : what == kPickSource ? "Choose your Wii U game (.wud, .wux, .wua)"
+               : what == kPickDiscKey ? "Choose the disc key file" : "Choose the Wii U common key file";
+    if (!rq.folder) linux_picker::add_sdl_filters(rq, what == kPickSource ? games : keys, 2);
+    rq.initial_dir = start;
+    if (rq.initial_dir.empty())
+        if (const char* home = SDL_getenv("HOME")) rq.initial_dir = home;
+    linux_picker::set_parent(rq, g_window);
+    linux_picker::abandon(I.linuxPick);  // (a picker still open from before stops waiting)
+    I.linuxPickWhat = int(what);
+    I.linuxPick = linux_picker::start(rq, [](const std::string& l) { SDL_Log("[launcher] file picker: %s", l.c_str()); });
+    (void)tag;
+    return;
+#endif
     if (what == kPickDest) {
-        const std::string start = !I.dest.empty() ? I.dest : I.source.empty() ? std::string() :
-                                  utf8(std::filesystem::u8path(I.source).parent_path());
         SDL_ShowOpenFolderDialog(picked, tag, g_window, start.empty() ? nullptr : start.c_str(), false);
         return;
     }
-    static const SDL_DialogFileFilter games[] = {{"Wii U games (.wud, .wux, .wua)", "wud;wux;wua"}, {"All files", "*"}};
-    static const SDL_DialogFileFilter keys[] = {{"Key files (.key, .bin, .txt)", "key;bin;txt"}, {"All files", "*"}};
-    const std::string start = I.source.empty() ? std::string() : utf8(std::filesystem::u8path(I.source).parent_path());
     SDL_ShowOpenFileDialog(picked, tag, g_window, what == kPickSource ? games : keys, 2, start.empty() ? nullptr : start.c_str(), false);
 }
+#ifndef __ANDROID__
+// a path given other than by the picker: typed or pasted into a box (Enter), or a file dropped onto the window. Taken
+// as a picker's answer would be (install_update), once it names something there
+bool use_path(Pick what, const std::string& typed) {
+    const std::string p = path_text::clean(typed);
+    if (p.empty()) return false;
+    std::error_code ec;
+    const auto fp = std::filesystem::u8path(p);
+    if (what != kPickDest && !std::filesystem::exists(fp, ec)) {
+        I.pathProblem = "Nothing was found at " + p + ". Check the path (the full path).";
+        return false;
+    }
+    I.pathProblem.clear();
+    std::lock_guard<std::mutex> lock(I.pickMutex);
+    I.pickWhat = int(what);
+    I.picked = p;
+    return true;
+}
+// a file or folder dropped onto the launcher's window (SDL_EVENT_DROP_FILE): used while the Extract game tab is shown,
+// by what it is: a folder is where to extract to, a .key file a key (one with "common" in its name the common key,
+// any other the disc's; keys.txt is not one of them), anything else the game source
+void install_dropped(const char* data, int frame) {
+    if (!data) return;
+    if (frame - I.shownFrame > 2) {
+        SDL_Log("[launcher] a dropped file not used: the Extract game tab is not shown (%s)", data);
+        return;
+    }
+    if (I.runner.running()) {
+        I.pathProblem = "Busy: drop it again when the extraction or check in progress is done.";
+        return;
+    }
+    const std::string p = path_text::clean(data);
+    std::error_code ec;
+    const auto fp = std::filesystem::u8path(p);
+    if (!std::filesystem::exists(fp, ec)) {
+        I.pathProblem = "Nothing was found at the dropped path " + p + ".";
+        return;
+    }
+    Pick what = kPickSource;
+    if (std::filesystem::is_directory(fp, ec)) what = kPickDest;
+    else {
+        const std::string n = install::lower(utf8(fp.filename()));
+        if (n.size() > 4 && n.compare(n.size() - 4, 4, ".key") == 0)
+            what = n.find("common") != std::string::npos ? kPickCommonKey : kPickDiscKey;
+    }
+    SDL_Log("[launcher] dropped onto the window: %s (used as the %s)", p.c_str(), what == kPickDest ? "extract location"
+            : what == kPickSource ? "game source" : what == kPickDiscKey ? "disc key" : "common key");
+    use_path(what, p);
+}
+#endif
 
 bool is_archive_source() { return I.info.archive; }
 std::vector<std::string> key_args() {
@@ -2378,6 +2397,24 @@ void remove_imported_source() {
 
 // each frame: a picker's answer, and a finished process
 void install_update() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        linux_picker::Result r;
+        if (linux_picker::take(I.linuxPick, r)) {
+            I.linuxPick.reset();
+            if (r.status == linux_picker::Status::Ok && !r.path.empty()) {
+                std::lock_guard<std::mutex> lock(I.pickMutex);
+                I.pickWhat = I.linuxPickWhat;
+                I.picked = r.path;
+            } else if (r.status == linux_picker::Status::Failed || r.status == linux_picker::Status::Unavailable) {
+                I.pathProblem = "No file browser could open (" + r.error + "). Type or paste the path into the box and press "
+                                "Enter, or drop the file onto this window.";
+            }
+            SDL_Log("[launcher] file picker: %s%s%s", linux_picker::status_name(r.status), r.method.empty() ? "" : " by ",
+                    r.method.c_str());
+        }
+    }
+#endif
     {
         std::lock_guard<std::mutex> lock(I.pickMutex);
         if (I.pickWhat >= 0) {
@@ -2506,7 +2543,7 @@ void dest_browser() {
     ImGui::SameLine();
     char name[128];
     std::snprintf(name, sizeof name, "%s", I.newFolder.c_str());
-    ImGui::SetNextItemWidth(260 * ImGui::GetStyle().FontScaleDpi);
+    ImGui::SetNextItemWidth(260 * g_k);
     if (ImGui::InputTextWithHint("##newfolder", "new folder name", name, sizeof name)) I.newFolder = name;
     ImGui::SameLine();
     ImGui::BeginDisabled(I.newFolder.empty() || I.newFolder.find('/') != std::string::npos || I.newFolder == "." || I.newFolder == "..");
@@ -2542,8 +2579,26 @@ void dest_browser() {
 }
 #endif
 
+#ifndef __ANDROID__
+// (desktop) a path box: what is chosen, editable: a path typed or pasted and Enter (or leaving the box after a change)
+// uses it, as Browse... would. While it is not being edited it shows what is chosen (or `empty`)
+void path_box(const char* id, const std::string& value, std::string& typed, Pick what, float width, const char* empty = "") {
+    char buf[2048];
+    const ImGuiID iid = ImGui::GetID(id);
+    const bool editing = ImGui::GetActiveID() == iid;
+    if (!editing) typed = value.empty() ? std::string() : value;
+    SDL_strlcpy(buf, typed.c_str(), sizeof buf);
+    ImGui::SetNextItemWidth(width);
+    const bool enter = ImGui::InputTextWithHint(id, empty, buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue);
+    typed = buf;
+    const bool left = ImGui::IsItemDeactivatedAfterEdit();
+    if (!value.empty() && ImGui::IsItemHovered() && !editing) ImGui::SetTooltip("%s", value.c_str());
+    if ((enter || left) && path_text::clean(typed) != value && !path_text::clean(typed).empty()) use_path(what, typed);
+}
+#endif
 void tab_install() {
     install_update();
+    I.shownFrame = ImGui::GetFrameCount();
 #ifdef __ANDROID__
     if (I.dest.empty()) I.dest = android_files() + "/game";  // (the game's own folder, until another is chosen)
     dest_browser();
@@ -2563,11 +2618,15 @@ void tab_install() {
     constexpr bool importing = false;
 #endif
 
-    ImGui::SeparatorText("Game source");
+    heading("Game source");
     ImGui::BeginDisabled(busy || importing);
-    ImGui::SetNextItemWidth(-110 * ImGui::GetStyle().FontScaleDpi);
+#ifdef __ANDROID__
+    ImGui::SetNextItemWidth(-110 * g_k);
     ImGui::InputText("##source", I.source.data(), I.source.size() + 1, ImGuiInputTextFlags_ReadOnly);
     if (!I.source.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", I.source.c_str());
+#else
+    path_box("##source", I.source, I.typedSource, kPickSource, -110 * g_k, "Type or paste the path, or drop the file here");
+#endif
     ImGui::SameLine();
     if (ImGui::Button("Browse...##source")) pick(kPickSource);
     if (!I.info.archive && !I.source.empty()) {
@@ -2575,9 +2634,13 @@ void tab_install() {
              "name with .key and for common.key next to the image.");
         auto keyRow = [&](const char* label, std::string& v, Pick what, const char* id) {
             ImGui::Text("%s", label);
-            ImGui::SetNextItemWidth(-200 * ImGui::GetStyle().FontScaleDpi);
+#ifdef __ANDROID__
+            ImGui::SetNextItemWidth(-200 * g_k);
             std::string shown = v.empty() ? "(automatic)" : v;
             ImGui::InputText(id, shown.data(), shown.size() + 1, ImGuiInputTextFlags_ReadOnly);
+#else
+            path_box(id, v, what == kPickDiscKey ? I.typedDiscKey : I.typedCommonKey, what, -200 * g_k, "(automatic)");
+#endif
             ImGui::SameLine();
             ImGui::PushID(id);
             if (ImGui::Button("Browse...")) pick(what);
@@ -2589,8 +2652,13 @@ void tab_install() {
         keyRow("Wii U common key file", I.commonKey, kPickCommonKey, "##commonkey");
     }
     ImGui::EndDisabled();
+#ifndef __ANDROID__
+    help("Browse..., or type or paste a path into a box and press Enter, or drop the files onto this window (a .key file "
+         "is used as a key: one with \"common\" in its name as the common key; a folder as where to extract to).");
+    if (!I.pathProblem.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", I.pathProblem.c_str());
+#endif
 
-    ImGui::SeparatorText("Detected game");
+    heading("Detected game");
     if (I.step == Install::Step::Info || I.step == Install::Step::Meta) {
         ImGui::TextDisabled("Reading the game's information...");
     } else if (!I.detectError.empty()) {
@@ -2607,11 +2675,15 @@ void tab_install() {
         ImGui::TextDisabled("Choose a file above.");
     }
 
-    ImGui::SeparatorText("Extract to");
+    heading("Extract to");
     ImGui::BeginDisabled(busy);
-    ImGui::SetNextItemWidth(-110 * ImGui::GetStyle().FontScaleDpi);
+#ifdef __ANDROID__
+    ImGui::SetNextItemWidth(-110 * g_k);
     ImGui::InputText("##dest", I.dest.data(), I.dest.size() + 1, ImGuiInputTextFlags_ReadOnly);
     if (!I.dest.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", I.dest.c_str());
+#else
+    path_box("##dest", I.dest, I.typedDest, kPickDest, -110 * g_k, "Type or paste a folder, or drop it here");
+#endif
 #ifndef __ANDROID__
     ImGui::SameLine();
     if (ImGui::Button("Browse...##dest")) pick(kPickDest);
@@ -2657,7 +2729,7 @@ void tab_install() {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Sets the launcher's game folder (launcher.gameDir in %s) once the game is extracted and checked.", launcher_path().c_str());
 
-    ImGui::SeparatorText("Extraction progress");
+    heading("Extraction progress");
     const auto s = I.runner.snapshot();
 #ifdef __ANDROID__
     if (I.import.running) {
@@ -2695,7 +2767,7 @@ void tab_install() {
                        (I.step == Install::Step::Ready || I.step == Install::Step::Done || I.step == Install::Step::Failed ||
                         I.step == Install::Step::Cancelled);
     ImGui::BeginDisabled(!ready);
-    if (ImGui::Button("Extract Game", ImVec2(180 * ImGui::GetStyle().FontScaleDpi, 0))) {
+    if (ImGui::Button("Extract Game", ImVec2(180 * g_k, 0))) {
         if (d.exists && !d.empty) I.confirmOverwrite = true;
         else start_extract();
     }
@@ -2703,7 +2775,7 @@ void tab_install() {
     ImGui::SameLine();
 #ifdef __ANDROID__
     ImGui::BeginDisabled(!busy && !importing);  // (also the copy into the app's folder)
-    if (ImGui::Button("Cancel", ImVec2(120 * ImGui::GetStyle().FontScaleDpi, 0))) {
+    if (ImGui::Button("Cancel", ImVec2(120 * g_k, 0))) {
         I.import.cancel = true;
         I.importQueue.clear();
         I.runner.cancel();
@@ -2711,7 +2783,7 @@ void tab_install() {
     ImGui::EndDisabled();
 #else
     ImGui::BeginDisabled(!busy);
-    if (ImGui::Button("Cancel", ImVec2(120 * ImGui::GetStyle().FontScaleDpi, 0))) I.runner.cancel();
+    if (ImGui::Button("Cancel", ImVec2(120 * g_k, 0))) I.runner.cancel();
     ImGui::EndDisabled();
 #endif
     if (sameGame && !busy) {
@@ -2833,12 +2905,258 @@ int check(bool probe, bool dlss, bool saveToo) {
     return 0;
 }
 
-// A tab's settings in a scrolling child of the window's height less the buttons below (footer), with a scrollbar to grab,
-// the wheel (or a headset's thumbstick, where the system sends it as one) and drag scrolling: pressed on an empty spot and
-// dragged, the area follows the pointer as on a phone (a press on a control works it as before) (2026-11-11)
-void tab_body(const char* id, float footer, void (*draw)()) {
-    ImGui::BeginChild(id, ImVec2(0, -footer), ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-    draw();
+// ---------------------------------------------------------------------------------------------
+// the screens (2026-12-08, the owner's design: docs/VR_LAUNCHER.md "Look"; launcher_theme.h): the main menu over the
+// title picture (a column of plates under its logo), and the settings window (sections on the left, the chosen one's
+// settings on the right). Its X, Esc, Android's back button and a controller's B go back to the main menu.
+
+enum class Screen { Menu, Settings };
+struct Section {
+    const char* name;
+    const char* about;
+    void (*draw)();
+};
+const Section kSections[] = {
+    {"General", "The VR runtime, your headset and where the game is.", tab_general},
+    {"Camera and comfort", "How you see the world and move through it.", tab_camera},
+    {"Menus and HUD", "The menu panel, the handheld GamePad and the wrist HUD.", tab_menus},
+    {"Controllers", "Your hands, the buttons, the Wind Waker and the item wheel.", tab_controls},
+    {"Graphics", "The headset's picture, upscaling, screen effects and diagnostics.", tab_graphics},
+    {"Extract game", "The game's files from your own disc image or Cemu archive.", tab_install},
+};
+constexpr int kSectionCount = int(sizeof kSections / sizeof kSections[0]);
+constexpr int kExtractSection = 5;
+struct Ui {
+    Screen screen = Screen::Menu;
+    int section = 0;        // the settings window's section
+    int phonePage = -1;     // a narrow (portrait) window: -1 the section list, else that section on its own
+    bool askClose = false;  // the settings closed with unsaved changes: ask what to do with them
+    int described = 0;      // the main menu's item whose line shows under it
+    lt::Art art;
+};
+Ui g_ui;
+
+// "Restore all VR defaults": every setting the screens show back to its default; the ones they do not show (the
+// owner's list of 2026-12-08) keep their values, and so does Start in VR
+void restore_shown_defaults() {
+    const vr::Config keep = S.config;
+    S.config = vr::Config{};
+    vr::Config& c = S.config;
+    c.enabled = keep.enabled;
+    c.heightOffset = keep.heightOffset; c.eyeForward = keep.eyeForward; c.maxHeadOffset = keep.maxHeadOffset;
+    c.shieldFreeRotation = keep.shieldFreeRotation; c.moveDirection = keep.moveDirection;
+    c.handsLayer = keep.handsLayer; c.bodyFollowDegrees = keep.bodyFollowDegrees;
+    c.telescopeSize = keep.telescopeSize; c.pictoBoxSize = keep.pictoBoxSize;
+    c.batonAutoStart = keep.batonAutoStart; c.batonHandReach = keep.batonHandReach;
+    c.swingStartSpeed = keep.swingStartSpeed; c.swingEndSpeed = keep.swingEndSpeed; c.swingMinTime = keep.swingMinTime;
+    c.swingAcrossDistance = keep.swingAcrossDistance; c.swingDownDistance = keep.swingDownDistance;
+    c.swingCooldown = keep.swingCooldown; c.swingFullDegrees = keep.swingFullDegrees;
+    c.gripPitchDegrees = keep.gripPitchDegrees; c.swordWristStraight = keep.swordWristStraight;
+    c.hammerRollDegrees = keep.hammerRollDegrees; c.hapticStrength = keep.hapticStrength;
+    c.trackedSword = keep.trackedSword; c.physicalSword = keep.physicalSword; c.aimLaser = keep.aimLaser;
+    c.realArmLength = keep.realArmLength;
+    c.headsetOverride = keep.headsetOverride; c.headsetModel = keep.headsetModel;
+    S.bindings = vr::Bindings{};
+}
+void undo_changes() {
+    S.config = S.saved; S.bindings = S.savedBindings; S.graphics = S.savedGraphics;
+    S.gameExe = S.savedGameExe; S.gameDir = S.savedGameDir;
+}
+void play(bool vrStart) {
+    const std::string exe = find_game(S.gameExe);
+    if (exe.empty() || game_running()) return;
+    if (!changed() || save()) start_game(exe, S.gameDir, vrStart);
+}
+// the screens' scale: from the window (a phone's portrait window by its width)
+bool narrow_window(ImVec2 win) { return win.x < win.y * 1.05f; }
+float screen_scale(ImVec2 win) {
+    return narrow_window(win) ? std::clamp(win.x / 560.0f, 0.6f, 4.0f) : std::clamp(std::min(win.x / 1376.0f, win.y / 768.0f), 0.55f, 4.0f);
+}
+// the title picture over the window, its top left corner kept (the logo is there); without it the plain sea and the
+// launcher's own logo plate in the same place. Returns the picture's scale (window pixels per 1376-wide design pixel)
+float draw_title(ImDrawList* dl, ImVec2 win, bool soft, float& picHeight) {
+    const lt::Art& art = g_ui.art;
+    const bool narrow = narrow_window(win);
+    const float aspect = art.tex ? float(art.h) / float(art.w) : 768.0f / 1376.0f;
+    const float width = narrow ? win.x : std::max(win.x, win.y / aspect);
+    const float d = width / 1376.0f;
+    picHeight = width * aspect;
+    SDL_Texture* t = soft ? art.soft : art.tex;
+    if (t) dl->AddImage(lt::tex_id(t), ImVec2(0, 0), ImVec2(width, picHeight));
+    else {
+        lt::draw_sea(dl, ImVec2(0, 0), ImVec2(width, picHeight));
+        if (!soft) {  // the logo plate the picture would carry
+            const ImVec2 a(44 * d, 24 * d), b(524 * d, 318 * d);
+            lt::draw_plate(dl, a, b, 44 * d, d, lt::Plate::Panel);
+            const char* t1 = "VR WAKER";
+            const float s1 = 96 * d;
+            const ImVec2 z1 = lt::text_size(lt::g_fonts.display, s1, t1);
+            lt::text_outlined(dl, lt::g_fonts.display, s1, ImVec2((a.x + b.x - z1.x) / 2, a.y + 40 * d), lt::kSail, t1);
+            dl->AddLine(ImVec2(a.x + 80 * d, a.y + 168 * d), ImVec2(b.x - 80 * d, a.y + 168 * d), lt::kGold, 3 * d);
+            lt::draw_wheel(dl, ImVec2(a.x + 96 * d, b.y - 20 * d), 70 * d);
+            const float s2 = 64 * d;
+            const ImVec2 z2 = lt::text_size(lt::g_fonts.display, s2, "HD");
+            lt::text_outlined(dl, lt::g_fonts.display, s2, ImVec2(b.x - 60 * d - z2.x, b.y - 40 * d - z2.y), lt::kGold, "HD");
+        }
+    }
+    if (narrow && win.y > picHeight) dl->AddRectFilled(ImVec2(0, picHeight), win, lt::kNavy);
+    return d;
+}
+// a line of small text with a shadow (over the picture)
+void note(ImDrawList* dl, ImVec2 p, float size, ImU32 col, const char* text, float wrap = 0) {
+    dl->AddText(lt::g_fonts.body, size, ImVec2(p.x + 1, p.y + 2), lt::alpha(lt::kInk, 0.85f), text, nullptr, wrap);
+    dl->AddText(lt::g_fonts.body, size, p, col, text, nullptr, wrap);
+}
+
+// ---- the main menu: Play in VR (gold), Play flat, Settings, Extract game, a line about the one pointed at
+void draw_menu(ImVec2 win) {
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    float picH = 0;
+    const float d = draw_title(bg, win, false, picH);
+    const bool narrow = narrow_window(win);
+    // the column: under the logo, as wide as it (a narrow window: under the picture, across it)
+    float x0, x1, top, u;
+    if (narrow) {
+        // (as wide as the window, less where the column, its line, the headset checkbox and the credit would not fit)
+        u = std::min(win.x / 520.0f, std::max(0.5f, (win.y - picH) / (28 + 78 + 3 * 62 + 3 * 14 + 60 + 48 + 56.0f)));
+        x0 = 20 * u, x1 = win.x - 20 * u, top = picH + 28 * u;
+    } else {
+        x0 = 44 * d, x1 = 524 * d, top = 388 * d;
+        const float need = (78 + 3 * 62 + 3 * 14 + 52) * d;  // (the column and its line)
+        u = d * std::min(1.0f, std::max(0.6f, (win.y - top - 12 * d) / need));
+    }
+    const std::string exe = find_game(S.gameExe);
+    const bool running = game_running(), canPlay = !running && !exe.empty();
+    struct Item { const char* id; const char* label; const char* about; bool primary, enabled; };
+    const Item items[] = {
+        {"##play", "Play in VR", "Starts the game in your headset. Your settings are saved first.", true, canPlay},
+        {"##flat", "Play flat", "Starts the game without VR. Your settings are saved first.", false, canPlay},
+        {"##settings", "Settings", "Camera, comfort, controls, graphics and the game's files.", false, true},
+        {"##extract", "Extract game", "Extract the game from your own disc image or Cemu archive.", false, true},
+    };
+    float y = top;
+    int pointed = -1;
+    for (int i = 0; i < 4; ++i) {
+        const Item& it = items[i];
+        const float h = (it.primary ? 78 : 62) * u;
+        lt::PlateState st;
+        const bool pressed = lt::plate_button(it.id, ImVec2(x0, y), ImVec2(x1, y + h), u, it.primary ? lt::Plate::Primary : lt::Plate::Normal,
+                                              it.enabled, &st);
+        if (st.hovered || st.focused || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) pointed = i;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (it.primary) {
+            lt::draw_wheel(dl, ImVec2(x0 + 18 * u + h * 0.37f, y + h / 2), h * 0.37f);
+            const float fs = 36 * u;
+            dl->AddText(lt::g_fonts.display, fs, ImVec2(x0 + 30 * u + h * 0.74f, y + (h - fs) / 2 - 2 * u), lt::kNavy, it.label);
+            const float cx = x1 - 40 * u, cy = y + h / 2, k = 13 * u;
+            dl->AddTriangleFilled(ImVec2(cx - k * 0.8f, cy - k), ImVec2(cx - k * 0.8f, cy + k), ImVec2(cx + k, cy), lt::kNavy);
+        } else {
+            const float fs = 28 * u;
+            lt::text_outlined(dl, lt::g_fonts.display, fs, ImVec2(x0 + 30 * u, y + (h - fs) / 2 - 2 * u),
+                              it.enabled ? lt::kSail : lt::alpha(lt::kSail, 0.5f), it.label);
+        }
+        if (pressed) {
+            if (i == 0) play(true);
+            else if (i == 1) play(false);
+            else {
+                g_ui.screen = Screen::Settings;
+                g_ui.section = i == 3 ? kExtractSection : g_ui.section;
+                g_ui.phonePage = i == 3 ? kExtractSection : -1;
+            }
+        }
+        y += h + 14 * u;
+    }
+    if (pointed >= 0) g_ui.described = pointed;
+    // the line under the column: the item pointed at, else what happened (the game running, a start that failed)
+    std::string line = items[g_ui.described].about;
+    ImU32 col = lt::kSail;
+    if (pointed < 0 && running) line = "The game is running (started from here).";
+    else if (pointed < 0 && !g_launch.message.empty()) line = g_launch.message, col = g_launch.error ? lt::kWarn : lt::kSail;
+    if (exe.empty() && g_ui.described < 2) line = "The game program was not found: choose it in Settings > General.", col = lt::kWarn;
+    const float lineWrap = x1 - x0 + (narrow ? 0 : 120 * u);
+    note(ImGui::GetWindowDrawList(), ImVec2(x0 + 4 * u, y + 4 * u), 19 * u, col, line.c_str(), lineWrap);
+    // the VR mode's credit (LICENSE-VR.md: GPL-3.0 section 7(b), shown where players see it)
+    char credit[512];
+    std::snprintf(credit, sizeof credit, "%s. VR mode by VR-WakerHD (https://github.com/VR-WakerHD/): GPL-3.0 (LICENSE-VR.md); "
+                  "the original port: MPL-2.0.", build::version());
+    const float cs = std::max(11.0f, 13 * u);
+    const float wrap = narrow ? win.x - 40 * u : 0;
+    const ImVec2 cz = lt::g_fonts.body->CalcTextSizeA(cs, FLT_MAX, wrap, credit);
+    note(ImGui::GetWindowDrawList(), ImVec2(narrow ? 20 * u : win.x - cz.x - 18 * u, win.y - cz.y - 10 * u), cs,
+         lt::alpha(lt::kSail, 0.9f), credit, wrap);
+    // (2026-12-08) Show Launcher in Headset (launcher_xr.h): bottom right, just above the credit, small, on a dark backing.
+    // Greyed out on Quest and the Steam Frame (the launcher is already a panel in the headset there: nothing of it is
+    // built in, so nothing there draws differently)
+    {
+        ImGui::PushFont(lt::g_fonts.body, std::max(12.0f, 15 * u));
+        const std::string st = headset_panel::kSupported ? (g_showInHeadset ? headset_panel::panel().status() : std::string())
+                                                         : std::string("already shown in the headset on this device");
+        const char* label = "Show Launcher in Headset";
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float boxW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x +
+                           (st.empty() ? 0 : style.ItemSpacing.x + ImGui::CalcTextSize(("(" + st + ")").c_str()).x);
+        const float h = ImGui::GetFrameHeight();
+        const float x = win.x - 18 * u - boxW, yb = win.y - cz.y - 18 * u - h;
+        // (2026-12-08) Reset Settings (named Reset ini until 2026-12-10): just above the checkbox, small. A first click asks again on the button itself ("Click
+        // again to reset", 4 s); the second sets settings.ini and vr-launcher.ini aside (renamed with the time) and starts
+        // from this build's defaults, as the old start-up prompt's Start fresh did. Not while a game it started runs
+        {
+            static uint64_t armedAt = 0, doneAt = 0;
+            static std::string doneText;
+            const uint64_t nowMs = SDL_GetTicks();
+            const bool armed = armedAt && nowMs - armedAt < 4000;
+            if (!armed) armedAt = 0;
+            const char* label2 = armed ? "Click again to reset" : "Reset Settings";
+            const float bw = ImGui::CalcTextSize(label2).x + ImGui::GetStyle().FramePadding.x * 2;
+            const float bx = win.x - 18 * u - bw, by = yb - h - 16 * u;
+            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(bx - 8 * u, by - 5 * u), ImVec2(bx + bw + 8 * u, by + h + 5 * u),
+                                                      lt::alpha(lt::kNavy, 0.85f), 10 * u);
+            ImGui::SetCursorScreenPos(ImVec2(bx, by));
+            ImGui::BeginDisabled(game_running());
+            if (armed) ImGui::PushStyleColor(ImGuiCol_Button, lt::v4(lt::alpha(lt::kWarn, 0.55f)));
+            if (ImGui::Button(label2)) {
+                if (!armed) armedAt = nowMs;
+                else {
+                    armedAt = 0;
+                    std::string backup;
+                    doneText = fresh_settings(backup) ? "Settings reset (old files kept beside them)" : S.error;
+                    doneAt = nowMs;
+                }
+            }
+            if (armed) ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            if (doneAt && nowMs - doneAt < 5000 && !doneText.empty()) {
+                const ImVec2 z = ImGui::CalcTextSize(doneText.c_str());
+                ImGui::GetWindowDrawList()->AddText(ImVec2(bx - 16 * u - z.x, by + (h - z.y) / 2), lt::kSail, doneText.c_str());
+            }
+        }
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x - 8 * u, yb - 5 * u), ImVec2(x + boxW + 8 * u, yb + h + 5 * u),
+                                                  lt::alpha(lt::kNavy, 0.85f), 10 * u);
+        ImGui::SetCursorScreenPos(ImVec2(x, yb));
+        ImGui::BeginDisabled(!headset_panel::kSupported);
+        if (ImGui::Checkbox(label, &g_showInHeadset)) save_show_in_headset();
+        ImGui::EndDisabled();
+        if (!st.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(lt::v4(lt::kSail), "(%s)", st.c_str());
+        }
+        ImGui::PopFont();
+    }
+}
+
+// ---- the settings window
+void close_settings() {
+    if (changed()) g_ui.askClose = true;
+    else g_ui.screen = Screen::Menu;
+}
+// the chosen section's settings, scrolling (a drag on empty space scrolls too: a headset's pointer has no wheel)
+void section_body(int section, ImVec2 pos, ImVec2 size, float k) {
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::BeginChild("section", size, ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoBackground);
+    ImGui::PushItemWidth(-std::min(420.0f * k, size.x * 0.45f));
+    kSections[section].draw();
+    ImGui::PopItemWidth();
+    ImGui::Dummy(ImVec2(0, 12 * k));
     const ImGuiIO& io = ImGui::GetIO();
     static bool dragging = false;
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
@@ -2848,8 +3166,173 @@ void tab_body(const char* id, float footer, void (*draw)()) {
         ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - io.MouseDelta.y, 0.0f, ImGui::GetScrollMaxY()));
     ImGui::EndChild();
 }
+// Play in VR and Save, and what is saved or not
+void settings_footer(ImDrawList* dl, float x0, float x1, float y, float k, bool narrow) {
+    const std::string exe = find_game(S.gameExe);
+    const bool running = game_running();
+    const float h = 62 * k;
+    const float playW = narrow ? (x1 - x0) * 0.58f : 300 * k, saveW = narrow ? (x1 - x0) - playW - 16 * k : 182 * k;
+    if (lt::plate_button("##setplay", ImVec2(x0, y), ImVec2(x0 + playW, y + h), k, lt::Plate::Primary, !running && !exe.empty())) play(true);
+    {
+        ImDrawList* w = ImGui::GetWindowDrawList();
+        lt::draw_wheel(w, ImVec2(x0 + 14 * k + h * 0.34f, y + h / 2), h * 0.34f);
+        const float fs = 28 * k;
+        w->AddText(lt::g_fonts.display, fs, ImVec2(x0 + 26 * k + h * 0.68f, y + (h - fs) / 2 - 2 * k), lt::kNavy, "Play in VR");
+    }
+    const float sx = x0 + playW + 18 * k;
+    const bool canSave = changed() && !running;
+    if (lt::plate_button("##save", ImVec2(sx, y + 4 * k), ImVec2(sx + saveW, y + h - 4 * k), k, lt::Plate::Normal, canSave)) save();
+    {
+        const float fs = 26 * k;
+        const ImVec2 z = lt::text_size(lt::g_fonts.display, fs, "Save");
+        lt::text_outlined(ImGui::GetWindowDrawList(), lt::g_fonts.display, fs, ImVec2(sx + (saveW - z.x) / 2, y + (h - fs) / 2 - 2 * k),
+                          canSave ? lt::kSail : lt::alpha(lt::kSail, 0.5f), "Save");
+    }
+    // what Save does now, and what went wrong
+    std::string status;
+    ImU32 col = lt::kMuted;
+    if (running) status = "The game is running: save after it ends (it rewrites the settings file itself).";
+    else if (changed()) status = "Unsaved changes. The game reads them at its next start.", col = lt::kGold;
+    else status = S.status.empty() ? "All changes saved." : S.status;
+    if (!S.error.empty()) status = S.error, col = lt::kWarn;
+    const float tx = narrow ? x0 : sx + saveW + 24 * k, ty = narrow ? y + h + 14 * k : y + 8 * k;
+    const float wrap = std::max(120 * k, x1 - tx);
+    dl->AddText(lt::g_fonts.body, 17 * k, ImVec2(tx, ty), col, status.c_str(), nullptr, wrap);
+    if (!S.problems.empty()) {
+        std::string p = "Unusable values in the settings file kept at their defaults: ";
+        for (size_t i = 0; i < S.problems.size(); ++i) p += (i ? ", " : "") + S.problems[i];
+        dl->AddText(lt::g_fonts.body, 15 * k, ImVec2(tx, ty + 24 * k), lt::kWarn, p.c_str(), nullptr, wrap);
+    }
+}
+// a section in the list on the left (the chosen one gold)
+bool section_entry(int i, ImVec2 a, ImVec2 b, float k, bool chosen) {
+    if (chosen) {
+        const bool pressed = lt::plate_button(kSections[i].name, a, b, k, lt::Plate::Primary);
+        const float fs = 24 * k;
+        ImGui::GetWindowDrawList()->AddText(lt::g_fonts.display, fs, ImVec2(a.x + 22 * k, a.y + (b.y - a.y - fs) / 2 - 2 * k), lt::kNavy,
+                                            kSections[i].name);
+        return pressed;
+    }
+    ImGui::SetCursorScreenPos(a);
+    const bool pressed = ImGui::InvisibleButton(kSections[i].name, ImVec2(b.x - a.x, b.y - a.y));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (ImGui::IsItemHovered()) dl->AddRectFilled(a, b, lt::alpha(lt::kNavyHi, 0.55f), 18 * k);
+    if (ImGui::IsItemFocused() && GImGui->NavCursorVisible) dl->AddRect(a, b, lt::kLagoon, 18 * k, 3 * k);
+    const float fs = 24 * k;
+    lt::text_outlined(dl, lt::g_fonts.display, fs, ImVec2(a.x + 22 * k, a.y + (b.y - a.y - fs) / 2 - 2 * k), lt::kSail, kSections[i].name,
+                      false);
+    return pressed;
+}
+void draw_settings(ImVec2 win) {
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    float picH = 0;
+    draw_title(bg, win, true, picH);
+    if (!g_ui.art.soft) bg->AddRectFilled(ImVec2(0, 0), win, lt::alpha(lt::kInk, 0.25f));
+    bg->AddRectFilled(ImVec2(0, 0), win, lt::alpha(lt::kInk, 0.45f));
+    const bool narrow = narrow_window(win);
+    const float k = screen_scale(win);
+    // the window: one large plate
+    const float mx = narrow ? 10 * k : std::max(16 * k, win.x * 0.045f), my = narrow ? 10 * k : std::max(16 * k, win.y * 0.06f);
+    ImVec2 P0(mx, my), P1(win.x - mx, win.y - my);
+    if (!narrow && P1.x - P0.x > 1600 * k) {
+        const float cx = win.x / 2;
+        P0.x = cx - 800 * k, P1.x = cx + 800 * k;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    lt::draw_plate(dl, P0, P1, 30 * k, k, lt::Plate::Panel, {}, 0.96f);
+    const char* backHint =
+#ifdef __ANDROID__
+        "Back";
+#else
+        "Esc";
+#endif
+    auto close_x = [&](ImVec2 c) {
+        if (lt::close_button("##close", c, 26 * k, k)) {
+            if (narrow && g_ui.phonePage >= 0) g_ui.phonePage = -1;
+            else close_settings();
+        }
+        const ImVec2 z = lt::text_size(lt::g_fonts.body, 16 * k, backHint);
+        dl->AddText(lt::g_fonts.body, 16 * k, ImVec2(c.x - 40 * k - z.x, c.y - z.y / 2), lt::kMuted, backHint);
+    };
+    const float footerH = narrow ? 130 * k : 92 * k;
+    if (!narrow) {
+        // the sections, on the left
+        const float sx0 = P0.x + 28 * k, sx1 = P0.x + 28 * k + 300 * k;
+        lt::text_outlined(dl, lt::g_fonts.display, 40 * k, ImVec2(sx0 + 4 * k, P0.y + 28 * k), lt::kSail, "Settings");
+        float y = P0.y + 100 * k;
+        for (int i = 0; i < kSectionCount; ++i) {
+            if (section_entry(i, ImVec2(sx0, y), ImVec2(sx1, y + 56 * k), k, i == g_ui.section)) g_ui.section = i;
+            y += 68 * k;
+        }
+        ImGui::SetCursorScreenPos(ImVec2(sx0 + 8 * k, P1.y - 60 * k));
+        ImGui::PushStyleColor(ImGuiCol_Text, lt::v4(lt::kMuted));
+        if (ImGui::Selectable("Restore all VR defaults...", false, 0, ImVec2(sx1 - sx0 - 16 * k, 0)))
+            ImGui::OpenPopup("Restore all VR defaults?");
+        ImGui::PopStyleColor();
+        dl->AddLine(ImVec2(sx1 + 28 * k, P0.y + 40 * k), ImVec2(sx1 + 28 * k, P1.y - 40 * k), lt::kNavyHi, 3 * k);
+        // the chosen section, on the right
+        const float rx0 = sx1 + 64 * k, rx1 = P1.x - 44 * k;
+        const Section& sec = kSections[g_ui.section];
+        lt::text_outlined(dl, lt::g_fonts.display, 34 * k, ImVec2(rx0, P0.y + 30 * k), lt::kSail, sec.name);
+        dl->AddText(lt::g_fonts.body, 18 * k, ImVec2(rx0, P0.y + 80 * k), lt::kMuted, sec.about);
+        close_x(ImVec2(P1.x - 50 * k, P0.y + 50 * k));
+        const float bodyTop = P0.y + 118 * k, footerTop = P1.y - footerH;
+        section_body(g_ui.section, ImVec2(rx0, bodyTop), ImVec2(rx1 - rx0 + 12 * k, footerTop - bodyTop - 10 * k), k);
+        settings_footer(dl, rx0, rx1, footerTop + 6 * k, k, false);
+    } else {
+        // a portrait window: the list of sections, then a section on its own
+        const float x0 = P0.x + 20 * k, x1 = P1.x - 20 * k;
+        const int page = g_ui.phonePage;
+        const char* title = page < 0 ? "Settings" : kSections[page].name;
+        lt::text_outlined(dl, lt::g_fonts.display, 34 * k, ImVec2(x0, P0.y + 28 * k), lt::kSail, title);
+        close_x(ImVec2(P1.x - 46 * k, P0.y + 50 * k));
+        const float footerTop = P1.y - footerH;
+        if (page < 0) {
+            float y = P0.y + 100 * k;
+            for (int i = 0; i < kSectionCount; ++i) {
+                const ImVec2 a(x0, y), b(x1, y + 66 * k);
+                if (lt::plate_button(kSections[i].name, a, b, k, lt::Plate::Normal)) g_ui.phonePage = g_ui.section = i;
+                lt::text_outlined(dl, lt::g_fonts.display, 26 * k, ImVec2(a.x + 24 * k, a.y + 18 * k), lt::kSail, kSections[i].name);
+                y += 80 * k;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(x0 + 8 * k, y + 6 * k));
+            ImGui::PushStyleColor(ImGuiCol_Text, lt::v4(lt::kMuted));
+            if (ImGui::Selectable("Restore all VR defaults...", false, 0, ImVec2(x1 - x0 - 16 * k, 0)))
+                ImGui::OpenPopup("Restore all VR defaults?");
+            ImGui::PopStyleColor();
+        } else {
+            dl->AddText(lt::g_fonts.body, 18 * k, ImVec2(x0, P0.y + 78 * k), lt::kMuted, kSections[page].about, nullptr, x1 - x0);
+            const float bodyTop = P0.y + 128 * k;
+            section_body(page, ImVec2(x0, bodyTop), ImVec2(x1 - x0, footerTop - bodyTop - 10 * k), k);
+        }
+        settings_footer(dl, x0, x1, footerTop + 6 * k, k, true);
+    }
+    // the window's own question: Restore all (asked here, where it is opened)
+    if (ImGui::BeginPopupModal("Restore all VR defaults?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Every setting shown here goes back to its default, with the button bindings\n"
+                               "(saved when you click Save). The game's other settings are not changed.");
+        if (ImGui::Button("Restore")) { restore_shown_defaults(); ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+// Esc, Android's back button and a controller's B: one step back (a section on its own to the list, the settings
+// to the main menu); not while a question is open or a text is typed
+void handle_back() {
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || ImGui::GetIO().WantTextInput) return;
+    const bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_AppBack, false) ||
+                      (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ImGui::IsAnyItemActive());
+    if (!back || g_ui.screen != Screen::Settings) return;
+    if (narrow_window(ImGui::GetIO().DisplaySize) && g_ui.phonePage >= 0) g_ui.phonePage = -1;
+    else close_settings();
+}
 
 int main(int argc, char** argv) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // the file picker's GTK helper (linux_file_picker.h): this program started again by the Extract game tab's picker
+    if (argc > 1 && !std::strcmp(argv[1], "--pick-file-gtk")) return linux_picker::gtk_helper_main(argc, argv);
+#endif
     bool checkMode = false, probe = false, dlss = false, saveToo = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--check")) checkMode = true;
@@ -2871,11 +3354,24 @@ int main(int argc, char** argv) {
     }
 #endif
     SDL_SetHint(SDL_HINT_APP_NAME, "Wind Waker HD VR");
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");  // (Android's back button: one step back, as Esc)
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Wind Waker HD VR", SDL_GetError(), nullptr);
         return 1;
     }
-    SDL_Window* window = SDL_CreateWindow("Wind Waker HD - VR launcher", 860, 760, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    // the title picture's shape (16:9), up to 1376 wide and within the screen
+    int winW = 1376, winH = 768;
+    {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
+            winW = std::min(winW, int(usable.w * 0.9f));
+            winH = std::min(winW * 768 / 1376, int(usable.h * 0.9f));
+            winW = std::min(winW, winH * 1376 / 768);
+        }
+    }
+    if (const char* e = SDL_getenv("WWHD_LAUNCHER_SIZE")) std::sscanf(e, "%dx%d", &winW, &winH);  // (test aid: e.g. 430x900)
+    SDL_Window* window = SDL_CreateWindow("Wind Waker HD - VR launcher", winW, winH, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (window) SDL_SetWindowMinimumSize(window, 640, 400);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
     if (!renderer) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Wind Waker HD VR", SDL_GetError(), nullptr);
@@ -2887,18 +3383,17 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;  // Tab and the arrow keys move between controls
-    ImGui::StyleColorsDark();
-    const float scale = SDL_GetWindowDisplayScale(window);
-    ImGui::GetStyle().ScaleAllSizes(scale > 0 ? scale : 1);
-#ifdef __ANDROID__
-    // (2026-11-11) a headset's pointer: a scrollbar wide enough to grab with it (each tab scrolls: tab_body)
-    ImGui::GetStyle().ScrollbarSize = 30 * (scale > 0 ? scale : 1);
-    ImGui::GetStyle().GrabMinSize = std::max(ImGui::GetStyle().GrabMinSize, 24 * (scale > 0 ? scale : 1));
-#endif
-    ImGui::GetStyle().FontScaleDpi = scale > 0 ? scale : 1;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;   // a controller too
+    // (2026-12-08, the launcher's look: launcher_theme.h) its own fonts and colours; sizes follow the window each frame
+    lt::load_fonts();
+    lt::apply_style(1.0f);
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
     load();
+    // the title picture: the launcher's own copy (launcher_art.h, compiled in with the fonts; nothing read from outside)
+    if (!launcher_art::kHasTitle ||
+        !lt::load_art(renderer, g_ui.art, launcher_art::kTitlePng, sizeof launcher_art::kTitlePng, "built in"))
+        std::fprintf(stderr, "launcher: no title picture built in; the plain sea\n");
     // test aids (captures, docs/VR_LAUNCHER.md "Extract Game"): WWHD_LAUNCHER_TAB=install opens on that tab;
     // WWHD_LAUNCHER_SOURCE / WWHD_LAUNCHER_DEST preset its file and folder (WWHD_LAUNCHER_EXTRACT=1 then extracts once
     // it is ready); WWHD_LAUNCHER_SHOT=file.bmp saves the window once the tab has nothing running (then 30 more frames)
@@ -2914,77 +3409,82 @@ int main(int argc, char** argv) {
     }
     int testFrames = 0;
 
-    bool quit = false, confirmQuit = false, confirmReset = false;
+    bool quit = false, confirmQuit = false;
     // (docs/VR_LAUNCHER.md, "Settings from an older build") asked once when the launcher opens
-    bool askOldSettings = old_settings();
+    // (2026-12-08, the owner: "the prompt to reset settings doesn't look good anymore, so lets just make a small Reset ini
+    // button") the old build's settings are no longer asked about at the start: the main menu's Reset Settings button
+    // starts fresh when wanted (the same fresh_settings: both files set aside with the time, not deleted)
+    bool askOldSettings = false;
+    (void)old_settings;
     const std::string oldBuild = settings_build();
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
+#ifndef __ANDROID__
+            if (e.type == SDL_EVENT_DROP_FILE) install_dropped(e.drop.data, ImGui::GetFrameCount());  // (Extract game)
+#endif
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 if (changed()) confirmQuit = true;
                 else quit = true;
             }
         }
         apply_detected_refresh();
+        // (Show Launcher in Headset) the panel on while the checkbox is set and no game (nor a headset check) runs; its
+        // controller is the mouse while it points at the panel
+        {
+            headset_panel::Panel& hp = headset_panel::panel();
+            const bool want = headset_panel::kSupported && g_showInHeadset && !game_running() && !g_probe.running.load();
+            if (want && !hp.running()) hp.start();
+            else if (!want && hp.running()) hp.stop();
+            static bool downWas = false, backHeld = false;
+            ImGuiIO& io = ImGui::GetIO();
+            if (backHeld) { io.AddKeyEvent(ImGuiKey_Escape, false); backHeld = false; }
+            if (hp.running()) {
+                const headset_panel::Pointer pt = hp.take_pointer();
+                if (pt.over) io.AddMousePosEvent(pt.u * io.DisplaySize.x, pt.v * io.DisplaySize.y);
+                if (pt.down != downWas && (pt.over || !pt.down)) { io.AddMouseButtonEvent(0, pt.down); downWas = pt.down; }
+                if (pt.scroll != 0) io.AddMouseWheelEvent(0, pt.scroll);
+                if (pt.back) { io.AddKeyEvent(ImGuiKey_Escape, true); backHeld = true; }
+                io.MouseDrawCursor = pt.over;  // (the cursor drawn into the picture the panel shows)
+            } else {
+                io.MouseDrawCursor = false;
+                downWas = false;
+            }
+        }
+        // the screens' scale from the window (last frame's size: fonts are sized before the frame starts)
+        {
+            const ImVec2 ds = ImGui::GetIO().DisplaySize;
+            g_k = ds.x > 0 && ds.y > 0 ? screen_scale(ds) : 1.0f;
+            lt::apply_style(g_k);
+            ImGui::GetStyle().FontSizeBase = 19.0f * g_k;
+            ImGui::GetStyle().FontScaleDpi = 1.0f;
+        }
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
         ImGui::SetNextWindowSize(vp->WorkSize);
-        ImGui::Begin("launcher", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-        // each tab's settings in a scrolling area of its own (tab_body), the buttons below it always in view: the window
-        // itself shows no scrollbar (NoDecoration), and a headset's pointer has no wheel (2026-11-11, a Quest 3 player)
-        const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() * 2 +
-                             ImGui::GetStyle().ItemSpacing.y * 2 +
-                             (S.error.empty() ? 0 : ImGui::GetTextLineHeightWithSpacing()) +
-                             (S.problems.empty() ? 0 : ImGui::GetTextLineHeightWithSpacing() * 2);
-        if (ImGui::BeginTabBar("tabs")) {
-            if (ImGui::BeginTabItem("General")) { tab_body("general", footer, tab_general); ImGui::EndTabItem(); }
-            const ImGuiTabItemFlags installFlags =
-                testTab && !std::strcmp(testTab, "install") && ImGui::GetFrameCount() < 3 ? ImGuiTabItemFlags_SetSelected : 0;
-            if (ImGui::BeginTabItem("Extract Game", nullptr, installFlags)) { tab_body("extract", footer, tab_install); ImGui::EndTabItem(); }
-            if (testExtract && I.step == Install::Step::Ready) { testExtract = false; start_extract(); }
-            if (ImGui::BeginTabItem("Camera and comfort")) { tab_body("camera", footer, tab_camera); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Controllers")) { tab_body("controls", footer, tab_controls); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Graphics")) { tab_body("graphics", footer, tab_graphics); ImGui::EndTabItem(); }
-            ImGui::EndTabBar();
+        ImGui::Begin("launcher", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        // (test aid) WWHD_LAUNCHER_TAB=install opens Extract game; =settings<n> the settings at section n (0 General)
+        if (testTab && ImGui::GetFrameCount() < 3) {
+            if (!std::strcmp(testTab, "install")) {
+                g_ui.screen = Screen::Settings;
+                g_ui.section = g_ui.phonePage = kExtractSection;
+            } else if (!std::strncmp(testTab, "settings", 8)) {
+                g_ui.screen = Screen::Settings;
+                g_ui.section = std::clamp(std::atoi(testTab + 8), 0, kSectionCount - 1);
+                g_ui.phonePage = testTab[8] ? g_ui.section : -1;
+            }
         }
-        // the VR mode's credit (LICENSE-VR.md: GPL-3.0 section 7(b), shown where players see it)
-        ImGui::TextDisabled("%s. VR mode by VR-WakerHD (https://github.com/VR-WakerHD/): GPL-3.0 (LICENSE-VR.md); "
-                            "the original port: MPL-2.0.", build::version());
-        ImGui::Separator();
-        ImGui::BeginDisabled(!changed());
-        if (ImGui::Button("Save")) save();
-        ImGui::SameLine();
-        if (ImGui::Button("Undo changes")) {
-            S.config = S.saved; S.bindings = S.savedBindings; S.graphics = S.savedGraphics;
-            S.gameExe = S.savedGameExe; S.gameDir = S.savedGameDir;
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Restore all VR defaults...")) confirmReset = true;
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", changed() ? "unsaved changes; the game reads them at its next start" : S.status.c_str());
-        if (!S.error.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", S.error.c_str());
-        if (!S.problems.empty()) {
-            std::string p;
-            for (const auto& x : S.problems) p += (p.empty() ? "" : ", ") + x;
-            ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "Unusable values in the settings file kept at their defaults: %s", p.c_str());
-        }
+        if (testExtract && I.step == Install::Step::Ready) { testExtract = false; start_extract(); }
+        if (g_ui.screen == Screen::Menu) draw_menu(vp->WorkSize);
+        else draw_settings(vp->WorkSize);
+        handle_back();
         ImGui::End();
 
-        if (confirmReset) { ImGui::OpenPopup("Restore all VR defaults?"); confirmReset = false; }
-        if (ImGui::BeginPopupModal("Restore all VR defaults?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("All VR settings and button bindings go back to their defaults (saved when you click Save).\n"
-                                   "The game's other settings are not changed.");
-            if (ImGui::Button("Restore")) { S.config = vr::Config{}; S.bindings = vr::Bindings{}; ImGui::CloseCurrentPopup(); }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
         if (askOldSettings) { ImGui::OpenPopup("Settings from an older build"); askOldSettings = false; }
         if (ImGui::BeginPopupModal("Settings from an older build", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("Your settings were last saved by %s; this is %s.",
@@ -3008,6 +3508,16 @@ int main(int argc, char** argv) {
             }
             ImGui::EndPopup();
         }
+        if (g_ui.askClose) { ImGui::OpenPopup("Save your changes?"); g_ui.askClose = false; }
+        if (ImGui::BeginPopupModal("Save your changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("You changed settings without saving them.");
+            if (ImGui::Button("Save")) { if (save()) g_ui.screen = Screen::Menu; ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Discard")) { undo_changes(); g_ui.screen = Screen::Menu; ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Keep editing")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
         if (confirmQuit) { ImGui::OpenPopup("Unsaved changes"); confirmQuit = false; }
         if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::TextUnformatted("Save the changes before closing?");
@@ -3023,9 +3533,19 @@ int main(int argc, char** argv) {
         // the backend scales clip rects, not vertices: draw in window coordinates on a high-density (scaled) display
         const ImGuiIO& io = ImGui::GetIO();
         SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
-        SDL_SetRenderDrawColor(renderer, 20, 22, 28, 255);
+        SDL_SetRenderDrawColor(renderer, 6, 18, 31, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+        // (Show Launcher in Headset) this frame's picture to the panel (read back from the renderer, as RGBA)
+        if (headset_panel::panel().running()) {
+            if (SDL_Surface* shot = SDL_RenderReadPixels(renderer, nullptr)) {
+                if (SDL_Surface* rgba = SDL_ConvertSurface(shot, SDL_PIXELFORMAT_RGBA32)) {
+                    if (rgba->pitch == rgba->w * 4) headset_panel::panel().submit(rgba->pixels, rgba->w, rgba->h);
+                    SDL_DestroySurface(rgba);
+                }
+                SDL_DestroySurface(shot);
+            }
+        }
         if (testShot && !I.runner.running() && !testExtract && ++testFrames > 30) {
             if (SDL_Surface* shot = SDL_RenderReadPixels(renderer, nullptr)) {
                 SDL_SaveBMP(shot, testShot);
@@ -3035,6 +3555,7 @@ int main(int argc, char** argv) {
         }
         SDL_RenderPresent(renderer);
     }
+    headset_panel::panel().stop();
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

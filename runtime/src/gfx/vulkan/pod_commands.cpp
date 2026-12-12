@@ -7,6 +7,9 @@
 #include "xr_queue_sync.h"
 #include <atomic>
 #include <vector>
+#ifdef WWHD_VK_SMOOTH
+#include "record_mt.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -15,7 +18,11 @@
 #include <new>
 #include <stdexcept>
 #include <type_traits>
+#ifdef WWHD_DECOMP_FAST
+#include "../../cheapib/cheapib.h"  // cheapib b1: the commands of a logic pass's display-list calls are captured
+#endif
 namespace gfxvk {
+PFN_vkCmdDrawIndexedIndirect pod_draw_indexed_indirect = nullptr;
 std::mutex& graphics_queue_mutex() {
   static std::mutex m;
   return m;
@@ -277,6 +284,9 @@ void checked(VkResult r) {
 } // namespace
 bool PodCommands::append(uint32_t opcode,
                          std::span<const std::byte> payload) {
+#ifdef WWHD_DECOMP_FAST
+  if (cheapib::g_b2_guard) cheapib::b2_guard(this, opcode);
+#endif
   if (commands_ >= limits_.maxCommands)
     return reject(PodFailureReason::CommandLimit);
   if (bytes_.size() > limits_.maxPayloadBytes || payload.size() > UINT32_MAX ||
@@ -294,6 +304,10 @@ bool PodCommands::append(uint32_t opcode,
     bytes_.insert(bytes_.end(), header, header + sizeof h);
     bytes_.insert(bytes_.end(), payload.begin(), payload.end());
     ++commands_;
+#ifdef WWHD_DECOMP_FAST
+    if (cheapib::g_b1_capturing) cheapib::b1_capture(this, opcode, payload.data(), payload.size());
+    if (cheapib::g_b2_shadow) cheapib::b2_shadow(this, opcode, payload.data(), payload.size());
+#endif
     return true;
   } catch (const std::bad_alloc &) {
     return reject(PodFailureReason::AllocationFailure);
@@ -304,6 +318,9 @@ template<class... T>
 bool PodCommands::append_scalars(uint32_t opcode, const T&... values) {
   static_assert((std::is_trivially_copyable_v<T> && ...));
   constexpr size_t payload = (sizeof(T) + ... + 0);
+#ifdef WWHD_DECOMP_FAST
+  if (cheapib::g_b2_guard) cheapib::b2_guard(this, opcode);
+#endif
   if (payload > limits_.maxPayloadBytes) return reject(PodFailureReason::ByteBudgetOrOverflow);
   if (commands_ >= limits_.maxCommands) return reject(PodFailureReason::CommandLimit);
   if (bytes_.size() > limits_.maxPayloadBytes || payload > UINT32_MAX ||
@@ -323,7 +340,12 @@ bool PodCommands::append_scalars(uint32_t opcode, const T&... values) {
       std::memcpy(bytes_.data() + cursor, &value, sizeof(value)); cursor += sizeof(value);
     };
     (put(values), ...); // Only nonthrowing field copies after successful growth.
-    ++commands_; return true;
+    ++commands_;
+#ifdef WWHD_DECOMP_FAST
+    if (cheapib::g_b1_capturing) cheapib::b1_capture(this, opcode, bytes_.data() + old + sizeof(Header), payload);
+    if (cheapib::g_b2_shadow) cheapib::b2_shadow(this, opcode, bytes_.data() + old + sizeof(Header), payload);
+#endif
+    return true;
   } catch (const std::bad_alloc&) { return reject(PodFailureReason::AllocationFailure); }
 }
 bool PodCommands::vkCmdBindPipeline(VkCommandBuffer cmd,
@@ -369,6 +391,23 @@ bool PodCommands::vkCmdDraw(VkCommandBuffer cmd, uint32_t vertices,
     w.put(firstInstance);
     if (!w.valid) return reject(w.failure);
     return append(3, w.view());
+  } catch (const std::bad_alloc &) {
+    return reject(PodFailureReason::AllocationFailure);
+  }
+}
+bool PodCommands::vkCmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+                                           uint32_t drawCount, uint32_t stride) {
+  if (!pod_draw_indexed_indirect) return reject(PodFailureReason::InvalidInput);
+  if (directScalars_) return append_scalars(30, cmd, buffer, offset, drawCount, stride);
+  try {
+    Writer w(limits_.maxPayloadBytes);
+    w.put(cmd);
+    w.put(buffer);
+    w.put(offset);
+    w.put(drawCount);
+    w.put(stride);
+    if (!w.valid) return reject(w.failure);
+    return append(30, w.view());
   } catch (const std::bad_alloc &) {
     return reject(PodFailureReason::AllocationFailure);
   }
@@ -658,7 +697,7 @@ bool PodCommands::call(CallFn fn, VkCommandBuffer cmd, const void* bytes, uint32
     w.put(size);
     w.array(size, static_cast<const std::byte*>(bytes));
     if (!w.valid) return reject(w.failure);
-    return append(30, w.view());
+    return append(32, w.view());
   } catch (const std::bad_alloc &) {
     return reject(PodFailureReason::AllocationFailure);
   }
@@ -887,7 +926,7 @@ bool PodCommands::submit(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
 }
 void PodCommands::replay(const std::vector<std::byte> &bytes) {
   const bool smallDiagnostic = handoff_trace::enabled() && bytes.size() <= 2048;
-  std::array<uint32_t, 31> opcodeCounts;
+  std::array<uint32_t, kPodOpcodes> opcodeCounts;
   if (smallDiagnostic) opcodeCounts.fill(0);
   // Validate the entire stream before emitting its first Vulkan command.
   for (bool execute : {false, true}) {
@@ -1388,6 +1427,25 @@ void PodCommands::replay(const std::vector<std::byte> &bytes) {
         break;
       }
       case 30: {
+        auto cmd = r.get<VkCommandBuffer>();
+        auto buffer = r.get<VkBuffer>();
+        auto offset = r.get<VkDeviceSize>();
+        auto drawCount = r.get<uint32_t>();
+        auto stride = r.get<uint32_t>();
+        if (r.remaining)
+          throw std::runtime_error("trailing POD payload");
+        if (!pod_draw_indexed_indirect)
+          throw std::runtime_error("POD indirect draw without vkCmdDrawIndexedIndirect");
+        if (execute)
+          pod_draw_indexed_indirect(cmd, buffer, offset, drawCount, stride);
+        break;
+      }
+#ifdef WWHD_VK_SMOOTH
+      case 31:  // (record_mt.h)
+        record_mt::replay_extension(r.bytes, r.remaining, execute);
+        break;
+#endif
+      case 32: {  // (VR fork: a host call recorded in the stream; 30 and 31 are upstream's)
         const auto fn = reinterpret_cast<CallFn>(r.get<uintptr_t>());
         auto cmd = r.get<VkCommandBuffer>();
         const auto size = r.get<uint32_t>();

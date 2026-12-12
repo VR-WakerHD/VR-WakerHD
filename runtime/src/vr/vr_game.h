@@ -132,6 +132,11 @@ void arrow_kept(uint32_t arrow);
 void arrow_glow_base(uint32_t arrow);
 void arrow_glow_shot(uint32_t arrow);
 void arrow_glow_placed(uint32_t glow, uint32_t arrow);
+// daArrow_c::ShieldReflect (02053B18; hooks_arrow.cpp): a light arrow reflected off the Mirror Shield. VR first person
+// it takes the game's locked-on way to Ganondorf (ganon: the actor the game found by its profile, 0xF6) whether or not
+// he is locked on (reflect_to_ganon), and its heading is turned to him (reflect_yaw: Link's facing follows the head)
+bool reflect_to_ganon(uint32_t arrow, uint32_t ganon);
+uint16_t reflect_yaw(uint32_t arrow, uint32_t link, uint32_t ganon, uint16_t gameYaw);
 // J3DModel::viewCalc (interp.cpp), each pass, for every model it draws: Link's arms aimed at the controllers as they are
 // this frame (docs/VR_ARM_ANIMATION.md, "Hands every frame"): his body's arms re-solved from the drawn pose to where
 // the controllers are now, and his hands model and what he holds moved with the hands. `w` is the model's joint

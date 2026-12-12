@@ -9,18 +9,59 @@ panel: [VR_PAUSE_MENU.md](VR_PAUSE_MENU.md).
 
 ## What it does
 
-| Tab | Contents |
+**Main menu** (over the title picture): **Play in VR**, **Play flat**, **Settings** and **Extract game**, a column of
+plates under the title logo, with a line about the one pointed at (or what happened: the game running, a start that
+failed). Play saves unsaved changes first.
+
+**Settings**: one window, its sections on the left, the chosen one's settings on the right, **Play in VR** and **Save**
+at the bottom. Its **X** (top right), **Esc**, Android's back button and a controller's B go back to the main menu
+(unsaved changes: Save, Discard or Keep editing). In a portrait window (a phone) the sections come as a list first,
+then one at a time.
+
+| Section | Contents |
 |---|---|
-| General | Play VR / Play Flat; "Start in VR" (also without the launcher); the active OpenXR runtime (read from its manifest, nothing started); "Check for a headset" (starts the runtime briefly and asks for a headset); the game program and game folder; open the settings folder or this documentation |
-| Extract Game | extract the game from your own disc image (.wud, .wux) or Cemu archive (.wua) to a folder and set that folder as the game's (below) |
-| Camera and comfort | the menu panel (when, placement, distance, height, size, curvature); title / file select and cutscene distance; the player camera (view at the start: first or third person, HUD position and HUD size, height offset, view forward / back, world scale (matched to Link's arms or set directly: the slider always shows the scale in use, and moving it sets it), lean limit, Link's head, hearts on the left arm: size, look angle, arm distance); comfort (turning, movement direction and speed, the view turning in spin attacks) |
-| Controllers | left-handed, stick dead zone, the button bindings, what is fixed and what is not supported yet, swing thresholds, sword and arm tracking |
-| Graphics | headset refresh rate (enabled only when the runtime lets applications choose it), headset image size, frame interpolation for VR, the game's internal resolution, FXAA, anisotropic filtering, the performance overlay, **Write a log file** (`logFile`, on by default, the same setting as F1 > Graphics: the game writes `captures/wwhd.log`; a change applies from its next start) with **Open the log folder** (the game's `captures` folder: its release's data folder when it has one, else the game program's folder), NVIDIA DLSS (mode and DLSS 5 Neural Rendering: only what the game's last check found usable is enabled; **Detect PC** runs that check now, `wwhd --dlss-probe`, with no window. DLSS 5 can be turned on when the driver offers it or when a copy of `nvngx_dlssnr.dll` of the player's own, modified or not, is next to the game: nothing here checks its signature, and the game loads NGX's core from its own folder first. [VR_DLSS.md](VR_DLSS.md)) |
+| General | the VR runtime, Detect Headset and the headset profile it finds; the game program and game folder; open the settings folder or this documentation; on Android the app's setup; VR Weapons Test |
+| Camera and comfort | player camera (view at the start, HUD position and size, world scale, Link's head, true size and your height, hide Link's body or arms); comfort (turning, snap angle or turn speed, smooth camera while turning, movement speed, the view in spin attacks and spin speed); title, file select and cutscenes (distances, looking around in cutscenes, text distance and height) |
+| Menus and HUD | the menu panel and the handheld GamePad (when it shows, taking it from your hips, touch, vibration, its size, hip height, grab zone, pull, screen tilt, touch sensitivity, the panel's placement, distance, height, size and curvature); the wrist HUD |
+| Controllers | left-handed, stick dead zone; conducting the Wind Waker with your hands, the song screen's size; the button bindings; the item wheel, choosing items by hand, Link's arms following the controllers, detached arms |
+| Graphics | the headset (refresh rate, frame rate, field of view, resolution, foveated rendering, VR View, streaming settings, frame interpolation); upscaling, frame synthesis and dynamic resolution, NVIDIA DLSS; screen effects and draw distance; the game picture; extra DLLs; diagnostics and the log file ([VR_DLSS.md](VR_DLSS.md) for DLSS) |
+| Extract game | extract the game from your own disc image (.wud, .wux) or Cemu archive (.wua) to a folder and set that folder as the game's (below) |
+
+Settings the launcher no longer shows (the owner's list of 2026-12-08) keep their saved values, or their defaults; the
+game and its settings overlay (F1) still use them: Start in VR, height offset, view forward / back, lean limit, free
+shield rotation, move where you look, steady hands while turning, body turns after, telescope and Picto Box sizes,
+starting the song by itself, the hand reach for a direction, swing sensitivity, sword tilt, sword wrist straight, Skull
+Hammer roll, hit vibration, the sword following the controller, physical sword, aiming laser, your arm length and the headset
+override. The PS VR2 controller binding button (SteamVR) and the lists of fixed and unsupported controls are not shown
+either.
+
+## Show Launcher in Headset
+
+A checkbox at the bottom of the main menu (`launcher.showInHeadset` in `vr-launcher.ini`, written at once). On, and while
+no game runs, the launcher opens its own OpenXR session and shows its window's picture on one flat panel 1.4 m in front
+of you (`tools/vr_launcher/launcher_xr.h`: a quad layer through Vulkan, `XR_KHR_vulkan_enable2`). A controller points
+at it as the mouse: the trigger clicks, the thumbstick scrolls, B is Esc, a thumbstick click puts the panel in front of
+you again. When a game starts (Play, Play flat, VR Weapons Test) the session ends first, so the headset is the game's
+alone; it comes back once the game has closed. Windows and Linux desktop builds only: on Quest and the Steam Frame the
+launcher is already a panel in the headset, the checkbox is greyed out and none of this is built in.
+
+## Look
+
+Every surface is a plate like the title logo's: a navy fill, a gold rim with an ink edge, a thin cream line inside and
+a soft shadow (`tools/vr_launcher/launcher_theme.h`). Labels are in Bree Serif, small text in Atkinson Hyperlegible;
+both are compiled into the launcher (`tools/vr_launcher/fonts`, SIL Open Font License, their licences beside them). One
+gold plate per screen: the main action or the chosen section. The keyboard, a controller and a headset's pointer reach
+every plate; keyboard and controller focus shows as a blue ring.
+
+The title picture (`tools/vr_launcher/art/launcher-title.png`, in the private repository only) is compiled into the
+launcher with the fonts (`launcher_art.h`, generated by CMake): the launcher reads no picture or font from outside
+itself. Built without the picture, it draws a plain sea and its own logo plate.
 
 Three states are kept apart: **runtime** (an OpenXR runtime is installed and active), **headset** (the runtime
 reports one when asked) and **VR session** (only the game runs one; its `[vr]` log lines and settings overlay say so).
 
-Every section has "Restore this section's defaults"; "Restore all VR defaults..." asks for confirmation. Nothing is
+Every section has "Restore this section's defaults"; "Restore all VR defaults..." (under the sections) asks for
+confirmation and restores the settings shown, with the button bindings. Nothing is
 written until Save (or Play, which saves first). Unusable values found in the file are listed and kept at their
 defaults. A failed save says why (and nothing is half-written).
 

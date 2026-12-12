@@ -43,7 +43,10 @@
       "inherits": "base",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
       "cacheVariables": {
-        "WWHD_STEAM_FRAME_NATIVE": "ON"
+        "WWHD_STEAM_FRAME_NATIVE": "ON",
+        "CMAKE_C_FLAGS": "-march=armv8.2-a -mtune=cortex-a78",
+        "CMAKE_CXX_FLAGS": "-march=armv8.2-a -mtune=cortex-a78",
+        "WWHD_LTO": "ON"
       }
     },
     {

@@ -3,10 +3,12 @@
 // credit required, see LICENSE-VR.md.
 // The God Hands' pass: vr_god_hands_draw.h. The four hand shapes (open and fist, each hand) come from the player's
 // game files at start (vr/vr_god_hands.cpp), so the vertex shader is written once they are read, with them as
-// constants (no buffers, as the handheld GamePad's pass). Each hand is one draw: back faces culled (the inside isn't
+// constants (no buffers, as the handheld GamePad's pass; on a Quest a vertex buffer: vr_mesh_buffer.h). Each hand is one draw: back faces culled (the inside isn't
 // seen), blended over the picture by its opacity (premultiplied), brighter and more opaque at its silhouette (a rim:
 // the hand is easy to find, and doesn't hide what's behind its middle). No depth: a layer over the world.
+#ifdef WWHD_VR  // (the whole file: a VR build's renderer part)
 #include "vr_god_hands_draw.h"
+#include "vr_mesh_buffer.h"
 
 #include "pass.h"
 #include "pipeline_trace.h"
@@ -68,6 +70,7 @@ int g_first[vr::god_hands::kMeshCount] = {}, g_count[vr::god_hands::kMeshCount] 
 // the shaders' SPIR-V, compiled on a worker thread (prewarm): 0 not started, 1 compiling, 2 ready, 3 failed
 std::atomic<int> g_prep{0};
 std::vector<uint32_t> g_vsWords, g_fsWords;
+VkBuffer g_vertices = VK_NULL_HANDLE;  // (a Quest) the shapes' vertices, written before g_prep is 2
 
 VkShaderModule module_from(const std::vector<uint32_t>& words) {
     if (words.empty()) return VK_NULL_HANDLE;
@@ -81,8 +84,11 @@ VkShaderModule module_from(const std::vector<uint32_t>& words) {
 
 // the vertex shader with the four shapes as constants (each triangle's points in turn)
 std::string vertex_source(const vr::god_hands::Mesh* meshes);
+// (a Quest) the same points and normals for the vertex buffer, 6 floats a vertex; sets each shape's range
+std::vector<float> vertex_data(const vr::god_hands::Mesh* meshes);
 // (worker thread) the hand shapes read, then both shaders compiled; the render thread only makes the pipeline
 void prepare() {
+    vr_mesh_buffer::name_worker("VR hands shader");
     const auto t0 = std::chrono::steady_clock::now();
     const vr::god_hands::Mesh* meshes = nullptr;
     for (int i = 0; i < 600 && !vr::god_hands::meshes(meshes); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -99,6 +105,10 @@ void prepare() {
         g_prep = 3;
         return;
     }
+    if (vr_mesh_buffer::wanted() && !(g_vertices = vr_mesh_buffer::make(vertex_data(meshes), "Cyclos Hands"))) {
+        g_prep = 3;
+        return;
+    }
     g_vsWords = std::move(vs);
     g_fsWords = std::move(fs);
     g_prep = 2;
@@ -106,7 +116,27 @@ void prepare() {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+std::vector<float> vertex_data(const vr::god_hands::Mesh* meshes) {
+    std::vector<float> out;
+    int at = 0;
+    for (int k = 0; k < vr::god_hands::kMeshCount; ++k) {
+        g_first[k] = at;
+        for (const auto& t : meshes[k].tris)
+            for (int c = 0; c < 3; ++c, ++at) {
+                const vr::Vec3 a = meshes[k].p[t[c]], b = meshes[k].n[t[c]];
+                out.insert(out.end(), {float(a.x), float(a.y), float(a.z), float(b.x), float(b.y), float(b.z)});
+            }
+        g_count[k] = at - g_first[k];
+    }
+    return out;
+}
+
 std::string vertex_source(const vr::god_hands::Mesh* meshes) {
+    if (vr_mesh_buffer::wanted())
+        return "#version 450\nlayout(push_constant) uniform P_ { mat4 mvp; vec4 eye; vec4 light; vec4 flags; } pc;\n"
+               "layout(location=0) in vec3 P;\nlayout(location=1) in vec3 N;\n"
+               "layout(location=0) out vec3 n;\nlayout(location=1) out vec3 p;\n"
+               "void main() {\n p = P;\n n = N;\n gl_Position = pc.mvp * vec4(P, 1.0);\n}\n";
     std::string pos, nrm;
     int at = 0;
     char buf[128];
@@ -157,6 +187,8 @@ VkPipeline make_pipeline(VkFormat format, bool worker) {
             stages[i].pName = "main";
         }
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vr_mesh_buffer::Input input;
+        if (g_vertices) input.fill(vi, 3);
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -255,6 +287,12 @@ bool srgb(VkFormat f) {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
 }
 
+void bind_vertices(VkCommandBuffer cmd) {
+    if (!g_vertices) return;
+    const VkDeviceSize offset = 0;
+    record::vkCmdBindVertexBuffers(cmd, 0, 1, &g_vertices, &offset);
+}
+
 struct Mat4 { float m[16]; };
 Mat4 mul(const Mat4& a, const Mat4& b) {
     Mat4 r{};
@@ -304,6 +342,7 @@ VkPipeline pipeline_or_start(VkFormat format) {
     }
     LOG("[vr god hands] pipeline for the desktop window (format %u) being made on a worker thread", unsigned(format));
     std::thread([format] {
+        vr_mesh_buffer::name_worker("VR hands window");
         VkPipeline p = make_pipeline(format, true);
         if (!p) return;
         std::lock_guard<std::mutex> lock(g_pipeMu);
@@ -358,6 +397,7 @@ bool draw_in(VkCommandBuffer cmd, VkImage target, VkFormat format, VkExtent2D ex
     record::vkCmdSetViewport(cmd, 0, 1, &viewport);
     record::vkCmdSetScissor(cmd, 0, 1, &scissor);
     record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vertices(cmd);
     const Mat4 vp = mul(projection(eye.fov), pose_matrix(vr::inverse(eye.pose), 1.0f));
     // the farther hand first (blended: the nearer one over it)
     int order[2] = {0, 1};
@@ -407,6 +447,8 @@ VkPipeline make_depth_pipeline(VkFormat format, VkFormat depth, bool worker) {
             stages[i].pName = "main";
         }
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vr_mesh_buffer::Input input;
+        if (g_vertices) input.fill(vi, 3);
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -491,6 +533,7 @@ void prewarm_pipeline(VkFormat format) {
         g_pipePending = uint32_t(format);
     }
     std::thread([format] {
+        vr_mesh_buffer::name_worker("VR hands pipe");
         for (int i = 0; i < 400 && g_prep.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
         VkPipeline p = g_prep.load() == 2 ? make_pipeline(format, true) : VK_NULL_HANDLE;
         std::lock_guard<std::mutex> lock(g_pipeMu);
@@ -510,6 +553,7 @@ void prewarm_depth(VkFormat format, VkFormat depth) {
         g_depthPending = key;
     }
     std::thread([format, depth, key] {
+        vr_mesh_buffer::name_worker("VR hands depth");
         // the hand shapes' shaders first (prewarm's worker, about a quarter of a second)
         for (int i = 0; i < 400 && g_prep.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
         VkPipeline p = g_prep.load() == 2 ? make_depth_pipeline(format, depth, true) : VK_NULL_HANDLE;
@@ -527,6 +571,7 @@ bool depth_shape(VkCommandBuffer cmd, VkFormat format, VkFormat depth, const flo
     VkPipeline p = depth_pipeline(format, depth);
     if (!p) return false;
     record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vertices(cmd);
     Params params{};
     std::memcpy(params.mvp, mvp, sizeof params.mvp);
     record::vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
@@ -548,3 +593,4 @@ void forget_views() {
 }
 
 }  // namespace gfxvk::vr_god_hands_draw
+#endif  // WWHD_VR

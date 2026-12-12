@@ -331,3 +331,50 @@ this doc said once.
 To check: aim and strafe left and right, walk in circles, and sail with the bow (the boat's aim, 0x8D). The bow should
 stay as the hand holds it. Also check the string and the arrow still sit at the drawing hand, and the bow looks held
 upright when the controller is held as usual.
+
+## Hookshot pull through the Wind Temple's wall (2026-12-06, open)
+
+A player's video: in the Wind Temple's tower, first person, a hookshot to a wall target twice put Link outside the wall
+on arrival; he fell and voided out (the log's respawns, action 0x25 and 0x27, each right after a pull). The log had no
+place of his during a pull, and none of VR's movers (room scale, body under the head, walking backwards, moving while
+aiming) acted then. One thing of ours misbehaved in every pull: the hookshot tip's rest check flipped every draw between
+"out, ~900 units" and "in the barrel, 0.0" (578 times each), and on the "rest" draws `hookshot_tip_end` put the tip back
+by the hand while the hook was at the target. Resting now also needs the hook within 100 units of the hookshot's own
+muzzle (from its root as the game calculated it). `[vr hook pull]` logs each step of a pull (0x84, 0x85) and 1.5 s after:
+Link's place, his move by his logic and between steps, the hook's place and distance, the game's line check across his
+move at his waist, and the tip's writes and misreads that step. Whether the tip or the hand-held hookshot decides where
+the game stops him is what that log is for.
+
+### Fire, ice and light arrows as fast as normal ones (2026-12-06)
+
+A player's video and log: magic arrows went out about every 3 s (90 steps between shots in the log), normal ones about
+every second (25 steps). The wait is the game's own, not VR's: a magic arrow's effect (`daArrow_Lighteff_c`) sets
+Link's `daPyFlg1_USE_ARROW_EFFECT` (`mNoResetFlg1`, HD +0x3BC, bit 0x2000; set at 02057AF4) once the arrow is shot,
+and clears it only when it is deleted (02057610): 60 steps after the arrow hits, about 100 if it hits nothing. The
+bow's reload (`checkNextActionBowReady`, 023EB45C) makes no next arrow while it is set. A search of every load of
++0x3BC tested for 0x2000 in the game's code found that one reader only. Asked for: `vr_game.cpp`
+`magic_arrow_no_wait` clears it before each of Link's steps while the bow is in his hand, so the next arrow goes on
+as soon as a normal one would. Each arrow still costs its magic (`daArrow_c::arrowUseMp`: 1 for fire and ice, 2 for
+light). The log says `[vr] bow: a fire, ice or light arrow's wait on the next arrow lifted`.
+
+### Hookshot: no catch Link's body cannot reach (2026-12-06)
+
+The cause of the pull through the Wind Temple's wall, from the game's code (decomp `d_a_hookshot.cpp`,
+`d_a_player_hook.inc`) and the `[vr hook pull]` lines of the owner's next log:
+- **Where the hook flies from.** The hook flies from the hookshot's muzzle (`mHookshotRootPos`: his left hand plus
+  22 units) and catches the first surface on that line.
+- **How the pull moves him.** The pull moves his body by the step along muzzle-to-hook, with his own wall correction
+  thrown away (`checkNoCollisionCorret`; `current.pos = sp8` after `CrrPos` for `HOOKSHOT_FLY`).
+- **How the pull ends.** Any end of the pull puts him 35 units from the hook.
+- **Why VR breaks this.** In the game the hand is beside his body. In VR it is the controller's, so it can reach past a
+  wall's edge while his body is behind it.
+- **What the log showed.** At sea he was pulled through a platform's side ("a wall across his move: YES") and voided
+  out on landing. The owner reported the same in the temple as an instant death.
+
+`vr_game.cpp` `hook_catch_guard`: when the hook catches (its mode `Mode_Pull` 3, the actor's parameter +0xB0) and
+before Link's step starts the pull, the game's line check runs from his body (50 units over his feet) to 45 units short
+of the hook. A wall on it sends the hook back (`Mode_Return` 2, which `procPlayerPull` honours), so he stays where he
+is. Logged as `[vr] hookshot: its catch at ... refused`.
+
+The hook-tip change of the same day (`hookshot_tip_begin`: the tip kept at the barrel only near the muzzle) only
+changes where the tip is drawn. The pull is the game's either way.

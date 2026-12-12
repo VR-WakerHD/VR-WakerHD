@@ -122,7 +122,11 @@ inline uint32_t scene_thread_min_draws() {
 #elif defined(WWHD_STEAM_FRAME_NATIVE) || (defined(__linux__) && defined(__aarch64__))
         if (!e) return 700u;  // (Steam Frame - Native, 2026-11-07: as a Quest, its CPU holding the frame rate)
 #endif
-        return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 1400u;
+        // (2026-12-08) a PC from 700: the drawing threads are chosen there by the render thread's measured time
+        // (draw.cpp split_choice_frame), so the lighter busy frames try them too and keep them only where cheaper.
+        // WWHD_VK_SPLIT_CHOICE=0 restores the fixed 1,400
+        static const bool choice = [] { const char* c = std::getenv("WWHD_VK_SPLIT_CHOICE"); return !(c && *c == '0'); }();
+        return e ? uint32_t(std::strtoul(e, nullptr, 10)) : choice ? 700u : 1400u;
     }();
     return n;
 }

@@ -40,9 +40,27 @@ inline Area classify(const Link* chain, int count, bool telescope = false) {
         const Link& l = chain[i];
         if (l.parentIsRoot && l.name == "L_CommandA_00") return Area::ActionPrompt;
         if (l.parentIsRoot && l.name == "N_Position_00") return Area::MessageAnchor;
+        // the Auction's A meter (Auction_00's N_Meter_00, an aspect HUD rule for its place at the bottom edge): the
+        // bid round's own display, which the wrist HUD has nothing of. Hidden as HUD, the meter that A presses fill
+        // before the game asks for a bid (daAuction_c::eventMainKai) was never seen, and no bid could be made (a
+        // player's log, 2026-12-06: the others' bids accepted, message 7417, again and again, never the bid's 7418)
+        if (l.name == "N_Meter_00") return Area::Other;
         hud = hud || l.hudRule;
     }
     return hud ? Area::Hud : Area::Other;
+}
+
+// (2026-12-09, the owner: the mini-games' displays seen in first person, "only during these mini games not in other
+// areas") which of the gameplay HUD's mini-game displays are shown, by the layout's child of the root (`top`):
+// - the main HUD's (Main_00) green timer L_Time_00 and the hit counter L_RupySwordCounter_00: always loaded with the
+//   HUD, so shown only while the game runs a mini-game (`minigameType`: dComIfG_play_c::mMiniGameType, set by the
+//   games themselves: 1 the boat race's goal, 3 the cannon, 5 the Auction, 6 Orca, 7 the mail sorting, 8 Salvatore's;
+//   0 elsewhere, where they stay hidden as before, the timer's "0:00" at load-in among them);
+// - the boat race's final time (BoatRaceResult_00's N_Time_00, an aspect HUD rule): only in that layout
+//   (`inRaceResult`), which the game shows only at the race's end
+inline bool minigame_display_shown(std::string_view top, uint8_t minigameType, bool inRaceResult) {
+    if (minigameType != 0 && (top == "L_Time_00" || top == "L_RupySwordCounter_00")) return true;
+    return inRaceResult && top == "N_Time_00";
 }
 
 // the pad read sets the layouts' offsets, but not while a conversation in first person does (vr_game.cpp
@@ -116,8 +134,17 @@ inline bool draws_particle_group(uint32_t group, const State& s) {
 // ---- the heat haze's emitters (Disable heat haze), by the game's effect id: o kagerou00 0x4004 (the shimmer over lava
 // and hot ground: set in group 4 at 0239C464, and a simple effect), heatfloor00 0x8120 and heatfloor01 0x814C (the
 // stages' hot floors; editor/demo_names.cpp). Not the fire hole's heat shimmer, ID_AK_SP_O_FIREHOLEKAGEROU 0xC06B: in
-// the list from 2026-11-26, taken out 2026-11-28 (the owner: "thats not the effect we want so take it out")
-inline bool heat_haze_effect(uint16_t id) { return id == 0x4004 || id == 0x8120 || id == 0x814C; }
+// the list from 2026-11-26, taken out 2026-11-28 (the owner: "thats not the effect we want so take it out"; it is not
+// in Fire Mountain's particle file, Pscene201, at all).
+// (2026-12-08, the owner: a clear blur in the view in GanonB when aiming the bow and grappling hook, and the heat waves
+// on the face in Fire Mountain, 2026-11-26) the distortion effects those two rooms' particle files share (GanonB
+// Pscene081, Fire Mountain Pscene201; the stage's particle file from its STAG record, field +0x0A >> 3), besides
+// kagerou00: it_sp_magt_kagero 0xC06C and ak_sp_mtdragonkagerou 0xC06D, and the shared file's
+// it_jp_kakomi_kagero00 0x445B (a haze around something, any stage). Names from the game's effect-name table (cking.rpx
+// 101FB02C, one pointer per effect id's low 12 bits)
+inline bool heat_haze_effect(uint16_t id) {
+    return id == 0x4004 || id == 0x8120 || id == 0x814C || id == 0xC06C || id == 0xC06D || id == 0x445B;
+}
 inline bool hides_heat_haze(const State& s) { return s.vr && s.noHeatHaze; }
 // the live haze emitters, by address: every emitter the game makes passes JPAEmitterManager::createSimpleEmitterID
 // (02821448, game_hooks.cpp) with its effect id, so an address reused for another effect leaves the list as it's made
@@ -128,6 +155,33 @@ struct HazeEmitters {
     void made(uint32_t e, uint16_t id) {
         forget(e);
         if (e && heat_haze_effect(id) && count < kMax) emitter[count++] = e;
+    }
+    void forget(uint32_t e) {
+        for (int i = 0; i < count; ++i)
+            if (emitter[i] == e) {
+                emitter[i] = emitter[--count];
+                return;
+            }
+    }
+    bool has(uint32_t e) const {
+        for (int i = 0; i < count; ++i)
+            if (emitter[i] == e) return true;
+        return false;
+    }
+};
+// ---- the ghost ship's fire on the open sea (2026-12-08, a player's video: one of its blue flames drawn as a sharp
+// orange teardrop, a different flame every few frames; the cause not found). Its fire is effect 0x8306 (Pscene
+// particle files: the torch fire with the main flame's colour made blue, (0, 24, 150)); its child sparks keep the
+// torch's yellow and red ((255, 200, 16), (200, 0, 0)), the only orange of that effect. On the sea stage ("sea") in VR,
+// those emitters' children are left out of the draw (only the draw: they keep running). Not a root-cause fix
+inline bool ghost_fire_effect(uint16_t id) { return id == 0x8306; }
+struct GhostFireEmitters {
+    static constexpr int kMax = 64;
+    uint32_t emitter[kMax] = {};
+    int count = 0;
+    void made(uint32_t e, uint16_t id) {
+        forget(e);
+        if (e && ghost_fire_effect(id) && count < kMax) emitter[count++] = e;
     }
     void forget(uint32_t e) {
         for (int i = 0; i < count; ++i)

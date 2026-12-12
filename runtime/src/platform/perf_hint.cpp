@@ -21,6 +21,7 @@
 #include "../interp.h"
 #include "../interp_pacing.h"
 #include "android_late_api.h"  // the thermal and performance-hint calls: Android 12 / 13, looked up at run time
+#include "core_choice.h"
 #include "heat_guard.h"
 #include "memory_trim.h"
 #include "../overlay/android_telemetry.h"
@@ -205,6 +206,7 @@ void pin_to_fastest_cores() { fast_cores::pin_current_thread(); }
 
 void add_current_thread() {
     pin_to_fastest_cores();
+    core_choice::frame_thread(true);
     if (!enabled()) return;
     std::lock_guard<std::mutex> lk(g_mu);
     g_tids.push_back((int32_t)gettid());
@@ -212,6 +214,7 @@ void add_current_thread() {
 }
 
 void remove_current_thread() {
+    core_choice::frame_thread(false);
     if (!enabled()) return;
     std::lock_guard<std::mutex> lk(g_mu);
     const auto tid = (int32_t)gettid();

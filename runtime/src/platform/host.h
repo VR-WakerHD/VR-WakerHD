@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -84,6 +86,41 @@ inline void set_thread_name(const char* name) noexcept {
 // priority and no power throttling (hybrid P/E-core CPUs otherwise move busy threads to E-cores).
 // Linux: a small nice boost where the process may raise priority (needs CAP_SYS_NICE; otherwise a
 // logged failure). WWHD_NO_QOS=1 leaves the thread untouched on every platform.
+// (the threads' priority raises, counted for the game's log: perf_monitor.cpp reports them)
+inline std::atomic<int> g_prioritySet{0}, g_priorityRtkit{0}, g_priorityFailed{0}, g_priorityError{0};
+// (the threads RealtimeKit refused, by their ids: it limits how many requests it takes in a burst; retried later from
+// another thread of ours, perf_monitor.cpp: its call names the thread)
+inline std::atomic<long> g_priorityRetry[32] = {};
+inline std::atomic<int> g_priorityRetried{0};
+#if defined(__linux__) && !defined(__ANDROID__)
+// RealtimeKit's MakeThreadHighPriority for a thread of this process (nice down to its minimum, -15 by default), over the
+// system bus with libsystemd's sd-bus, loaded at run time (nothing to link; false if either is missing)
+inline bool rtkit_raise_thread(long tid, int nice) {
+ struct BusError { const char* name; const char* message; int needFree; };
+ using OpenFn=int(*)(void**);
+ using CallFn=int(*)(void*,const char*,const char*,const char*,const char*,BusError*,void**,const char*,...);
+ using UnrefFn=void*(*)(void*);
+ using ErrFreeFn=void(*)(BusError*);
+ static void* lib=dlopen("libsystemd.so.0",RTLD_NOW|RTLD_LOCAL);
+ if(!lib) return false;
+ static const auto open=(OpenFn)dlsym(lib,"sd_bus_open_system");
+ static const auto call=(CallFn)dlsym(lib,"sd_bus_call_method");
+ static const auto unrefMsg=(UnrefFn)dlsym(lib,"sd_bus_message_unref");
+ static const auto errFree=(ErrFreeFn)dlsym(lib,"sd_bus_error_free");
+ if(!open||!call||!unrefMsg||!errFree) return false;
+ static std::mutex mu;
+ std::lock_guard<std::mutex> lock(mu);
+ static void* bus=nullptr;
+ if(!bus&&open(&bus)<0) { bus=nullptr; return false; }
+ BusError err{nullptr,nullptr,0};
+ void* reply=nullptr;
+ const int r=call(bus,"org.freedesktop.RealtimeKit1","/org/freedesktop/RealtimeKit1","org.freedesktop.RealtimeKit1",
+                  "MakeThreadHighPriority",&err,&reply,"ti",(uint64_t)tid,(int32_t)nice);
+ if(reply) unrefMsg(reply);
+ errFree(&err);
+ return r>=0;
+}
+#endif
 inline void boost_thread_priority() {
  if(getenv("WWHD_NO_QOS")) return;
 #ifdef __APPLE__
@@ -106,10 +143,21 @@ inline void boost_thread_priority() {
   }
  } else std::fprintf(stderr,"[thread priority] thread=%s operation=disable_power_throttling unavailable\n",thread_label().c_str());
 #else
- if(setpriority(PRIO_PROCESS,(id_t)syscall(SYS_gettid),-5)==-1) {
+ const long tid=syscall(SYS_gettid);
+ if(setpriority(PRIO_PROCESS,(id_t)tid,-5)==-1) {
   const int error=errno;
+#if defined(__linux__) && !defined(__ANDROID__)
+  // (2026-12-06, the 90 fps investigation) a desktop Linux user may not raise priority (RLIMIT_NICE 0, the default:
+  // the owner's PC), and every boost failed with only a line on stderr: the game's threads ran at the same priority as
+  // everything else, the VR runtime's server among it (3 to 4 cores), and the game thread lost its core to it up to
+  // 151 times in a frame. RealtimeKit, the system service desktop audio and games use for this, raises it instead
+  if(rtkit_raise_thread(tid,-5)) { g_priorityRtkit.fetch_add(1); return; }
+  for(auto& slot:g_priorityRetry) { long z=0; if(slot.compare_exchange_strong(z,tid)) break; }
+#endif
+  g_priorityFailed.fetch_add(1);
+  g_priorityError.store(error);
   std::fprintf(stderr,"[thread priority] thread=%s operation=setpriority error=%d\n",thread_label().c_str(),error);
- }
+ } else g_prioritySet.fetch_add(1);
 #endif
 }
 // Background compile and prefetch threads: below the game, so its own threads always win. macOS: QoS utility.

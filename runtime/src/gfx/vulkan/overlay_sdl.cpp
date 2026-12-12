@@ -11,6 +11,9 @@
 #include "stereo.h"
 #include "input.h"
 #include "interp.h"
+#if WWHD_DECOMP
+#include "t60/t60.h"  // (Frame rate: true logic, saved as t60Steps)
+#endif
 #include "framegen.h"
 #include "overlay/hostui.h"
 #include "platform/host.h"
@@ -21,6 +24,10 @@
 #include "platform/gaming_mode.h"
 #include "platform/touch_options.h"
 #include <SDL3/SDL.h>
+#if defined(WWHD_LINUX_PICKER)
+// (the settings overlay's file and folder pickers on Linux: the installer's own picker, not SDL's)
+#include "../../../../tools/installer/gui/linux_pick_async.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -131,9 +138,56 @@ void post(std::function<void()> fn) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_posted.push_back(std::move(fn));
 }
+#if defined(WWHD_LINUX_PICKER)
+// Linux: the overlay's pickers by the installer's own picker (tools/installer/gui/linux_pick_async.h: the portal,
+// listened to before it can answer, then GTK, zenity, kdialog) on a worker thread. SDL 3.4.18's own Linux dialog loses
+// the portal's answer, takes a failure for a cancel and never falls back: on Niri and SteamOS the installer's Browse
+// did nothing (2026-12-09), and these use the same dialog. The answer is taken on the SDL main loop (run_posted, once a
+// frame) and `chosen` called there, as before only for a choice; a newer pick abandons one still open
+namespace {
+std::shared_ptr<linux_picker::Pending> g_linuxPick;  // (SDL main loop only)
+void poll_linux_pick(std::shared_ptr<linux_picker::Pending> p, std::function<void(std::string)> chosen) {
+    post([p, chosen] {
+        linux_picker::Result r;
+        if (!linux_picker::take(p, r)) {
+            if (!p->abandoned) poll_linux_pick(p, chosen);  // (still open: again next frame)
+            return;
+        }
+        if (g_linuxPick == p) g_linuxPick.reset();
+        LOG("[overlay] file picker: %s%s%s%s%s", linux_picker::status_name(r.status), r.method.empty() ? "" : " by ",
+            r.method.c_str(), r.error.empty() ? "" : ": ", r.error.c_str());
+        if (r.status == linux_picker::Status::Ok && !r.path.empty()) chosen(r.path);
+    });
+}
+void linux_choose(const char* title, bool folder, std::vector<linux_picker::Filter> filters,
+                  std::function<void(std::string)> chosen) {
+    static bool envLogged = false;
+    if (!envLogged) envLogged = true, LOG("[overlay] file picker: session: %s", linux_picker::describe_environment().c_str());
+    linux_picker::Request rq;
+    rq.title = title;
+    rq.folder = folder;
+    if (!folder) rq.filters = std::move(filters);
+    if (const char* home = SDL_getenv("HOME")) rq.initial_dir = home;
+    linux_picker::abandon(g_linuxPick);
+    g_linuxPick = linux_picker::start(rq, [](const std::string& l) { LOG("[overlay] file picker: %s", l.c_str()); });
+    poll_linux_pick(g_linuxPick, chosen);
+}
+}  // namespace
+#endif
 void choose_file(const char* title, const char* extension, bool folder, std::function<void(std::string)> chosen) {
     (void)title;
     const std::string ext = extension ? extension : "";
+#if defined(WWHD_LINUX_PICKER)
+    {
+        const std::string t = title && *title ? title : folder ? "Choose a folder" : "Choose a file";
+        post([t, ext, folder, chosen] {
+            std::vector<linux_picker::Filter> f;
+            if (!ext.empty()) f.push_back({ext == "dll" ? "DLL" : "Model", {ext}});  // (as SDL's: that filter alone)
+            linux_choose(t.c_str(), folder, f, chosen);
+        });
+        return;
+    }
+#endif
     post([ext, folder, chosen] {
         auto callback = new std::function<void(std::string)>(chosen);
         auto done = [](void* context, const char* const* files, int) {
@@ -153,6 +207,10 @@ void choose_file(const char* title, const char* extension, bool folder, std::fun
     });
 }
 void choose_mod_source(bool folder, std::function<void(std::string)> chosen) {
+#if defined(WWHD_LINUX_PICKER)
+    post([folder, chosen] { linux_choose(folder ? "Choose the mod's folder" : "Choose the mod's file", folder, {}, chosen); });
+    return;
+#endif
     post([folder, chosen] {
         auto callback = new std::function<void(std::string)>(chosen);
         auto done = [](void* context, const char* const* files, int) {
@@ -165,6 +223,10 @@ void choose_mod_source(bool folder, std::function<void(std::string)> chosen) {
     });
 }
 void choose_save_folder(std::function<void(std::string)> chosen) {
+#if defined(WWHD_LINUX_PICKER)
+    post([chosen] { linux_choose("Choose the save folder", true, {}, chosen); });
+    return;
+#endif
     post([chosen] {
         auto callback = new std::function<void(std::string)>(chosen);
         auto done = [](void* context, const char* const* files, int) {
@@ -176,6 +238,13 @@ void choose_save_folder(std::function<void(std::string)> chosen) {
     });
 }
 void choose_game_source(bool folder, std::function<void(std::string)> chosen) {
+#if defined(WWHD_LINUX_PICKER)
+    post([folder, chosen] {
+        linux_choose(folder ? "Choose the GameCube game's folder" : "Choose the GameCube disc image (.iso, .gcm, .rvz)", folder,
+                     {{"GameCube disc image", {"iso", "gcm", "rvz"}}}, chosen);
+    });
+    return;
+#endif
     post([folder, chosen] {
         auto callback = new std::function<void(std::string)>(chosen);
         auto done = [](void* context, const char* const* files, int) {
@@ -233,11 +302,17 @@ void graphics_changed() {
     put("aniso", {"WWHD_ANISO"}, gfxvk::aniso_flat_enabled() ? "1" : "0");
     put("anisoVR", {"WWHD_ANISO"}, gfxvk::aniso_vr_enabled() ? "1" : "0");  // (VR's own, since 2026-11-08: settings.cpp)
     put("bloomStrength", {"WWHD_BLOOM_STRENGTH"}, std::to_string(render::bloom_strength()));
+    put("grassDistance", {"WWHD_GRASS_DISTANCE"}, std::to_string(render::grass_distance()));
     put("horizonHaze", {"WWHD_HORIZON_HAZE", "WWHD_SKY_HAZE"}, std::to_string(render::horizon_haze()));
     put("cloudShadows", {"WWHD_CLOUD_SHADOWS"}, render::cloud_shadows() ? "1" : "0");
     put("fullLight", {"WWHD_FULL_LIGHT"}, render::full_light() ? "1" : "0");
+    put("sharpText", {"WWHD_SHARP_TEXT"}, render::sharp_text() ? "1" : "0");
+    put("shadowEdges", {"WWHD_SHADOW_EDGES"}, render::shadow_edges() ? "1" : "0");
+    put("shadowRims", {"WWHD_SHADOW_RIMS", "WWHD_SHADOW_EDGES"}, render::shadow_rims() ? "1" : "0");
     put("cloudStyle", {"WWHD_CLOUD_STYLE"}, std::to_string(render::cloud_style()));
     put("fxaa", {"WWHD_FXAA"}, gfxvk::fxaa_enabled() ? "1" : "0");
+    put("sharpen", {"WWHD_SHARPEN"}, std::to_string(render::sharpen()));
+    put("vibrance", {"WWHD_VIBRANCE"}, std::to_string(render::vibrance()));
 #ifdef __ANDROID__
     // the player's choice: the phone pauses interpolation by itself (platform/perf_hint.cpp)
     put("fps60", {"WWHD_INTERP", "WWHD_TRUE60", "WWHD_INTERP_FPS"}, perf_hint::fps60_chosen() ? "1" : "0");
@@ -251,6 +326,10 @@ void graphics_changed() {
     put("fpsGenerated", {"WWHD_FRAMEGEN"}, framegen::chosen() ? "1" : "0");  // 60 fps (generated, framegen.h)
     put("fps60Paced", {"WWHD_INTERP_PACED"}, interp::paced_interpolation_at(60) ? "1" : "0");
     put("fpsHighPaced", {"WWHD_INTERP_PACED"}, interp::paced_interpolation_at(120) ? "1" : "0");
+    put("displayVrr", {"WWHD_DISPLAY_VRR"}, interp::vrr_chosen() ? "1" : "0");  // 90 fps: FreeSync / G-Sync display
+#if WWHD_DECOMP
+    put("t60Steps", {"WWHD_T60_STEPS"}, std::to_string(t60::requested_n()));  // true logic: steps per 30 Hz frame
+#endif
     put("scaleFilter", {"WWHD_SCALE_FILTER"}, std::to_string(gfxvk::scale_filter()));
     put("vkPresentMode", {"WWHD_VK_PRESENT_MODE"}, std::to_string(gfxvk::present_mode()));
     put("vkDevice", {"WWHD_VK_DEVICE"}, gfxvk::device_setting());
@@ -309,16 +388,26 @@ void load_saved_options() {
     if (saved("aniso", {"WWHD_ANISO"})) gfxvk::set_aniso_flat(num("aniso") != 0);
     if (saved("anisoVR", {"WWHD_ANISO"})) gfxvk::set_aniso_vr(num("anisoVR") != 0);
     if (saved("bloomStrength", {"WWHD_BLOOM_STRENGTH"})) render::set_bloom_strength((float)num("bloomStrength"));
+    if (saved("grassDistance", {"WWHD_GRASS_DISTANCE"})) render::set_grass_distance((int)num("grassDistance"));
     if (saved("horizonHaze", {"WWHD_HORIZON_HAZE", "WWHD_SKY_HAZE"})) render::set_horizon_haze((float)num("horizonHaze"));
     if (saved("cloudShadows", {"WWHD_CLOUD_SHADOWS"})) render::set_cloud_shadows(num("cloudShadows") != 0);
     if (saved("fullLight", {"WWHD_FULL_LIGHT"})) render::set_full_light(num("fullLight") != 0);
+    if (saved("sharpText", {"WWHD_SHARP_TEXT"})) render::set_sharp_text(num("sharpText") != 0);
+    if (saved("shadowEdges", {"WWHD_SHADOW_EDGES"})) render::set_shadow_edges(num("shadowEdges") != 0);
+    if (saved("shadowRims", {"WWHD_SHADOW_RIMS", "WWHD_SHADOW_EDGES"})) render::set_shadow_rims(num("shadowRims") != 0);
     if (saved("cloudStyle", {"WWHD_CLOUD_STYLE"})) render::set_cloud_style((int)num("cloudStyle"));
     if (saved("fxaa", {"WWHD_FXAA"})) gfxvk::set_fxaa(num("fxaa") != 0);
+    if (saved("sharpen", {"WWHD_SHARPEN"})) render::set_sharpen((float)num("sharpen"));
+    if (saved("vibrance", {"WWHD_VIBRANCE"})) render::set_vibrance((float)num("vibrance"));
     if (saved("interpFps", {"WWHD_INTERP_FPS"})) interp::set_fps((int)num("interpFps"));
     if (saved("fps60", {"WWHD_INTERP", "WWHD_TRUE60", "WWHD_INTERP_FPS"})) interp::set_mode((int)num("fps60"));
     if (saved("fpsGenerated", {"WWHD_FRAMEGEN"})) framegen::set_chosen(num("fpsGenerated") != 0);  // (after fps60: it clears it)
     if (saved("fps60Paced", {"WWHD_INTERP_PACED"})) interp::load_paced_interpolation_at(60, num("fps60Paced") != 0);
     if (saved("fpsHighPaced", {"WWHD_INTERP_PACED"})) interp::load_paced_interpolation_at(120, num("fpsHighPaced") != 0);
+    if (saved("displayVrr", {"WWHD_DISPLAY_VRR"})) interp::set_vrr_chosen(num("displayVrr") != 0);
+#if WWHD_DECOMP
+    if (saved("t60Steps", {"WWHD_T60_STEPS"})) t60::load_saved_n((int)num("t60Steps"));  // (WWHD_T60_STEPS wins)
+#endif
     if (saved("scaleFilter", {"WWHD_SCALE_FILTER"})) gfxvk::set_scale_filter((int)num("scaleFilter"));
     if (saved("vkPresentMode", {"WWHD_VK_PRESENT_MODE"})) gfxvk::set_present_mode((int)num("vkPresentMode"));
 #ifdef __ANDROID__

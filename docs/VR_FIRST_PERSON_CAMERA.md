@@ -387,3 +387,22 @@ and gold sheath swung through the view, around the hidden body.
 - **Fix:** hidden like the body, always (it is always on his back); logged once as `the Master Sword's sheath hidden`.
 - The Hero's Sword's sheath has no model of its own: it is part of the body model `cl`, already hidden.
 
+
+## Void-outs while crawling into a tunnel (fixed 2026-12-06)
+
+The owner's logs from the Windfall rat holes (stage Pnezumi; 2026-12-04 line 6054, 2026-12-06 lines 27641 and 27837)
+show the same thing three times: crouching at a tunnel's mouth (the game offering "sidle", front wall type 2), Link
+went from CROUCH 0x0E into CRAWL_MOVE 0x10, and the game voided him out at once (event 3, a quarter heart lost).
+
+From the game's code (decomp `daPy_lk_c::execute`, `checkRoofRestart`):
+- **The roof check.** `mpCLModel->calc()`, then `mHeadTopPos` from the head joint (`CL_JNT_HEAD_JNT`, 40 units along
+  it), then `checkRoofRestart()`. A roof lower than `mHeadTopPos.y - 10` while he is grounded restarts the room. It
+  is skipped for CRAWL_START and CRAWL_END only, not CRAWL_MOVE.
+- **VR's body hold.** It runs inside that calc (`daPy_lk_c::jointCB1` 02403150, `link_arms`) and moves his whole
+  skeleton, by up to 12 units, to keep his head joint at a settled place against the run's bob. It follows real
+  posture changes over 0.3 s.
+- **What went wrong.** Ducking into a crawl, his head drops fast and the hold lags, so it lifted the skeleton. The game
+  read the lifted head as above the tunnel's roof.
+
+`link_arms`: the body hold is off while he crouches or crawls (actions 0x0C to 0x12), so the game reads his head as it
+animates it. It starts afresh after. Logged as `[vr] body hold: off while Link crouches or crawls`.
