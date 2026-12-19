@@ -71,7 +71,16 @@ Nothing new writes these models, so the four items use the same attachment, hand
   | boomerang | 8 cm |
   | grappling hook | 6 cm |
 
-- **Its end** is the game's sight point, when the game shows its sight:
+- **Its line** is the aim's own, every frame (2026-12-17): the hookshot's barrel and the bow's arrow as drawn
+  (`hook_laser_drawn`, `bow_laser_drawn`), the claw hook's and boomerang's hand, the way the game shoots. Drawn to the
+  sight point itself, which the game moves 30 times a second, the claw hook's and boomerang's ghosted as the view turned
+  with the stick. The bow's ghosted because the bow itself turned against the hand: it was placed at every draw from the
+  controller as it is now, in a hand posed from the controller at the step, and the frame's correction turned both by the
+  turn since the step, so part of it counted twice: 0.6 degrees a frame at 120 degrees a second, 15 cm at the laser's
+  end and a few millimetres at the arrow's. The bow is placed from the step's controller sample now (`g_lag`, as the hand
+  is). The log says how steady the line is against the hand (`[vr] bow laser`: about 0) and that each of the headset's
+  frames had its own laser (`[vr] aiming laser in the headset's frames`).
+- **How far it goes** is the game's sight point along that line, when the game shows its sight:
   - the dot is bright when the sight is locked (the game takes the target) and dim otherwise;
   - with no sight shown, the beam runs 15 m along the controller and the dot is dim.
   - Since the camera aims from Link's eye along the controller's direction, the beam converges a little from the hand
@@ -258,8 +267,8 @@ Asked for in the headset ("easier to shoot ... the string follow the player's ha
 
 Reported with a video: moving around with the bow out, after a couple of shots the shots stopped, Link would not move and
 the aim no longer followed the hands ("frozen and I can't aim"); the video shows the game's own bow pose, the arms not at
-the controllers. The arms take the animation while Link faces more than 100 degrees from the head (the rule for walking
-backwards), and while aiming the game turns him to the aim, which for the bow is the line between his hands
+the controllers. The arms took the animation while Link faced more than 100 degrees from the head (a rule for walking
+backwards, gone since 2026-12-17), and while aiming the game turns him to the aim, which for the bow is the line between his hands
 (`bow_aim`). Turned away, the arms took the animation, the aim came from the animation's hands and kept him turned: a
 lock until the bow was put away.
 - While aiming an item (`aiming_item`: the bow standing or moving, the hookshot, boomerang, grappling hook) the arms

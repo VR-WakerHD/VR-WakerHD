@@ -10,6 +10,12 @@ Vulkan renderer.) The game
 pauses. The same click closes it and the game goes on; closing the menu any other way (its close button, B at its top,
 Esc on the keyboard) resumes the game too. The game never gets this click while VR runs.
 
+Both stick clicks held are the recentre gesture (docs/VR_CONTROLS.md), never the menu: the left click opens nothing while
+the right one is held, and where it came first and opened the menu, the right one pressed before it is let go closes the
+menu again and the hold goes on to the recentre. The other buttons held as the menu closes are not the game's until let
+go (B that closes it swung the sword). (2026-12-16 and 17: that rule first took the clicks too, and for a day the gesture
+opened the menu instead of recentring.)
+
 ## Where it shows
 
 On the GamePad screen's panel (`vr.menu*`: distance, height, size, curvature, placement), placed where you look when

@@ -731,6 +731,7 @@ bool is_game_itself(const std::string& exe) {
     return name == "wwhd" || name == "wwhd.exe";
 }
 
+void refresh_measured_stature();
 bool game_running() {
     if (!g_launch.process) return false;
     int code = 0;
@@ -746,6 +747,7 @@ bool game_running() {
     }
     SDL_DestroyProcess(g_launch.process);
     g_launch.process = nullptr;
+    refresh_measured_stature();  // (True size: what the game may have measured, shown and kept)
     return false;
 }
 
@@ -834,6 +836,16 @@ struct State {
     ngx::StatusFile dlss;  // what the game's last start found (dlss-status.ini, written by the game)
 } S;
 
+// (True size) the stature the game measured (vr.bodyStature): read back when the game closes, shown, and not counted as
+// a change of the launcher's
+void refresh_measured_stature() {
+    vr::settings::File f;
+    std::string err, v;
+    float m = 0;
+    if (f.load(settings_path(), err) && f.get("vr.bodyStature", v) && vr::parse_float(v, m))
+        S.config.bodyStature = S.saved.bodyStature = m;
+}
+
 void load() {
     S.error.clear();
     S.problems.clear();
@@ -902,7 +914,12 @@ bool save() {
     vr::settings::File f;
     std::string err;
     if (!f.load(settings_path(), err)) { S.error = "Not saved: " + err; return false; }
+    // (True Height) your measured height is the game's (it measures and saves it, vr::save_body_stature): kept as the file
+    // has it, never the launcher's copy, which may be from before the game measured you
+    std::string stature;
+    const bool haveStature = f.get("vr.bodyStature", stature);
     vr::settings::write(f, S.config, S.bindings);
+    if (haveStature) f.set("vr.bodyStature", stature);
     write_graphics(f, S.graphics, S.savedGraphics);
     f.set(kSettingsBuildKey, build::version());
     std::error_code ec;
@@ -1419,18 +1436,40 @@ void tab_camera() {
          "own size, Link about 1.2 m tall). Matched: from your arm length (Controllers), so your hands are drawn where "
          "they are; moving the slider sets the scale directly.");
     ImGui::Checkbox("Show Link's head in first person", &c.showBody);
-    ImGui::Checkbox("True size (your own height)", &c.trueSize);
-    help("First person: you see from your own eye height, not Link's (about 1 m up), in his world at its normal scale, "
-         "so you stand taller than him. Only his hands are drawn, free at your controllers. Your height comes from the "
-         "headset when it tracks the floor; otherwise, and when seated, from Your height. Crawling, swimming and "
+    {
+        // (2026-12-16, the owner) one dropdown: Body off, Toon Link VRIK, Real VRIK (vr::body_mode)
+        int mode = int(vr::body_mode(c));
+        if (ImGui::Combo("Body", &mode, "Body off\0Toon Link VRIK\0Real VRIK\0")) vr::set_body_mode(c, vr::BodyMode(mode));
+    }
+    help("Body off: only Link's hands and what they hold are drawn, free at your controllers, your view at the height's "
+             "eyes (below). Toon Link VRIK: Link's own body, "
+         "following yours (his legs, chest and head as yours face; his arms on his shoulders, his hands at your "
+         "controllers), your view at his eyes (about 1 m up). Real VRIK: a body with a person's proportions, your view "
+         "at its eyes, in his world at its normal scale; it works the same at every height. Crawling, swimming and "
          "climbing still put the view at his eyes. Also in the game: F1 > VR.");
-    if (c.trueSize) slider("Your height", "vr.playerHeight", c.playerHeight, "%.2f m");
-    ImGui::Checkbox("Hide Link's body", &c.hideBody);
-    help("First person: only his arms, hands and whatever is in them are drawn; not his body, legs and head, nor the "
-         "shield and sword on his back. His shadow goes with his body. Also in the game: F1 > VR.");
-    ImGui::Checkbox("Hide Link's arms", &c.hideArms);
-    help("First person: his arms are not drawn, his hands (and whatever is in them) are. With Hide Link's body as well, "
-         "only the hands are left. Also in the game: F1 > VR.");
+    if (vr::body_mode(c) != vr::BodyMode::ToonLink) {
+        // (2026-12-16, the owner) the height, with Body off as with Real VRIK: True Height or Manual
+        int h = c.trueHeight ? 0 : 1;
+        if (ImGui::Combo("Height", &h, "True Height\0Manual\0")) c.trueHeight = h == 0;
+        help("True Height: your actual height, measured in the game when you hold both arms straight out to your sides for "
+             "a moment (asked for until it is; again any time to measure again), kept, so sitting, standing and recentring "
+             "never change it. Manual: the height set below, from Link's own 1.22 m. Your view is at that height's eyes; "
+             "with Real VRIK its body is that height too.");
+        if (c.trueHeight) {
+            if (c.bodyStature > 0) ImGui::TextDisabled("Your height: %.2f m, measured in the game", double(c.bodyStature));
+            else ImGui::TextDisabled("Your height: not measured yet (hold your arms straight out in the game)");
+        } else {
+            slider("Manual height", "vr.bodyHeight", c.bodyHeight, "%.2f m");
+            help("The height without True Height: your eye height, and with Real VRIK its body's size and proportions, come "
+                 "from it (1.22 m is Link's own height). Real VRIK's arms are still yours, measured in the game when you "
+                 "hold both arms straight out to your sides for a moment.");
+            if (vr::body_mode(c) == vr::BodyMode::Real) {
+                if (c.bodyStature > 0)
+                    ImGui::TextDisabled("Your arms: %.2f m shoulder to wrist, measured in the game", double(vr::kShoulderToWristShare * c.bodyStature));
+                else ImGui::TextDisabled("Your arms: not measured yet (hold your arms straight out in the game)");
+            }
+        }
+    }
     help("The field of view is always your headset's own; it is not a setting.");
     if (restore_button("camera")) {
         const vr::Config d;
@@ -1438,9 +1477,12 @@ void tab_camera() {
         c.matchLinkBody = d.matchLinkBody; c.unitsPerMetre = d.unitsPerMetre;
         c.showBody = d.showBody;
         c.trueSize = d.trueSize;
+        c.trueHeight = d.trueHeight;
+        c.bodyHeight = d.bodyHeight;
         c.playerHeight = d.playerHeight;
         c.hideBody = d.hideBody;
         c.hideArms = d.hideArms;
+        c.bodyIk = d.bodyIk;
     }
     heading("Comfort");
     choice("Turning", c.turn, {"Snap", "Smooth"});
@@ -2955,6 +2997,7 @@ void restore_shown_defaults() {
     c.hammerRollDegrees = keep.hammerRollDegrees; c.hapticStrength = keep.hapticStrength;
     c.trackedSword = keep.trackedSword; c.physicalSword = keep.physicalSword; c.aimLaser = keep.aimLaser;
     c.realArmLength = keep.realArmLength;
+    c.bodyStature = keep.bodyStature;  // (measured in the game: not a preference)
     c.headsetOverride = keep.headsetOverride; c.headsetModel = keep.headsetModel;
     S.bindings = vr::Bindings{};
 }
@@ -3089,12 +3132,11 @@ void draw_menu(ImVec2 win) {
     // built in, so nothing there draws differently)
     {
         ImGui::PushFont(lt::g_fonts.body, std::max(12.0f, 15 * u));
-        const std::string st = headset_panel::kSupported ? (g_showInHeadset ? headset_panel::panel().status() : std::string())
-                                                         : std::string("already shown in the headset on this device");
+        // (its state in brackets beside it, "(Shown in the headset)" and the like, taken out 2026-12-17, the owner: "it adds no
+        // value". Why it is not shown goes to the launcher's error output: launcher headset: ...)
         const char* label = "Show Launcher in Headset";
         const ImGuiStyle& style = ImGui::GetStyle();
-        const float boxW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x +
-                           (st.empty() ? 0 : style.ItemSpacing.x + ImGui::CalcTextSize(("(" + st + ")").c_str()).x);
+        const float boxW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
         const float h = ImGui::GetFrameHeight();
         const float x = win.x - 18 * u - boxW, yb = win.y - cz.y - 18 * u - h;
         // (2026-12-08) Reset Settings (named Reset ini until 2026-12-10): just above the checkbox, small. A first click asks again on the button itself ("Click
@@ -3136,10 +3178,6 @@ void draw_menu(ImVec2 win) {
         ImGui::BeginDisabled(!headset_panel::kSupported);
         if (ImGui::Checkbox(label, &g_showInHeadset)) save_show_in_headset();
         ImGui::EndDisabled();
-        if (!st.empty()) {
-            ImGui::SameLine();
-            ImGui::TextColored(lt::v4(lt::kSail), "(%s)", st.c_str());
-        }
         ImGui::PopFont();
     }
 }

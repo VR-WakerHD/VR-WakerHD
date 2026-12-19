@@ -42,6 +42,7 @@ struct LaserView {
     // the God Hands' ray growing in on a lock and thinning out on a loss (0..1: its width and its dot's size times this;
     // the quads share one picture, so no transparency of their own)
     float fade = 1.0f;
+    uint64_t serial = 0;  // (set_laser: one more each time it is set; the headset's log of which it took)
 };
 
 // game thread: what the laser shows now

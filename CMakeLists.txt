@@ -610,6 +610,11 @@ endif()
 # phone build is unchanged. android/build_native.sh VR=1 turns it on; the OpenXR loader then comes from the Khronos
 # Android loader package the app's VR variant bundles (android/app/build.gradle, -PwwhdVr), not from here
 option(WWHD_ANDROID_VR "VR mode through OpenXR in the Android build (standalone headsets)" OFF)
+# a test build whose log has the GPU's time by pass (WWHD_VK_GPU_PASS_TIMESTAMPS on by default): never a release
+option(WWHD_GPU_PASS_TIMES "the GPU's time by pass in the log by default (test builds)" OFF)
+if(WWHD_GPU_PASS_TIMES)
+  target_compile_definitions(wwhd PRIVATE WWHD_GPU_PASS_TIMES=1)
+endif()
 # Steam Frame - Lepton (docs/VR_STEAM_FRAME.md): the Android VR build for Lepton (Android 11), made by
 # android/build_native.sh TARGET=steamframe-lepton (API 30, its own folders) for the APK's steamframeLepton flavor.
 # The same sources as the Quest's VR build; this names the target in its log and checks the configuration

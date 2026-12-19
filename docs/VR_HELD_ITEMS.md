@@ -725,7 +725,7 @@ to both (`lock_to_both_hands`: each pass from the two hands' midpoint, turned wi
 (`daPyProc_FAN_SWING_e`, 0x92) turns Link round past 100 degrees from the head, which the arms took for walking
 backwards (`facesAway`): at every use both arms went to the game's animation and back, the hands and the shield on
 them popping into view (`[vr] ... arm stops: Link faces away from the head` at each use in the log). The fan swing and
-the glide no longer count as facing away.
+the glide no longer counted as facing away (and since 2026-12-17 no facing takes the arms off the controllers).
 
 ## One piece: the hands, the sword and the shield (2026-11-03)
 

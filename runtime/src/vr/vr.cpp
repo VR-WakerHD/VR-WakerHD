@@ -190,6 +190,17 @@ void set_config(const Config& c) {
     for (const auto& [k, value] : to_kv(v)) hostui::set(k.c_str(), value);
 }
 
+void save_body_stature(float metres) {
+    Config v;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_config.bodyStature = metres;
+        v = g_config;
+    }
+    for (const auto& [k, value] : to_kv(v))
+        if (k == "vr.bodyStature") hostui::set(k.c_str(), value);
+}
+
 void load_settings() {
     std::vector<std::pair<std::string, std::string>> saved;
     for (const auto& k : keys()) {

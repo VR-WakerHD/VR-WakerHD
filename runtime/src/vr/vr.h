@@ -28,6 +28,8 @@ void set_launch_request(int request);
 bool wanted();
 
 Config config();
+// True size: your stature (m), measured in the game (vr_game.cpp, body::ArmsOutMeasure): kept and saved
+void save_body_stature(float metres);
 // vr.desktopView / vr.desktopViewFill (vr_config.h) for the renderer's desktop window, each frame without the settings'
 // lock: 0 left eye, 1 right eye, 2 both side by side, 3 off, 4 / 5 both left / right dominant; `fill`: the picture fills the window (cropped)
 int desktop_view(bool& fill);

@@ -67,6 +67,11 @@ void note_open(const std::string& guest_path, const std::string& host_path) {
     g_pack3d = host_path;
 }
 
+std::string pack3d_path() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_pack3d;
+}
+
 bool render_now(const PoseSpec& pose, int size, Bytes& rgba, std::string& why) {
     static std::mutex mu;
     static std::shared_ptr<const Model> model;

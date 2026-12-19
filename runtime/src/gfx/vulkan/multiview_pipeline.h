@@ -48,6 +48,9 @@ bool draws_on();
 std::shared_ptr<Pipeline> build(std::shared_ptr<const Base> base, Stage vs, Stage ps);
 // (before the device goes) the builder's current job finishes, no other starts
 void stop();
+// (2026-12-18, the Quest audit; backend.cpp, when the main driver cache file is chosen) the builder's own driver cache
+// file: read when its thread starts, written on its thread while it is idle. Empty: none kept
+void set_cache_file(std::string path);
 // (diagnostics) pipelines built and failed so far
 void counts(uint64_t& built, uint64_t& failed);
 

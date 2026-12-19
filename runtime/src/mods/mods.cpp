@@ -37,7 +37,7 @@ extern "C" void f_023D6B30_orig(Cpu* c);  // daPy_lk_c::jointBeforeCB(joint, tra
 namespace interp { uint64_t logic_steps(); }
 
 #ifdef WWHD_VR
-namespace vr::game { bool aim_body_straight(uint32_t link); }  // vr/vr_game.h (the spine while aiming)
+namespace vr::game { bool aim_body_straight(uint32_t link); void note_joint_before(uint32_t link, uint32_t joint); }  // vr/vr_game.h (the spine while aiming; the body IK census)
 #endif
 namespace mods {
 namespace {
@@ -504,6 +504,7 @@ extern "C" void hook_023E048C(Cpu* c) {
 extern "C" void hook_023D6B30(Cpu* c) {
     const uint32_t link = c->r[3], joint = c->r[4], quaternion = c->r[6];
 #ifdef WWHD_VR
+    vr::game::note_joint_before(link, joint);  // (body IK: which joints this callback poses, logged once per Link)
     // VR aiming by pointing: his spine (joint 2) posed without the aim's bend; mBodyAngle, the aim the arrows and hooks
     // fly along, is left as the game set it (vr_game.h aim_body_straight, docs/VR_AIMING.md "The body")
     constexpr uint32_t kBodyAngleX = 0x3D0, kBodyAngleY = 0x3D2;  // daPy_py_c::mBodyAngle

@@ -28,6 +28,7 @@ bool timing_wanted();
 // (a streamed headset's video encoder shares the GPU). take_watched_ns: the busy ns since the last take
 void watch_gpu(bool on);
 double take_watched_ns();
+double watched_total_ns();  // the same, summed since watch_gpu(true), not taken (vr_vulkan.cpp: the GPU's time a frame)
 
 // render thread, once per frame at the frame boundary (the renderers' latch_res_scale): decides and
 // returns the factor for the next frame. `base` is the internal resolution (for the log and report).

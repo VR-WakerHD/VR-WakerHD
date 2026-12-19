@@ -133,6 +133,11 @@ a settled place in his own frame (position and heading):
   0.3 s.
 - **Capped, not skipped.** One step's correction is at most 12 units. A larger one is scaled down, not dropped, so
   the body never jumps between corrected and not.
+- **Feet kept on the ground.** The whole skeleton moves, his legs with it, but the game's foot IK has already put his
+  feet on the ground. Each leg is re-bent from the moved hip to where its ankle was, the knee in the plane it was in, so
+  his feet stay where the game put them when his body is drawn (`vr.hideBody` off). Until 2026-12-16 they floated or
+  sank by up to 12 units. His legs are short (about 28 units hip to ankle), so a lift beyond a straight leg still
+  leaves the foot up by the rest.
 
 Only where his bones are drawn changes, never his position, collision, animation or logic. It applies in first
 person in normal play; third person, events and cutscenes show the game's own body. Measured while running: the
@@ -319,10 +324,11 @@ With **True size** (`vr.trueSize`, Settings > VR and the launcher's Camera and c
 **your** eye height above his feet, in his world at its normal scale. A 1.75 m player sees from about 163 units, well
 above Link's eyes; NPCs, doors and Link's world look as they would to an adult standing there.
 
-- **Your eye height.** With a floor-level tracking space (STAGE; SteamVR and Quest offer one) and standing play, it is
-  the headset's height above the floor at the recentre, so the view is as high above Link's feet as your eyes are
-  above your floor, and crouching or standing up moves it as before. Without one, or seated, it is `vr.playerHeight`
-  times 0.933 (the eyes' share of a standing height). `true_size_eye_metres` in `vr_config.h`, tested in `vr_test`.
+- **Your eye height** is your measured stature's, kept (`vr.bodyStature` times 0.935, the eyes' share of a standing
+  height in ANSUR II; `true_size_eye_metres` in `vr_config.h`, tested in `vr_test`): measured in the game from your
+  arms held straight out (docs/VR_BODY_IK.md "Your size"), an average adult's, 1.71 m, until then. Crouching or
+  standing up moves the view from there as before. (Until 2026-12-16 it was the headset's height above the floor at the
+  recentre: seated, or over the PS VR2 on Monado's floor 0.94 m low, that is not your standing eye height; replaced.)
 - **How.** Only the standing target of the view's height changes (`link_executed`: `standTarget` instead of his
   standing eye height). Everything measured from the view (the arms' reach, the item wheel, aiming) follows it.
 - **Postures** still put the view at his eyes: crawling, swimming, hanging, ladders and climbing follow his eyes as

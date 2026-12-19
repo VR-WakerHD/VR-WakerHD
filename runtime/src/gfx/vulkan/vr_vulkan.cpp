@@ -61,6 +61,7 @@
 #include "gx2/vsync_pacing.h"
 #include "xr_queue_sync.h"
 #include "vr/vr_runtime_slow.h"
+#include "vr/vr_late_fills.h"
 #include "vr_framesynth.h"
 #include "vr_genframe.h"
 #include "fov_diag.h"
@@ -1105,6 +1106,7 @@ void lock_to_headset() {
 // half the rate) is not a miss. Counted by the predicted display times alone, the planner's own gaps counted, and the
 // hold they started left misses of its own (the audit): the hold never ended
 bool g_plannedGap = false;
+bool g_gridAnchored = false;  // (2026-12-13, Quest 3) the grid follows the runtime's frames: note_display moves it no more
 // (2026-12-02, a PS VR2 player's logs: Capped 90 went to its even half 3 to 5 times a session, each right after a shader
 // or pipeline made, a save state loaded, the menu or an event starting, for 5, 10, then 20 s) a late frame of no normal
 // play is not counted toward Capped's even half: the game stood still in it (its steps 0 or not known: a load, a pause),
@@ -1147,6 +1149,10 @@ bool note_display(XrTime shown, XrTime last, double gameSteps = -1) {
         interp::note_vr_missed_refresh(play);
         return true;
     }
+    // (2026-12-13, Quest 3) as paced by the runtime above: the anchor puts the grid where the runtime's frames are, each
+    // frame. Half a refresh later, the next frame's anchor took it back: a hitch and nothing else (a Quest 3S player's
+    // log: 17 in 2 minutes)
+    if (g_gridAnchored) return false;
     const double refresh = 1e9 / hz, expected = 1e9 / double(fps);
     // only while the game keeps its rate, a whole number of refreshes a frame: at 90 fps the game drew 60 (frames 1 and
     // 2 refreshes in turn), and in loads and menus it has no steady rate; every frame there looked like a slip and the
@@ -1537,7 +1543,7 @@ void log_stats() {
         double total = 0;
         for (uint64_t w : work) total += double(w);
         LOG("[vr] VR work on the game thread: %.2f ms per frame shown (camera %.2f, pad %.2f, Link's execute %.2f, "
-            "arms %.2f, draw %.2f)",
+            "arms %.3f, draw %.2f)",  /* (arms: 3 places, it runs once per 30 Hz step) */
             total * perFrame, double(work[int(vr::GameWork::Camera)]) * perFrame, double(work[int(vr::GameWork::Pad)]) * perFrame,
             double(work[int(vr::GameWork::Execute)]) * perFrame, double(work[int(vr::GameWork::Arms)]) * perFrame,
             double(work[int(vr::GameWork::Draw)]) * perFrame);
@@ -1764,7 +1770,22 @@ bool g_fillsDeferred = false;
 uint64_t g_keptAliveSeq = 0, g_fillsDeferredAt = 0;  // (headset_frame's frames: one since, the refreshes were filled)
 void planned_repeats_now();
 bool late_fills_on();
-bool show_again(bool motion, int step);
+bool show_again(bool motion, int step, bool sure = false);
+bool turning_now();
+// (2026-12-13, Quest 3 and Quest 3S only: vr_late_fills.h) the fills planned by the frame's work, and the slot hold's
+// frames turned with the stick
+bool work_fills_on();
+vr::late_fills::Planner g_fillPlan;
+vr::late_fills::Lead g_startLead;  // the game's grid this much before the headset's go (frame_begin)
+// (the 10 s log) how long before its slot's end each real frame was ready, ms; below 0: late
+double g_readySum = 0, g_readyLeast = 1e9;
+uint64_t g_readyN = 0, g_readyLate = 0;
+double g_fillWaitMs = 0;   // (render thread) since the last fills' end: the slot hold and xrWaitFrame, not work
+double g_fillLead = 0;     // from xrWaitFrame's return to the real frame's display time, refreshes, smoothed
+double g_fillGpuMs = 0;    // the GPU's time a game frame, over the last kFillGpuFrames
+uint64_t g_holdTurned = 0; // (the 10 s log) the hold's frames turned on
+uint64_t g_holdFailed = 0; // (the 10 s log) real frames shown early: the hold's frame not shown
+double fill_seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // (2026-12-03) the last real frame's predicted display time, and the frames held to their slot (hold_to_slot)
 int64_t g_lastRealDisplay = 0;
 uint64_t g_slotHolds = 0, g_slotHoldFills = 0;
@@ -1867,6 +1888,15 @@ void frame_begin() {
         const int fps = interp::mode() == 1 ? interp::output_fps() : 30;
         const int perFrame = hz > 0 && fps > 0 ? int(std::lround(hz / double(fps))) : 1;
         const int64_t period = int64_t(xs().refresh_period());
+        const auto holdStart = std::chrono::steady_clock::now();
+        if (work_fills_on() && g_started && perFrame >= 2 && period > 0 && g_lastRealDisplay && g_fillLead > 0) {
+            const double now = double(std::chrono::duration_cast<std::chrono::nanoseconds>(holdStart.time_since_epoch()).count());
+            const double left = (double(g_lastRealDisplay) + (double(perFrame) - g_fillLead) * double(period) - now) * 1e-6;
+            if (std::fabs(left) < 100.0) {  // (not a load or a pause)
+                ++g_readyN, g_readySum += left, g_readyLate += left < 0;
+                g_readyLeast = std::min(g_readyLeast, left);
+            }
+        }
         if (slotHold && g_started && perFrame >= 2 && period > 0 && g_lastRealDisplay && g_shown.valid && g_shown.drawn &&
             g_shown.views.valid && !xs().streamed() && !vr_framesynth::carrying()) {
             const int64_t due = g_lastRealDisplay + int64_t((double(perFrame) - 0.5) * double(period));
@@ -1875,15 +1905,26 @@ void frame_begin() {
                 const int64_t display = int64_t(xs().waited_display_time());
                 // (a stale anchor: a pause, a load; or the slot already due) nothing to hold
                 if (display >= due || display - g_lastRealDisplay > 4 * int64_t(perFrame) * period) break;
-                if (!show_again(false, 0)) break;
+                // (2026-12-13, Quest 3) turned on by the stick's turn, as planned_repeats' frames: the same calls, at
+                // the same times. Not turned, the world stood still on these refreshes and jumped with the next frame
+                const bool turned = work_fills_on() && turning_now();
+                if (!show_again(turned, 0, work_fills_on())) {
+                    ++g_holdFailed;
+                    break;
+                }
                 held = true;
                 ++g_slotHoldFills;
+                g_holdTurned += turned;
             }
             g_slotHolds += held;
         }
+        if (work_fills_on())
+            g_fillWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - holdStart).count();
     }
     const auto waitStart = std::chrono::steady_clock::now();  // (the real frame's own wait: after any hold above)
     g_frame = xs().begin_frame(g_shouldRender);
+    if (work_fills_on())
+        g_fillWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
     g_windowFrame = g_frame && g_shouldRender;
     if (g_frame && g_shouldRender) {
         const int64_t display = int64_t(xs().predicted_display_time());
@@ -1905,6 +1946,9 @@ void frame_begin() {
             const int64_t gap = std::lround(double(display - g_lastRealDisplay) / double(period));
             if (gap >= 1 && gap < 64) {
                 ++g_gapHist[std::min<int64_t>(gap, 6)];
+                if (work_fills_on() && perFrame >= 2 && gap <= perFrame + 2) g_startLead.frame(gap > perFrame);
+                if (work_fills_on() && perFrame >= 2 && g_fillPlan.shown(gap > perFrame, fill_seconds()))
+                    LOG("[vr] refresh fills: paused a while (over a quarter of the game's frames late with them)");
                 const double wall = std::chrono::duration<double, std::milli>(wallNow - wallLast).count();
                 const double cpu = cpuNow - cpuLast;
                 if (wall > 0 && wall < 500 && cpu >= 0) {
@@ -1915,6 +1959,11 @@ void frame_begin() {
         }
         cpuLast = cpuNow, wallLast = wallNow;
         g_lastRealDisplay = display;
+        if (work_fills_on() && period > 0) {  // (Android: XrTime and steady_clock are the same clock)
+            const int64_t back = std::chrono::duration_cast<std::chrono::nanoseconds>(xs().waited_at().time_since_epoch()).count();
+            const double lead = double(display - back) / double(period);
+            if (lead > 0 && lead < 8) g_fillLead = g_fillLead > 0 ? g_fillLead * 0.9 + lead * 0.1 : lead;
+        }
     }
     g_stats.notAsked += g_frame && !g_shouldRender;  // ([vr] timing: why none reached the headset)
     // (xrWaitFrame's hold: the early wait's, when the frame was waited for alongside xrEndFrame)
@@ -1960,8 +2009,10 @@ void frame_begin() {
                                      xs().waited_at().time_since_epoch()).count();
         const int64_t display = int64_t(xs().predicted_display_time());
         const int64_t offset = g_release.update(display - released, int64_t(xs().refresh_period()));
+        g_gridAnchored = work_fills_on() && questAnchor;
+        const int64_t earlier = work_fills_on() ? int64_t(g_startLead.ms) * 1'000'000 : 0;
         gx2::anchor_vsync_grid(std::chrono::steady_clock::time_point(
-            std::chrono::nanoseconds(display - offset - runtime_pacing_lead_ns())));
+            std::chrono::nanoseconds(display - offset - runtime_pacing_lead_ns() - earlier)));
     }
     // (the camera's base: display_time; with the swap being executed now, render::swap from OP_SWAP: executed + 1)
     if (g_frame) vr::set_real_frame_display(int64_t(xs().predicted_display_time()), gx2::swaps_executed() + 1);
@@ -2537,6 +2588,16 @@ bool handheld_into_window(VkCommandBuffer cmd, VkImage image, VkImageView view, 
     return drawn > 0 || handsDrawn > 0 || raysDrawn > 0 || layersDrawn > 0;
 }
 
+// (2026-12-18) the part of an eye's headset image this frame's picture is in: CAS's narrowed-field part (g_eyeRect, set
+// in record_eyes before anything else is drawn into the image), else the views' own part, else the whole image
+VkExtent2D eye_part_rect(int eye, const vr::xr::EyeView& ev, const vr::xr::Swapchain& sc) {
+    if (g_eyeRect[eye][0] > 0 && g_eyeRect[eye][1] > 0 && uint32_t(g_eyeRect[eye][0]) <= sc.width &&
+        uint32_t(g_eyeRect[eye][1]) <= sc.height)
+        return {uint32_t(g_eyeRect[eye][0]), uint32_t(g_eyeRect[eye][1])};
+    const bool part = ev.rectWidth > 0 && ev.rectHeight > 0 && uint32_t(ev.rectWidth) <= sc.width &&
+                      uint32_t(ev.rectHeight) <= sc.height;
+    return {part ? uint32_t(ev.rectWidth) : sc.width, part ? uint32_t(ev.rectHeight) : sc.height};
+}
 void record_eyes(VkCommandBuffer cmd) {
     if (!g_frame || !g_shouldRender || stereo::frame.mode != stereo::XR) return;
     update_dynamic_resolution();
@@ -2604,6 +2665,16 @@ void record_eyes(VkCommandBuffer cmd) {
         const char* e = std::getenv("WWHD_VR_NATIVE_PICTURE");
         return !(e && e[0] == '0');
     }();
+    const auto eyesTime = gpu_begin_step_scope(2, {xs().swapchain(0).width, xs().swapchain(0).height});  // (WWHD_VK_GPU_PASS_TIMESTAMPS)
+    // (2026-12-18) a narrower field of view (vr.fieldOfView, 0.75 on a Quest) draws the eye's picture smaller by as much
+    // (the same pixels per degree), but its headset image kept the runtime's size, made for the whole field: CAS filled
+    // all of it, 1 / 0.75^2 = 1.78 times the pixels the narrowed field has at the runtime's pixels per degree (a Quest
+    // 3S player's log: the eyes' pass 7.4-7.9 ms of the GPU's 19.5 a frame, two 1680x1760 images). Now CAS writes only
+    // the part of each image the narrowed field needs at that density (its top left; 1260x1320 at 0.75) and only that
+    // part is sent (the frame's eye rect, as with Super Resolution's picture at its own size). Not with the runtime's
+    // frame synthesis (its motion and depth images are the whole image's size)
+    const float fovScale = vr::fov_scale();
+    const bool fovPart = upscale.cas && !eyepiece && fovScale < 1.0f && !xs().has_synthesis_swapchains();
     for (int eye = 0; eye < 2; ++eye) {
         Surface* scan = eyes[eye]->scan.get();
         const auto& sc = xs().swapchain(eye);
@@ -2619,11 +2690,24 @@ void record_eyes(VkCommandBuffer cmd) {
             vr_fsr1::draw(cmd, eye, *scan, {shown.width, shown.height}, targets[eye], VkFormat(sc.format),
                           {sc.width, sc.height}, upscale.fsrSharpness))
             continue;
-        if (upscale.cas && !eyepiece &&
-            vr_cas::draw(cmd, *scan, {shown.width, shown.height}, targets[eye], VkFormat(sc.format),
-                         {sc.width, sc.height}, upscale.casSharpness, vr::fov_scale() < 1.0f ? 0.06f : 0.0f,
-                         upscale.casFxaa))
-            continue;
+        if (upscale.cas && !eyepiece) {
+            const VkExtent2D out = fovPart ? VkExtent2D{std::min(sc.width, std::max(64u, uint32_t(std::lround(float(sc.width) * fovScale)))),
+                                                         std::min(sc.height, std::max(64u, uint32_t(std::lround(float(sc.height) * fovScale))))}
+                                           : VkExtent2D{sc.width, sc.height};
+            if (vr_cas::draw(cmd, *scan, {shown.width, shown.height}, targets[eye], VkFormat(sc.format), out,
+                             upscale.casSharpness, fovScale < 1.0f ? 0.06f : 0.0f, upscale.casFxaa)) {
+                if (fovPart) {
+                    g_eyeRect[eye][0] = int(out.width), g_eyeRect[eye][1] = int(out.height);
+                    static uint32_t logged = 0;
+                    if (logged != out.width) {
+                        logged = out.width;
+                        LOG("[vr] eye images: %ux%u of %ux%u written and sent (the %.0f%% field of view at the runtime's "
+                            "pixels per degree)", out.width, out.height, sc.width, sc.height, double(fovScale * 100.0f));
+                    }
+                }
+                continue;
+            }
+        }
         if (upscale.sgsr1 && !eyepiece &&
             vr_upscale::draw(cmd, *scan, {shown.width, shown.height}, targets[eye], VkFormat(sc.format),
                              {sc.width, sc.height}, upscale.sharpness))
@@ -2719,6 +2803,7 @@ void record_eyes(VkCommandBuffer cmd) {
         record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &b);
     }
+    gpu_end_feedback_scope(eyesTime);
     // the handheld GamePad (docs/VR_HANDHELD_GAMEPAD.md): the 3D device into both eye pictures, as each eye drew the
     // frame (its pose and field of view), its screen the GamePad picture where the game drew it. Drawn where Link's
     // hands are (vr_handheld.h as_drawn: scaled about these eyes' middle, the eyes the game drew his hands for), in
@@ -2745,9 +2830,7 @@ void record_eyes(VkCommandBuffer cmd) {
         for (int eye = 0; eye < 2; ++eye) {
             const auto& sc = xs().swapchain(eye);
             const auto& ev = ghViews.eye[eye];
-            const bool part = ev.rectWidth > 0 && ev.rectHeight > 0 && uint32_t(ev.rectWidth) <= sc.width &&
-                              uint32_t(ev.rectHeight) <= sc.height;
-            const VkExtent2D rect{part ? uint32_t(ev.rectWidth) : sc.width, part ? uint32_t(ev.rectHeight) : sc.height};
+            const VkExtent2D rect = eye_part_rect(eye, ev, sc);
             drawn &= vr_god_hands_draw::draw(cmd, targets[eye], VkFormat(sc.format), rect, ev, godHands, which);
         }
         if (drawn && !logged) {
@@ -2769,9 +2852,7 @@ void record_eyes(VkCommandBuffer cmd) {
             for (int eye = 0; eye < 2; ++eye) {
                 const auto& sc = xs().swapchain(eye);
                 const auto& ev = fv.eye[eye];
-                const bool part = ev.rectWidth > 0 && ev.rectHeight > 0 && uint32_t(ev.rectWidth) <= sc.width &&
-                                  uint32_t(ev.rectHeight) <= sc.height;
-                const VkExtent2D rect{part ? uint32_t(ev.rectWidth) : sc.width, part ? uint32_t(ev.rectHeight) : sc.height};
+                const VkExtent2D rect = eye_part_rect(eye, ev, sc);
                 drawn &= vr_handheld_draw::draw(cmd, targets[eye], VkFormat(sc.format), rect, ev, device, drc,
                                                 {shown.width, shown.height}, !layerFrame);
             }
@@ -2832,7 +2913,31 @@ void record_eyes(VkCommandBuffer cmd) {
         if (hi[0]) hi[1] = shared ? hi[0] : xr_queue::acquire(vr::xr::Session::kHands + 1);
         if (hi[0] && hi[1]) {
             Surface* hs[2] = {h0, h1};
+            const auto handsTime = gpu_begin_step_scope(3, {xs().swapchain(0).width, xs().swapchain(0).height});
             bool written = true;
+            // (2026-12-18, the Quest 3S player's log: this layer 0.8 ms of the GPU a frame, his pictures (the eyes' own
+            // size, 630x660) stretched over two whole 1680x1760 images) written at his pictures' own size, no larger than
+            // the eyes' part, in each image's top left, and sent as that part (set_hands_rect): the compositor scales it
+            // as it does the eyes, which a stretch here added nothing to
+            uint32_t handsW = 0, handsH = 0;
+            {
+                const auto& sc0 = xs().swapchain(0);
+                const VkExtent2D eyePart = eye_part_rect(0, vr::xr::EyeView{}, sc0);
+#if defined(__ANDROID__)
+                // (2026-12-18, the frame-timing review) with the eyes sent cropped (vr.eyeCrop on, or Auto here) the
+                // layer is sent with the eyes' crop, a part of the eyes' part in its pixels: written at that part's
+                // size then, as before, or the hands showed scaled and moved
+                if (xs().eyes_cropped()) {
+                    handsW = eyePart.width, handsH = eyePart.height;
+                } else {
+                    handsW = std::min(hs[0]->extent.width, eyePart.width);
+                    handsH = std::min(hs[0]->extent.height, eyePart.height);
+                }
+#else
+                // (a PC: the eyes may be sent cropped, where the layer goes with the eyes' part, written whole)
+                handsW = eyePart.width, handsH = eyePart.height;
+#endif
+            }
             // the handheld GamePad into his layer, over his hands there (his holding hand behind it), with the touching
             // hand's shape kept in front (its hole shows his finger, or the device drawn whole in the eye's picture)
             static uint32_t layerDevices = 0;
@@ -2841,11 +2946,8 @@ void record_eyes(VkCommandBuffer cmd) {
                 Surface* drc = R.drc.scan ? R.drc.scan.get() : nullptr;
                 if (!drc) return;
                 const VkExtent3D shown = scan_picture_extent(R.drc);
-                const auto& sc = xs().swapchain(eye);
                 const auto& ev = deviceViews.eye[eye];
-                const bool part = ev.rectWidth > 0 && ev.rectHeight > 0 && uint32_t(ev.rectWidth) <= sc.width &&
-                                  uint32_t(ev.rectHeight) <= sc.height;
-                const VkExtent2D rect{part ? uint32_t(ev.rectWidth) : sc.width, part ? uint32_t(ev.rectHeight) : sc.height};
+                const VkExtent2D rect{handsW, handsH};  // (his layer's written part)
                 const VkViewport viewport{float(x), 0, float(rect.width), float(rect.height), 0, 1};
                 const VkRect2D scissor{{int32_t(x), 0}, rect};
                 if (vr_handheld_draw::draw_in(cmd, image, format, {x + rect.width, rect.height}, viewport, scissor, ev, drawnDevice,
@@ -2865,8 +2967,8 @@ void record_eyes(VkCommandBuffer cmd) {
                 if (!hands_layer_depths(eye, linkDepth, worldDepth)) ++g_handsMiss.noDepth;
                 // (any size: the pass samples his image across its part; a standalone headset's pictures are smaller than
                 // its images, upscaled into them: with the sizes required equal the shared image was left unwritten there)
-                if (vr_genframe::dilate(cmd, *hs[eye], hi[eye], VkFormat(hsc.format), partW, hsc.height, linkDepth, worldDepth,
-                                        partX)) {
+                if (vr_genframe::dilate(cmd, *hs[eye], hi[eye], VkFormat(hsc.format), std::min(partW, handsW),
+                                        std::min(hsc.height, handsH), linkDepth, worldDepth, partX)) {
                     deviceIntoLayer(eye, hi[eye], VkFormat(hsc.format), partX);
                     continue;
                 }
@@ -2890,7 +2992,7 @@ void record_eyes(VkCommandBuffer cmd) {
                 // (the eye's own layer: with one image both eyes share, eye 1's hands are layer 1)
                 blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, hs[eye]->baseLayer, 1};
                 blit.srcOffsets[1] = {int32_t(hs[eye]->extent.width), int32_t(hs[eye]->extent.height), 1};
-                blit.dstOffsets[1] = {int32_t(hsc.width), int32_t(hsc.height), 1};
+                blit.dstOffsets[1] = {int32_t(std::min(hsc.width, handsW)), int32_t(std::min(hsc.height, handsH)), 1};
                 record::vkCmdBlitImage(cmd, hs[eye]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hi[eye],
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
                 hb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2901,6 +3003,8 @@ void record_eyes(VkCommandBuffer cmd) {
                                              0, 0, nullptr, 0, nullptr, 1, &hb);
                 deviceIntoLayer(eye, hi[eye], VkFormat(hsc.format), 0);
             }
+            gpu_end_feedback_scope(handsTime);
+            xs().set_hands_rect(int(handsW), int(handsH));
             g_handsRecorded = true;
             g_handsShow = written || swapchainTest == 2;
             if (!written) ++g_handsMiss.passFailed;
@@ -3260,6 +3364,20 @@ void record_eyes(VkCommandBuffer cmd) {
     g_laserRecorded = false;
     vr::LaserView laser, laser2;
     const bool first = vr::laser_view(laser), second = vr::laser2_view(laser2);  // (the second: the other palm's ray)
+    if (first) {
+        // (proof, every 90 frames with the laser: set once a frame, each frame should take the next one; the same again or
+        // one left out is the laser of another frame than the picture's)
+        static uint64_t last = 0;
+        static int next = 0, same = 0, skipped = 0;
+        const uint64_t step = laser.serial - last;
+        if (last && step < 10) ++(step == 1 ? next : step == 0 ? same : skipped);
+        last = laser.serial;
+        if (next + same + skipped >= 90) {
+            LOG("[vr] aiming laser in the headset's frames (90): the next one set %d, the same again %d, one left out %d", next,
+                same, skipped);
+            next = same = skipped = 0;
+        }
+    }
     for (int i = 0; i < 4; ++i) g_laser[i].quad.visible = false;
     if ((first || second) && ensure_swapchain(vr::xr::Session::kLaser, vr::kLaserWidth, vr::kLaserHeight,
                                               [] { return xs().ensure_laser(vr::kLaserWidth, vr::kLaserHeight); }) &&
@@ -3587,10 +3705,16 @@ bool turn_step_clock() {
     }
     return on;
 }
-bool show_again(bool motion, int step) {
+bool show_again(bool motion, int step, bool sure) {
     const auto fillStart = std::chrono::steady_clock::now();
     end_thread::wait();  // (the last frame's end first: its images released, its xrEndFrame called)
-    auto queueLock = xr_queue::try_lock();
+    // (2026-12-13, Quest 3: `sure`) the queue's lock waited for, as every real frame's end does. A Quest's runtime shares
+    // the game's queue, and the slot hold runs just as the frame's draws are handed to the record worker, whose submission
+    // holds the lock: not taken, the frame was not shown, the hold gave up and the real frame went out 1 or 2 refreshes
+    // after the last one, the next one 4 after it (a Quest 3S player's log: 15 to 49 of 300 frames each way every 10 s).
+    // xrWaitFrame before the lock: it needs no queue, and held through it the worker could submit nothing for a refresh
+    if (sure && (!xs().running() || !xs().wait_frame())) return false;
+    auto queueLock = sure ? xr_queue::lock() : xr_queue::try_lock();
     if (!queueLock) return false;
     xs().poll_events();
     if (!xs().running()) return false;
@@ -4080,6 +4204,19 @@ bool late_fills_on() {
     }();
     return on;
 }
+// (2026-12-13, the owner: "make sure the change is for quest 3 only") a Quest 3 or Quest 3S: the fills by the frame's work
+// (vr_late_fills.h Planner), and the slot hold's frames turned. Every other headset as before. WWHD_VR_WORK_FILLS=0: off
+bool work_fills_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("WWHD_VR_WORK_FILLS");
+        const bool v = late_fills_on() && vr::quest3_family() && !(e && *e == '0');
+        if (v) LOG("[vr] refresh fills on a Quest 3: as many as the frame's work leaves room for, turned with the stick "
+                   "(WWHD_VR_WORK_FILLS=0: as before)");
+        vr::late_fills::g_measure = v;
+        return v;
+    }();
+    return on;
+}
 // the fills this frame's slot leaves, of `repeats` planned (the fixed count); measured from the end of the last fills
 int fills_left(int repeats, double hz) {
     const auto now = std::chrono::steady_clock::now();
@@ -4099,14 +4236,34 @@ int fills_left(int repeats, double hz) {
     }
     const double ms = std::chrono::duration<double, std::milli>(now - g_fillsEnd).count();
     if (ms <= 0 || ms > 250.0) return repeats;  // (a load, a stall or a pause: not the frames' pace)
-    const double refreshes = ms * hz * 1e-3;
+    // (Quest 3) the waiting left out: for commands (the game's 30 fps), for the slot and the headset
+    const double workMs = std::max(0.0, ms - g_fillWaitMs - double(vr::late_fills::g_idleNs) * 1e-6);
+    const double refreshes = (work_fills_on() ? workMs : ms) * hz * 1e-3;
     g_realRefreshes = g_realRefreshes > 0 ? g_realRefreshes * 0.8 + refreshes * 0.2 : refreshes;
     // the refreshes the real frame takes, whole: a frame a little over one refresh (its wait's jitter) counts as one
     const int taken = std::max(1, int(std::ceil(g_realRefreshes - 0.2)));
-    const int left = std::clamp(repeats + 1 - taken, 0, repeats);
+    int left = std::clamp(repeats + 1 - taken, 0, repeats);
     static uint64_t frames = 0;
     static auto since = now;
+    static uint64_t given[4] = {};  // ([vr] refresh fills on a Quest 3) the frames given 0, 1, 2, 3 fills
     ++frames;
+    if (work_fills_on()) {
+        constexpr int kFillGpuFrames = 30;
+        static int gpuFrames = 0;
+        static double gpuFrom = 0;
+        if (++gpuFrames >= kFillGpuFrames) {
+            const double total = dynres::watched_total_ns();
+            if (gpuFrom > 0 && total > gpuFrom) g_fillGpuMs = (total - gpuFrom) * 1e-6 / double(gpuFrames);
+            gpuFrom = total;
+            gpuFrames = 0;
+        }
+        g_fillPlan.measured(refreshes);
+        // only while the view turns: else the runtime shows the last frame again by itself, turned to the head the same
+        // way (no Motion Smoothing to keep off as on a PC), and a fill would only start the next frame later
+        const bool turning = turning_now();
+        left = g_fillPlan.fills(turning ? repeats : 0, g_fillGpuMs * hz * 1e-3, g_fillLead, fill_seconds());
+        if (turning) ++given[std::clamp(left, 0, 3)];
+    }
     if (left < repeats) ++g_fillsCut, g_fillsCutRefreshes += uint64_t(repeats - left);
     if (now - since >= std::chrono::seconds(10)) {
         LOG("[vr] late frames' fills (10 s): %llu game frames, the real frame %.2f refreshes now (smoothed); %llu given "
@@ -4121,6 +4278,24 @@ int fills_left(int repeats, double hz) {
             (unsigned long long)g_lateN, g_lateN ? g_lateWallMs / double(g_lateN) : 0.0,
             g_lateN ? g_lateCpuMs / double(g_lateN) : 0.0, (unsigned long long)g_onN,
             g_onN ? g_onWallMs / double(g_onN) : 0.0, g_onN ? g_onCpuMs / double(g_onN) : 0.0);
+        if (work_fills_on()) {
+            LOG("[vr] refresh fills on a Quest 3 (10 s): frames while turning given 0: %llu, 1: %llu, 2: %llu, 3: %llu; the "
+                "render thread's work %.1f ms a frame, the GPU %.1f ms, shown %.1f refreshes after the headset's go; %llu of "
+                "the hold's frames turned with the stick; %llu holds given up (the next frame shown early)%s",
+                (unsigned long long)given[0], (unsigned long long)given[1], (unsigned long long)given[2],
+                (unsigned long long)given[3], g_fillPlan.work * 1e3 / hz, g_fillGpuMs, g_fillLead,
+                (unsigned long long)g_holdTurned, (unsigned long long)g_holdFailed, fill_seconds() < g_fillPlan.pausedUntil ? "; paused (late frames)" : "");
+            uint64_t moves = 0;
+            double moved = 0, movedMost = 0;
+            gx2::take_anchor_stats(moves, moved, movedMost);
+            LOG("[vr] 30 fps pacing on a Quest 3 (10 s): real frames ready %.1f ms before their slot's end on average, %.1f at "
+                "the least, %llu of %llu after it; the game started %d ms earlier; its grid moved %.2f ms a frame on average, "
+                "%.2f at most", g_readyN ? g_readySum / double(g_readyN) : 0.0, g_readyN ? g_readyLeast : 0.0,
+                (unsigned long long)g_readyLate, (unsigned long long)g_readyN, g_startLead.ms, moved, movedMost);
+            g_readySum = 0, g_readyLeast = 1e9, g_readyN = g_readyLate = 0;
+            for (auto& g : given) g = 0;
+            g_holdTurned = g_holdFailed = 0;
+        }
         frames = g_fillsCut = g_fillsCutRefreshes = g_slotHolds = g_slotHoldFills = 0;
         for (auto& g : g_gapHist) g = 0;
         g_lateWallMs = g_lateCpuMs = g_onWallMs = g_onCpuMs = 0;
@@ -4156,7 +4331,9 @@ void planned_repeats() {
     planned_repeats_now();
 }
 void planned_repeats_now() {
-    struct FillsEnd { ~FillsEnd() { g_fillsEnd = std::chrono::steady_clock::now(); } } fillsEnd;  // (every return)
+    struct FillsEnd {
+        ~FillsEnd() { g_fillsEnd = std::chrono::steady_clock::now(), g_fillWaitMs = 0, vr::late_fills::g_idleNs = 0; }
+    } fillsEnd;  // (every return)
     if (!g_started || !g_shown.valid || !g_shown.drawn || !g_shown.views.valid || !xs().running()) return;
     // (state_recovery: SteamVR's slow state detected) one slot skipped: the last frame again in the next slot. Only
     // while the game draws a frame every refresh: below that (Capped 45, Steady 30, Auto at half) every other slot is
@@ -4192,6 +4369,7 @@ void planned_repeats_now() {
     // (late_fills_on) only the refreshes left of the real frame's slot, on a standalone headset
     const int repeats = fills_left(planned, hz);
     if (repeats <= 0) return;
+    if (work_fills_on() && !turning_now()) return;  // (fills_left's fixed count after a stall: nothing to turn)
     // (docs/VR_MOVING_OBJECTS_PLAN.md, "Separate small fix", 2026-11-14) not while the runtime's frame synthesis makes the
     // in-between frames: the frame just shown carried both eyes' motion vectors (a Quest at 72 Hz, Capped 30 drawn at 36;
     // Capped 45 at 90 Hz). Frames sent here carry none and would take the refreshes the runtime synthesizes, against its
@@ -4263,7 +4441,7 @@ void planned_repeats_now() {
     maxTurn = std::max(maxTurn, std::fabs(g_shown.turnRate));
     maxMove = std::max(maxMove, vr::length(g_shown.velocity));
     for (int i = 0; i < repeats; ++i) {
-        if (!show_again(motion, i + 1)) break;
+        if (!show_again(motion, i + 1, work_fills_on())) break;
         ++shown;
         if (!motion) ++g_plainFills;
     }

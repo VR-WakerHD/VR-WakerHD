@@ -14,6 +14,8 @@
 #include "spirv_precision.h"
 #include "uniform_plan.h"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +31,7 @@ struct Job {
     std::shared_ptr<const Base> base;
     Stage stages[2];
     std::shared_ptr<Pipeline> out;
+    std::chrono::steady_clock::time_point queued{};  // (log only: how long its draws waited for it)
 };
 std::mutex g_mutex;
 std::condition_variable g_wake;
@@ -43,6 +46,77 @@ std::thread g_thread;
 VkPipelineCache g_cache = VK_NULL_HANDLE;
 bool g_stopping = false;
 std::atomic<uint64_t> g_built{0}, g_failed{0};
+// (2026-12-18, the Quest audit) the cache's file (set_cache_file; under g_mutex) and, on the builder's thread only, the
+// twins built since it was last written. A Quest 3S log (2026-12-18) had 684 pipelines made in the first 10 s (2968
+// ms) and 18 draws a frame left out of both eyes while their twins were built: this builder's cache started empty
+// every session, so every twin was compiled by the driver again. Seeded from its own file, the driver finds them.
+// Written only while no twin waits, at most every 30 s and 3 s after the last build, and when the builder stops:
+// all on this thread, never the render thread's (the frame's timing is untouched)
+std::string g_cachePath;
+size_t g_seeded = 0;
+uint64_t g_unsaved = 0;
+std::chrono::steady_clock::time_point g_lastBuild{}, g_lastSave{};
+// (log only, this thread) every 10 s with builds: the twins' build times, their wait in the queue, the queue's depth
+struct Window {
+    uint64_t built = 0, failed = 0;
+    double buildSum = 0, buildMax = 0, waitSum = 0, waitMax = 0;
+    size_t deepest = 0;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+} g_window;
+size_t g_deepest = 0;  // (under g_mutex) the queue's depth at its deepest since the last report
+
+void save_cache(const char* why) {
+    g_lastSave = std::chrono::steady_clock::now();
+    if (!g_cache || !g_unsaved) return;
+    std::string path;
+    {
+        std::lock_guard lock(g_mutex);
+        path = g_cachePath;
+    }
+    if (path.empty()) return;
+    size_t size = 0;
+    std::vector<uint8_t> bytes;
+    if (vkGetPipelineCacheData(R.device, g_cache, &size, nullptr) == VK_SUCCESS && size) {
+        bytes.resize(size);
+        if (vkGetPipelineCacheData(R.device, g_cache, &size, bytes.data()) != VK_SUCCESS) bytes.clear();
+        else bytes.resize(size);
+    }
+    std::string error;
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t n = bytes.size();
+    const bool ok = !bytes.empty() && write_side_pipeline_cache(path, std::move(bytes), error);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok) {
+        LOG("[vulkan multiview] twins' driver cache written (%s): %zu bytes, %llu twins new since the last, %.1f ms on "
+            "the twins builder's thread", why, n, (unsigned long long)g_unsaved, ms);
+        g_unsaved = 0;
+    } else {
+        LOG("[vulkan multiview] twins' driver cache not written (%s): %s", why,
+            !n ? "no data from the driver" : error.c_str());
+        g_unsaved = 0;  // (not retried for the same twins: the next build sets it again)
+    }
+}
+
+void report(bool force) {
+    auto& w = g_window;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - w.since < std::chrono::seconds(10)) return;
+    if (w.built || w.failed) {
+        size_t deepest;
+        {
+            std::lock_guard lock(g_mutex);
+            deepest = g_deepest;
+            g_deepest = 0;
+        }
+        const double n = double(std::max<uint64_t>(1, w.built + w.failed));
+        LOG("[vulkan multiview] twins built (%.0f s): %llu built, %llu failed; build %.1f ms on average, %.1f ms at most; "
+            "waited in the queue %.1f ms on average, %.1f ms at most (its draws left out or per eye meanwhile); queue "
+            "%zu deep at most; driver cache seeded with %zu bytes",
+            std::chrono::duration<double>(now - w.since).count(), (unsigned long long)w.built,
+            (unsigned long long)w.failed, w.buildSum / n, w.buildMax, w.waitSum / n, w.waitMax, deepest, g_seeded);
+    }
+    w = Window{};
+}
 
 bool make(Job& job, std::string& error) {
     Pipeline& out = *job.out;
@@ -158,25 +232,75 @@ void run() {
     host::set_thread_name("Vulkan twins");  // (2026-11-27: not the render thread's name it inherits)
     static const bool ownCache = [] { const char* e = std::getenv("WWHD_VK_BUILDER_CACHE"); return !(e && *e == '0'); }();
     if (ownCache) {
+        std::string path;
+        {
+            std::lock_guard lock(g_mutex);
+            path = g_cachePath;
+        }
+        std::vector<uint8_t> seed = read_side_pipeline_cache(path);
         VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        if (vkCreatePipelineCache(R.device, &ci, nullptr, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
-        LOG("[vulkan] twins builder: %s", g_cache ? "its own pipeline cache (WWHD_VK_BUILDER_CACHE=0: none)"
-                                                     : "no pipeline cache (its creation failed)");
+        ci.initialDataSize = seed.size();
+        ci.pInitialData = seed.empty() ? nullptr : seed.data();
+        VkResult r = vkCreatePipelineCache(R.device, &ci, nullptr, &g_cache);
+        if (r != VK_SUCCESS && !seed.empty()) {  // (the driver refused the saved data: an empty cache, as before)
+            ci.initialDataSize = 0, ci.pInitialData = nullptr, seed.clear();
+            r = vkCreatePipelineCache(R.device, &ci, nullptr, &g_cache);
+        }
+        if (r != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
+        g_seeded = g_cache ? seed.size() : 0;
+        LOG("[vulkan] twins builder: %s, seeded with %zu bytes from its file (%s)",
+            g_cache ? "its own pipeline cache (WWHD_VK_BUILDER_CACHE=0: none)" : "no pipeline cache (its creation failed)",
+            g_seeded, path.empty() ? "none kept" : "kept between sessions");
     }
-    struct DropCache { ~DropCache() { if (g_cache) vkDestroyPipelineCache(R.device, g_cache, nullptr), g_cache = VK_NULL_HANDLE; } } dropCache;
+    struct DropCache {
+        ~DropCache() {
+            report(true);
+            save_cache("the builder stopping");
+            if (g_cache) vkDestroyPipelineCache(R.device, g_cache, nullptr), g_cache = VK_NULL_HANDLE;
+        }
+    } dropCache;
     for (;;) {
         Job job;
+        bool saveNow = false;
         {
             std::unique_lock lock(g_mutex);
-            g_wake.wait(lock, [] { return g_stopping || !g_jobs.empty(); });
+            const auto ready = [] { return g_stopping || !g_jobs.empty(); };
+            if (g_unsaved) {
+                // idle with unsaved twins: written once none has come for 3 s, and not within 30 s of the last write
+                const auto due = std::max(g_lastBuild + std::chrono::seconds(3), g_lastSave + std::chrono::seconds(30));
+                saveNow = !g_wake.wait_until(lock, due, ready);
+            } else {
+                g_wake.wait(lock, ready);
+            }
             if (g_stopping) return;
-            job = std::move(g_jobs.front());
-            g_jobs.pop_front();
+            if (!saveNow) {
+                job = std::move(g_jobs.front());
+                g_jobs.pop_front();
+            }
         }
+        if (saveNow) {
+            save_cache("idle");
+            continue;
+        }
+        const auto started = std::chrono::steady_clock::now();
         std::string error;
         bool ok = false;
         try { ok = make(job, error); }
         catch (const std::exception& e) { error = e.what(); }
+        {
+            const auto done = std::chrono::steady_clock::now();
+            const double buildMs = std::chrono::duration<double, std::milli>(done - started).count();
+            const double waitMs = job.queued.time_since_epoch().count()
+                                      ? std::chrono::duration<double, std::milli>(started - job.queued).count()
+                                      : 0.0;
+            auto& w = g_window;
+            (ok ? w.built : w.failed) += 1;
+            w.buildSum += buildMs, w.buildMax = std::max(w.buildMax, buildMs);
+            w.waitSum += waitMs, w.waitMax = std::max(w.waitMax, waitMs);
+            g_lastBuild = done;
+            if (ok) ++g_unsaved;
+            report(false);
+        }
         if (ok) {
             ++g_built;
             job.out->state.store(Pipeline::Ready, std::memory_order_release);
@@ -215,8 +339,9 @@ std::shared_ptr<Pipeline> build(std::shared_ptr<const Base> base, Stage vs, Stag
         return out;
     }
     if (!g_thread.joinable()) g_thread = std::thread(run);
-    Job job{std::move(base), {std::move(vs), std::move(ps)}, out};
+    Job job{std::move(base), {std::move(vs), std::move(ps)}, out, std::chrono::steady_clock::now()};
     g_jobs.push_back(std::move(job));
+    g_deepest = std::max(g_deepest, g_jobs.size());
     g_wake.notify_one();
     return out;
 }
@@ -229,6 +354,11 @@ void stop() {
     }
     g_wake.notify_all();
     if (g_thread.joinable()) g_thread.join();
+}
+
+void set_cache_file(std::string path) {
+    std::lock_guard lock(g_mutex);
+    g_cachePath = std::move(path);
 }
 
 void counts(uint64_t& built, uint64_t& failed) {

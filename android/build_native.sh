@@ -123,6 +123,8 @@ elif [ -n "$pgo" ]; then
     flags+=(-DWWHD_PGO_GENERATE=OFF "-DWWHD_PGO_USE=$(cd "$(dirname "$pgo")" && pwd)/$(basename "$pgo")")
 else flags+=(-DWWHD_PGO_GENERATE=OFF "-DWWHD_PGO_USE="); fi
 [ "$target" = steamframe-lepton ] && flags+=(-DWWHD_STEAM_FRAME_LEPTON=ON)
+# GPU_TIMES=1: a test build whose log has the GPU's time by pass (named every time, as LTO)
+if [ "${GPU_TIMES:-0}" = 1 ]; then flags+=(-DWWHD_GPU_PASS_TIMES=ON); else flags+=(-DWWHD_GPU_PASS_TIMES=OFF); fi
 if [ -n "${WWHD_VERSION:-}" ]; then flags+=("-DWWHD_VERSION=$WWHD_VERSION"); fi
 src="$root"
 decomp_dir="${DECOMP_DIR:-$root/decomp}"

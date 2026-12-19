@@ -20,6 +20,7 @@
 #include "vr/vr_camera.h"
 #include "vr/vr_head.h"
 #include "vr/vr_config.h"
+#include "vr/vr_body_estimate.h"
 #include "vr/vr_ik.h"
 #include "vr/vr_locomotion.h"
 #include "vr/vr_math.h"
@@ -1096,18 +1097,97 @@ static void test_runtime_slow() {
 
 // True size (vr.trueSize, docs/VR_FIRST_PERSON_CAMERA.md "True size"): the eye height the view is put at
 static void test_true_size() {
-    // a floor-level space, standing: the headset's own height above the floor
-    CHECK(near(true_size_eye_metres(true, Posture::Standing, 1.62f, 1.70f), 1.62f));
-    // no floor-level space (LOCAL), or seated: your height times the eyes' share
-    CHECK(near(true_size_eye_metres(false, Posture::Standing, 1.62f, 1.70f), 1.70f * kEyeShareOfHeight));
-    CHECK(near(true_size_eye_metres(true, Posture::Seated, 1.10f, 1.80f), 1.80f * kEyeShareOfHeight));
-    // a headset height no standing eye has (lying down, tracking lost at the recentre): the setting instead
-    CHECK(near(true_size_eye_metres(true, Posture::Standing, 0.30f, 1.60f), 1.60f * kEyeShareOfHeight));
-    CHECK(near(true_size_eye_metres(true, Posture::Standing, 2.60f, 1.60f), 1.60f * kEyeShareOfHeight));
-    // the setting held to its range
-    CHECK(near(true_size_eye_metres(false, Posture::Standing, 0, 3.0f), 2.3f * kEyeShareOfHeight));
+    // your measured stature's standing eye height, kept: nothing about the headset's height (a seated recentre over a
+    // floor 0.94 m low made a 230 cm body, 2026-12-16)
+    CHECK(near(true_size_eye_metres(1.80f), 1.80f * kEyeShareOfHeight));
+    CHECK(near(true_size_stature(1.62f), 1.62f));
+    // not measured yet (0), or out of any adult's range: an average adult's (ANSUR II's sample mean)
+    CHECK(near(true_size_eye_metres(0.0f), kAverageStatureMetres * kEyeShareOfHeight));
+    CHECK(near(true_size_stature(3.0f), kAverageStatureMetres));
     // at the default scale a 1.75 m player's eyes are well above Link's (about 93 units)
-    CHECK(true_size_eye_metres(false, Posture::Standing, 0, 1.75f) * 100.0f > 150.0f);
+    CHECK(true_size_eye_metres(1.75f) * 100.0f > 150.0f);
+    // Real VRIK's one height (body_vrik_stature): True Height your measured one, else the height set, from Link's 1.22 m
+    {
+        Config c;
+        // (the defaults: Body off at Manual, Link's own 1.22 m)
+        CHECK(!c.trueHeight && near(c.bodyHeight, 1.22f) && body_mode(c) == BodyMode::Off && c.trueSize);
+        CHECK(near(body_vrik_stature(c), 1.22f));
+        set_body_mode(c, BodyMode::ToonLink);
+        CHECK(!c.trueSize && !c.hideBody && !c.hideArms && c.bodyIk && body_mode(c) == BodyMode::ToonLink);
+        set_body_mode(c, BodyMode::Real);
+        CHECK(c.trueSize && !c.hideBody && c.bodyIk && body_mode(c) == BodyMode::Real);
+        set_body_mode(c, BodyMode::Off);
+        CHECK(c.trueSize && c.hideBody && c.hideArms && !c.bodyIk && body_mode(c) == BodyMode::Off);
+        c.trueHeight = true;
+        c.bodyStature = 1.80f;
+        CHECK(near(body_vrik_stature(c), 1.80f) && near(body_vrik_eye_metres(c), 1.80f * kEyeShareOfHeight));
+        c.trueHeight = false;
+        CHECK(near(body_vrik_stature(c), 1.22f));
+        c.bodyHeight = 0.5f;
+        CHECK(near(body_vrik_stature(c), kBodyHeightMin));
+    }
+    // the arms held straight out measure the stature (body::ArmsOutMeasure): an ANSUR II person of 1.62 and 1.90 m, held
+    // still half a second, over a floor 0.9 m wrong
+    for (float H : {1.62f, 1.90f}) {
+        body::ArmsOutMeasure m;
+        const Vec3 eye{0.3f, 2.4f, -0.2f};
+        const float half = 0.5f * body::kGripSpanShare * H;
+        float got = 0;
+        for (int i = 0; i < 40 && got == 0; ++i)
+            got = m.update(eye, eye + Vec3{-half, -0.115f * H, 0.05f}, eye + Vec3{half, -0.115f * H, 0.05f}, true);
+        CHECK(near(got, H));
+    }
+    {   // (body IK stepping) a person's gait: 116.65 steps a minute at 1.31 m/s (Tudor-Locke et al. 2020), 168 at 3 m/s
+        // running (2 x (75.01 + 3.006 v) strides); Link's own legs his own run's, 246 to 264 at 4 to 5 m/s
+        const body::Gait walk = body::gait(1.31f, 0.53f * 1.71f), run = body::gait(3.0f, 0.53f * 1.71f);
+        CHECK(std::fabs(walk.cadence * 60 - 116.65f) < 5.0f);
+        CHECK(std::fabs(run.cadence * 60 - 168.1f) < 7.0f);
+        // where planted steps give way to running (a Froude number of 0.5): about 2.1 m/s for a 0.91 m leg, 1.2 for his
+        CHECK(std::fabs(body::run_speed(0.906f) - 2.11f) < 0.05f);
+        CHECK(std::fabs(body::run_speed(0.283f) - 1.18f) < 0.05f);
+        // a foot within reach needs no drop; one spread past straight legs brings the hips down
+        CHECK(body::hip_drop_for(Vec3{0, 28, 0}, Vec3{0, 0, 5}, 28.3f) < 0.01f);
+        CHECK(body::hip_drop_for(Vec3{0, 28, 0}, Vec3{0, 0, 14}, 28.3f) > 3.0f);
+    }
+    {   // facing and movement apart (run_pose): the knees and feet turn with his hips whatever way the stride runs; the
+        // stride runs along its own direction
+        body::RunCycle c;
+        c.valid = true, c.length = 100, c.speed = 3, c.leg = 28;
+        for (int b = 0; b < body::RunCycle::kBins; ++b)
+            for (int k = 0; k < 2; ++k) {
+                const float s = std::sin(6.2831853f * b / body::RunCycle::kBins + 3.14159265f * k);
+                c.bins[b].ankle[k] = {0, -20, 10 * s}, c.bins[b].knee[k] = {0, -12, 8};
+                c.bins[b].ankleRot[k] = {};
+            }
+        CHECK(std::fabs(body::cycle_span(c) - 20.0f) < 0.6f);
+        const Vec3 hip[2] = {{-9, 30, 0}, {9, 30, 0}};
+        Vec3 ankle[2], knee[2];
+        Quat rot[2];
+        for (float stride : {0.0f, 1.5707963f, 3.14159265f}) {  // forwards, to his left side, backwards
+            body::run_pose(c, 0.25f, 1.0f, stride, 0.0f, 1.0f, hip, ankle, knee, rot);
+            for (int k = 0; k < 2; ++k) {
+                CHECK(knee[k].z > 0.5f && std::fabs(knee[k].x) < 1e-3f);                   // knees forward, his facing
+                const ArmSolution leg = solve_arm(hip[k], ankle[k], knee[k], ArmChain{14.0f, 14.3f});
+                CHECK(leg.elbow.z > lerp(hip[k], ankle[k], 0.5f).z - 0.01f);                // and bent that way, any stride
+                CHECK(rotate(rot[k], Vec3{0, 0, 1}).z > 0.99f);                             // feet as his hips face
+                const Vec3 d = ankle[k] - hip[k];
+                CHECK(std::fabs(d.x * std::cos(stride) - d.z * std::sin(stride)) < 0.01f); // the swing along the stride
+            }
+        }
+        // the swing lengthens with speed (a runner's step, v^0.87), never past the leg's reach
+        CHECK(std::fabs(body::run_along(c, 1.0f, 3.0f) - 1.0f) < 1e-3f);
+        CHECK(body::run_along(c, 1.0f, 6.0f) > 1.5f);
+        CHECK(std::fabs(body::run_along(c, 1.0f, 1.0f) - 1.0f) < 1e-3f);  // (slower: the swing as the cycle's own)
+        CHECK(body::run_stride_factor(c, 1.5f) < 0.6f);                     // (the stride shorter)
+    }
+    {   // not from hands that are not out to the sides: both in front (a bow drawn wide), or one above the head
+        body::ArmsOutMeasure m;
+        const Vec3 eye{0, 1.6f, 0};
+        float got = 0;
+        for (int i = 0; i < 40; ++i) got += m.update(eye, eye + Vec3{-0.1f, -0.2f, -0.7f}, eye + Vec3{0.1f, -0.2f, 0.6f}, true);
+        for (int i = 0; i < 40; ++i) got += m.update(eye, eye + Vec3{-0.75f, 0.3f, 0}, eye + Vec3{0.75f, -0.2f, 0}, true);
+        CHECK(got == 0);
+    }
     // the settings: off by default, read and clamped
     Config c;
     CHECK(!c.trueSize && near(c.playerHeight, 1.70f));

@@ -190,7 +190,7 @@ inline VkExtent3D scan_display_extent(const Screen& screen) {
      : screen.scan->extent;
 }
 struct GpuScopeMetadata {
- uint32_t kind=0; // 0 render pass, 1 feedback copy.
+ uint32_t kind=0; // 0 render pass, 1 feedback copy, 2 the headset eyes' upscaling, 3 the hands layer (vr_vulkan.cpp record_eyes).
  std::array<VkFormat,8> colors{};
  VkFormat depth=VK_FORMAT_UNDEFINED;
  VkExtent3D extent{};
@@ -458,6 +458,12 @@ void invalidate_surface_cache(decltype(Renderer::surfaces)& surfaces,
                               uint32_t flags, uint32_t addr, uint32_t size);
 // Render-thread checkpoint; failures leave the cache dirty for a later retry.
 void save_pipeline_cache(bool shutdown = true);
+// (2026-12-18, the Quest audit) a helper thread's own driver cache file beside the main one (the multiview twins'
+// builder): read, unwrapped and checked against this device (empty when missing, damaged or another device's), or
+// written atomically with the main file's wrapper. File work on the calling thread only: no renderer state, no
+// Vulkan objects
+std::vector<uint8_t> read_side_pipeline_cache(const std::string& path);
+bool write_side_pipeline_cache(const std::string& path, std::vector<uint8_t> bytes, std::string& error);
 void present_completed_frame_while_pipeline_pending();
 // (pending_cause.h: what the render thread waits for while it repeats frames)
 void begin_pipeline_pending_frame();
@@ -513,6 +519,7 @@ void gpu_begin_render_scope(const std::array<Surface*,8>&,Surface*,const uint32_
 void gpu_count_render_draw();
 GpuScopeToken gpu_begin_feedback_scope(const Surface&);
 void gpu_end_feedback_scope(GpuScopeToken);
+GpuScopeToken gpu_begin_step_scope(uint32_t kind,VkExtent2D extent);  // ended by gpu_end_feedback_scope
 bool narrow_barriers();
 void transition_buffer(Buffer&, VkPipelineStageFlags, VkAccessFlags);
 // (surfaces.cpp) held whole-surface clears: on, record one now (before any other use), and the pass begin's scope in which

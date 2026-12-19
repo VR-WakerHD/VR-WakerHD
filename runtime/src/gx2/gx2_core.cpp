@@ -64,6 +64,7 @@
 #include "backend_hooks.h"
 #ifdef WWHD_VR
 #include "../vr/vr.h"
+#include "../vr/vr_late_fills.h"  // (Quest 3: the render thread's time with nothing to do)
 #endif
 #include "state_groups.h"
 #include "register_class.h"
@@ -841,6 +842,13 @@ static void render_thread_main() {
                 const gfxvk::frame_breakdown::Scope idlePart(gfxvk::frame_breakdown::Idle);  // (gfx/vulkan/frame_breakdown.h)
 #endif
                 const uint64_t idle = rprof::enabled() ? rprof::now_ns() : 0;
+#ifdef WWHD_VR
+                // (Quest 3, vr_late_fills.h) this wait is not the frame's work; off elsewhere: no clock read
+                struct FillIdle {
+                    const int64_t from = vr::late_fills::g_measure ? steady_ns() : 0;
+                    ~FillIdle() { if (from) vr::late_fills::g_idleNs += uint64_t(steady_ns() - from); }
+                } fillIdle;
+#endif
                 // even frame delivery: a held frame is presented at its time while no commands come
                 // (a timed wait wakes up to a millisecond late: it ends 0.3 ms early, the rest yields)
                 for (int64_t due; g_q_pending.empty() && !render_gate::closed() && (due = render::present_due()) != 0;) {
@@ -2899,9 +2907,23 @@ static bool weather_intercept(Op op, const uint32* p, uint32 n) {
 // (OP_COPY_TO_SCAN, target 4) are left out: about 150 a frame at three times the GamePad's size that nobody sees. Its
 // clears and copies still run; the panel shows the game's next picture once it opens (one frame late at most). Not
 // while the TV's picture comes from the same buffer. WWHD_VK_SKIP_UNSEEN_GAMEPAD=0 draws them
+// (2026-12-18, a Quest 3S player's log: a 641x360 pass of ~134 draws, 0.6 ms of the GPU, every frame with the GamePad
+// seen nowhere, and this skip's counter line never logged, here as in every earlier log) The game draws the GamePad's
+// menus into a buffer of its own and then, in its output (cking.rpx 02750FB4..027510A4: one full-screen draw into the
+// scan buffer, GX2CopyColorBufferToScanBuffer target 4), copies that buffer into the scan buffer: only that one draw
+// matched. Now the buffers that last draw reads (its pixel shader's textures, kDrcFeeds of them) are the GamePad's too,
+// while they are the GamePad's size and not the TV's picture
+constexpr int kDrcFeeds = 4;
+uint32 g_drcFeed[kDrcFeeds] = {};
 namespace {
 uint32 g_drcSource = 0, g_drcSize = 0, g_tvSource = 0;
 uint64_t g_drcSkipped = 0, g_drcSkipFrame0 = 0;
+bool drc_feed(uint32 base) {
+    if (!base || base == g_tvSource) return false;
+    for (uint32 f : g_drcFeed)
+        if (f == (base & ~0xFFu)) return true;
+    return false;
+}
 bool unseen_gamepad_draw() {
     static const bool on = [] {
         const char* e = getenv("WWHD_VK_SKIP_UNSEEN_GAMEPAD");
@@ -2910,9 +2932,16 @@ bool unseen_gamepad_draw() {
                                         : "always drawn (WWHD_VK_SKIP_UNSEEN_GAMEPAD=0)");
         return v;
     }();
-    if (!g_drcSource || g_drcSource == g_tvSource || g_regs[mmCB_COLOR0_BASE] != g_drcSource ||
-        g_regs[mmCB_COLOR0_SIZE] != g_drcSize || g_observer || !gfx::display_vr_gamepad_is_unseen() || !on)
+    if (!g_drcSource || g_drcSource == g_tvSource || g_observer || !on) return false;
+    const uint32 base = g_regs[mmCB_COLOR0_BASE];
+    if (base == g_drcSource && g_regs[mmCB_COLOR0_SIZE] == g_drcSize) {
+        // the draw into the GamePad's scan buffer: what it reads is the GamePad's picture
+        for (int i = 0; i < kDrcFeeds; ++i)
+            g_drcFeed[i] = g_regs[uint32(Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS) + uint32(i) * 7 + 2] << 8;
+    } else if (!(drc_feed(base) && g_regs[mmCB_COLOR0_SIZE] == g_drcSize)) {
         return false;
+    }
+    if (!gfx::display_vr_gamepad_is_unseen()) return false;
     ++g_drcSkipped;
     const uint64_t frame = render::frame_count();
     if (frame >= g_drcSkipFrame0 + 600) {
@@ -2925,7 +2954,11 @@ bool unseen_gamepad_draw() {
 void note_scan_source(uint32 colorBuffer, uint32 target) {
     const auto* cb = (const GX2::GX2ColorBuffer*)mem::ptr(colorBuffer);
     const uint32 addr = gx2::color_buffer_address(cb);
-    if (target == 4) g_drcSource = addr, g_drcSize = cb->reg_size;
+    if (target == 4) {
+        if (addr != g_drcSource)
+            for (uint32& f : g_drcFeed) f = 0;  // (another buffer: what it read is learnt again)
+        g_drcSource = addr, g_drcSize = cb->reg_size;
+    }
     else if (target == 1) g_tvSource = addr;
 }
 }  // namespace

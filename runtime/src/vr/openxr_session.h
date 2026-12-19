@@ -188,6 +188,11 @@ public:
     // the hands layer's two swapchains (made once, the eyes' size); false: not (yet)
     bool ensure_hands(uint32_t width, uint32_t height);
     void set_hands_premultiplied(bool on) { hands_premultiplied_ = on; }  // (the renderer: coverage from depth)
+    // (2026-12-18) the part of each hands-layer image written (its top left, the eye's picture's own size; 0: the eyes'
+    // part). The renderer, each frame it writes them; read at the frame's end
+    void set_hands_rect(int width, int height) { handsRectW_.store(width), handsRectH_.store(height); }
+    // (vr_vulkan.cpp, the hands layer's size) the eyes sent cropped at the last frame's end (vr.eyeCrop)
+    bool eyes_cropped() const { return eyesCropped_.load(std::memory_order_relaxed); }
     const Swapchain& swapchain(int index) const { return swapchains_[index]; }
     // XR_FB_display_refresh_rate (when the runtime has it): the rates offered, and a request (the runtime may
     // refuse or choose another). refresh_rate(): the runtime's rate, else the one its frame period implies
@@ -302,6 +307,8 @@ public:
 
 private:
     bool hands_premultiplied_ = false;
+    std::atomic<int> handsRectW_{0}, handsRectH_{0};
+    std::atomic<bool> eyesCropped_{false};
 
     bool load_loader();
     bool check(XrResult r, const char* what);

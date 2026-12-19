@@ -182,6 +182,27 @@ extern "C" int __llvm_profile_write_file(void);
 #include <unordered_set>
 #include <vulkan/vulkan_beta.h>
 
+// (2026-12-17) VK_KHR_portability_subset left the system's Vulkan headers (1.4.370): its definitions as they stood there, when
+// the headers have none (used only on a driver that offers the extension)
+#ifndef VK_KHR_portability_subset
+#define VK_KHR_portability_subset 1
+#define VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME "VK_KHR_portability_subset"
+constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR = VkStructureType(1000163000);
+constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR = VkStructureType(1000163001);
+struct VkPhysicalDevicePortabilitySubsetFeaturesKHR {
+  VkStructureType sType;
+  void *pNext;
+  VkBool32 constantAlphaColorBlendFactors, events, imageViewFormatReinterpretation, imageViewFormatSwizzle,
+      imageView2DOn3DImage, multisampleArrayImage, mutableComparisonSamplers, pointPolygons, samplerMipLodBias,
+      separateStencilMaskRef, shaderSampleRateInterpolationFunctions, tessellationIsolines, tessellationPointMode,
+      triangleFans, vertexAttributeAccessBeyondStride;
+};
+struct VkPhysicalDevicePortabilitySubsetPropertiesKHR {
+  VkStructureType sType;
+  void *pNext;
+  uint32_t minVertexInputBindingStrideAlignment;
+};
+#endif
 // Opt-in only: no process queries or cache traversal on the normal frame path.
 // The regular LOG ring includes these aggregate diagnostics in crash reports.
 namespace {
@@ -626,6 +647,9 @@ void init_pipeline_cache() try {
         pipelineCachePath.empty()?"disabled":pipelineCachePath.c_str());
   }
   if (async_pipeline_enabled()) start_pipeline_demand(R.device, bytes);
+  // (2026-12-18, the Quest audit) the multiview twins' builder keeps its driver cache in a file of its own beside this
+  // one, read and written on its thread (multiview_pipeline.cpp): every session built its twins cold before
+  vk::multiview::set_cache_file(pipelineCachePath.empty() ? std::string() : pipelineCachePath + ".twins");
   if (!pipelineCachePath.empty()) {
     PipelineRecipeFingerprint fingerprint{};
     auto put = [&](size_t at, uint32_t value) {
@@ -838,6 +862,30 @@ void save_pipeline_cache(bool shutdown) try {
   poll_pipeline_cache_write(true);
 } catch (const std::exception& error) {
   LOG("[vulkan cache] save skipped after error: %s",error.what());
+}
+std::vector<uint8_t> read_side_pipeline_cache(const std::string& path) {
+  std::vector<uint8_t> bytes;
+  if (path.empty()) return bytes;
+  std::error_code ec;
+  const uintmax_t size=std::filesystem::file_size(std::filesystem::u8path(path),ec);
+  if (ec || size<pipelineCacheWrapperSize+16+VK_UUID_SIZE || size>maxPipelineCacheBytes+pipelineCacheWrapperSize)
+    return bytes;
+  bytes.resize(size);
+  FILE* file=open_utf8_file(path,"rb");
+  if (!file) return {};
+  if (std::fread(bytes.data(),1,bytes.size(),file)!=bytes.size() || std::fgetc(file)!=EOF || std::ferror(file))
+    bytes.clear();
+  std::fclose(file);
+  if (!bytes.empty() && !unpack_pipeline_cache(bytes)) bytes.clear();
+  return bytes;
+}
+bool write_side_pipeline_cache(const std::string& path, std::vector<uint8_t> bytes, std::string& error) {
+  if (path.empty()) { error="no cache file"; return false; }
+  if (bytes.size()<16+VK_UUID_SIZE || bytes.size()>maxPipelineCacheBytes) { error="size out of range"; return false; }
+  if (!compatible_pipeline_cache(bytes)) { error="not this device's cache"; return false; }
+  auto result=write_pipeline_cache(std::move(bytes),path,0,0);
+  error=result.error;
+  return result.written;
 }
 void vk_check(VkResult r, const char *op) {
   if (r != VK_SUCCESS) {
@@ -1202,6 +1250,9 @@ static void destroy_gpu_timestamp_queries() {
 static void init_gpu_timestamp_queries() {
   const char* requested = std::getenv("WWHD_VK_GPU_TIMESTAMPS");
   const char* passes = std::getenv("WWHD_VK_GPU_PASS_TIMESTAMPS");
+#ifdef WWHD_GPU_PASS_TIMES  // (CMake: a test build, its player can set no environment; env.txt's 0 turns it off)
+  if (!passes) passes = "1";
+#endif
   const bool passRequested = passes && !std::strcmp(passes, "1");
   if ((!requested || std::strcmp(requested, "1")) && !passRequested) return;
   if (!timestamp_capable(R.gpuTimestampValidBits, R.properties.limits.timestampPeriod)) {
@@ -1322,13 +1373,13 @@ static void report_gpu_pass_timestamps(double frames) {
   std::sort(order.begin(),order.begin()+gpuScopeBucketCount,[](uint32_t a,uint32_t b) {
     return gpuScopeBuckets[a].intervalNs>gpuScopeBuckets[b].intervalNs;
   });
-  for(uint32_t rank=0;rank<std::min(gpuScopeBucketCount,8u);++rank) {
+  for(uint32_t rank=0;rank<std::min(gpuScopeBucketCount,12u);++rank) {
     const auto& b=gpuScopeBuckets[order[rank]];const auto& m=b.metadata;
     char formats[128]{};size_t used=0;
     for(uint32_t i=0;i<m.colors.size();++i) if(m.colors[i]!=VK_FORMAT_UNDEFINED)
       used+=size_t(std::snprintf(formats+used,sizeof(formats)-used,"%s%u:%u",used?",":"",i,uint32_t(m.colors[i])));
     LOG("[vulkan GPU scope %u] %s %ux%ux%u; colors [%s] depth %u; mips %u layers %u aspects 0x%x depth-only %u; %.3f ms/frame %.3f mean %.3f max ms; %.2f scopes/frame %.2f draws/frame",
-        rank+1,m.kind?"feedback":"render",m.extent.width,m.extent.height,m.extent.depth,
+        rank+1,m.kind==2?"headset eyes (upscaling)":m.kind==3?"headset hands layer":m.kind?"feedback":"render",m.extent.width,m.extent.height,m.extent.depth,
         formats,uint32_t(m.depth),m.mips,m.layers,m.aspects,m.depthOnly,
         b.intervalNs/1e6/frames,b.intervalNs/1e6/double(b.count),b.maxNs/1e6,
         b.count/frames,b.draws/frames);
@@ -1449,6 +1500,11 @@ GpuScopeToken gpu_begin_feedback_scope(const Surface& source) {
   return begin_gpu_scope(metadata);
 }
 void gpu_end_feedback_scope(GpuScopeToken token) { end_gpu_scope(token); }
+GpuScopeToken gpu_begin_step_scope(uint32_t kind,VkExtent2D extent) {
+  if(!R.gpuTimestampsEnabled || !R.gpuPassTimestampsEnabled) return {};
+  GpuScopeMetadata metadata;metadata.kind=kind;metadata.extent={extent.width,extent.height,1};
+  return begin_gpu_scope(metadata);
+}
 void end_encoder() {
   // (docs/VR_SCENE_THREADS.md, stage S3) eye 0's pass is the scene thread's while it records a part: it ends there
   if (switches::kSceneThread && scene_thread::running() && stereoEye() == 0 && !draw_threads::on_draw_thread())
@@ -4572,7 +4628,11 @@ static void trim_memory_step() {
       vkFreeMemory(R.device, b.memory, nullptr);
     }
   }
-  const size_t pipelines = drop_unused_warm_pipelines();
+  // (2026-12-18, a Quest 3S player's log: the prepare at start made 381 pipelines, and the light trim Android asks for
+  // right after (level 5) dropped 370 of them as unused before the game had drawn a frame; the first 10 s of play then
+  // built 684 pipelines, 3.0 s in the calls, and left out draws while they were made) the warm pipelines go only in a
+  // full trim, when memory is short; a light one keeps what the prepare made for the play about to start
+  const size_t pipelines = level == memory_trim::kFull ? drop_unused_warm_pipelines() : 0;
   uint64_t textures = 0;
   const uint64_t textureBytes = trim_textures(
       level == memory_trim::kFull ? memory_trim::kFullIdleFrames : memory_trim::kLightIdleFrames, textures);
@@ -4898,8 +4958,37 @@ void swap() {
   // work that writes its images on the queue before they are released
   if (vrvk::eyes_pending()) {
     vrvk::record_eyes(command_buffer());
-    if (async_present()) flush_async();
-    else flush();
+    // (2026-12-18, the Quest audit) the eyes' writes on the queue before frame_end hands the frame to the end-frame
+    // thread, which releases the images and calls xrEndFrame (OpenXR: the work that writes them submitted first). On
+    // a Quest the runtime shares the game's queue (xr_queue::wait_written does nothing) and flush_async only publishes
+    // the submission to the record worker: the release could reach the queue before it, and the compositor then shows
+    // the image's older picture at this frame's pose, as SteamVR did on Windows until the TV present's path waited
+    // for the worker (2026-12-02, "the picture shook"). This path, a standalone headset's (its window not shown),
+    // never had that wait. The worker's submit only, no GPU wait. A sun atlas overlap holds guest flushes back
+    // (atlas_thread::defer_flush): joined first so these writes are submitted now, not at the render thread's next idle
+    if (async_present()) {
+      if (vrvk::runtime_shares_queue() && atlas_thread::running()) stereo_atlas_join(AtlasEmit::Flush);
+      flush_async();
+      if (vrvk::runtime_shares_queue()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (auto& slot : R.submissions) resolve_retained_submission(slot);
+        // (log only) how long the render thread waited for the worker's submit: the change's cost, per 10 s
+        static uint64_t waits = 0;
+        static double sumMs = 0, maxMs = 0;
+        static auto since = t0;
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ++waits, sumMs += ms, maxMs = std::max(maxMs, ms);
+        if (t1 - since >= std::chrono::seconds(10)) {
+          LOG("[vr] eye images submitted before the frame's end (10 s): %llu frames, the render thread waited for the "
+              "record worker's submit %.3f ms a frame on average, %.3f ms at most",
+              (unsigned long long)waits, sumMs / double(waits), maxMs);
+          waits = 0, sumMs = 0, maxMs = 0, since = t1;
+        }
+      }
+    } else {
+      flush();
+    }
   }
   // (2026-11-06) the two-eye targets rescaled in this frame paired with eye 1 again (surfaces.cpp): the TV present does
   // it, but in a standalone headset it returns before (the app's window is not shown: quest_theater::visible,

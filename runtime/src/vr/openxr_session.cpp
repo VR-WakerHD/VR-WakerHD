@@ -39,6 +39,11 @@
 #include "vr_headset.h"
 #include "vr_laser.h"       // (kLaserWidth: made with the eyes' swapchains)
 #include "vr_wrist_hud.h"   // (kWristHudWidth: made with the eyes' swapchains)
+#ifdef __ANDROID__
+#include "../overlay/android_telemetry.h"  // (clock_probe: the GPU's busy share and the CPU/GPU thermal zones)
+#include <mutex>
+#include <thread>
+#endif
 
 namespace vr::xr {
 namespace {
@@ -54,6 +59,95 @@ XrPosef identity_pose() {
 bool tracked(XrSpaceLocationFlags f) {
     return (f & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) && (f & XR_SPACE_LOCATION_POSITION_VALID_BIT);
 }
+#ifdef __ANDROID__
+// (2026-12-18, the Quest audit; log only) the CPU cores' and the GPU's clocks, the GPU's busy share and the hottest
+// CPU/GPU/SoC thermal zones, which no log had: a slow frame could not be told apart from a clock held low by heat or by
+// the runtime's CPU/GPU levels. A thread of its own at low priority (nice +10), sampling once a second and logging
+// every 10 s: nothing on the render thread (poll_perf_metrics runs between xrWaitFrame and the frame's end), nothing
+// the frame's timing waits for. Values Android does not let an app read are logged as such
+namespace clock_probe {
+struct Acc {
+    double sum = 0, lo = 0, hi = 0;
+    int n = 0;
+    void add(double v) {
+        lo = n ? std::min(lo, v) : v, hi = n ? std::max(hi, v) : v;
+        sum += v, ++n;
+    }
+    double avg() const { return n ? sum / n : 0; }
+};
+void run() {
+    host::set_thread_name("VR clocks");
+    host::lower_thread_priority();
+    using overlay::AndroidTelemetry;
+    constexpr int kCores = 16;
+    auto core_path = [](int k, const char* leaf) {
+        return std::string("/sys/devices/system/cpu/cpu") + std::to_string(k) + "/cpufreq/" + leaf;
+    };
+    // the GPU's clock: kgsl's gpuclk (Hz), else its devfreq node (Hz)
+    const char* gpuClockPaths[] = {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"};
+    const char* gpuMaxPaths[] = {"/sys/class/kgsl/kgsl-3d0/max_gpuclk", "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq"};
+    Acc cpu[kCores], gpu, busy;
+    auto since = std::chrono::steady_clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        double v = 0;
+        for (int k = 0; k < kCores; ++k)
+            if (AndroidTelemetry::number(core_path(k, "scaling_cur_freq"), v) && v > 0) cpu[k].add(v / 1000);  // MHz
+        for (const char* p : gpuClockPaths)
+            if (AndroidTelemetry::number(p, v) && v > 0) { gpu.add(v / 1e6); break; }
+        if (FILE* f = std::fopen("/sys/class/kgsl/kgsl-3d0/gpubusy", "r")) {
+            double active = 0, total = 0;
+            if (std::fscanf(f, "%lf %lf", &active, &total) == 2 && total > 0 && active >= 0 && active <= total)
+                busy.add(100 * active / total);
+            std::fclose(f);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since < std::chrono::seconds(10)) continue;
+        since = now;
+        std::string cores;
+        char part[96];
+        for (int k = 0; k < kCores; ++k) {
+            if (!cpu[k].n) continue;
+            double cap = 0;  // the clock the core may reach now (lowered by heat or the runtime's levels)
+            const bool capped = AndroidTelemetry::number(core_path(k, "scaling_max_freq"), cap) && cap > 0;
+            std::snprintf(part, sizeof part, "%scpu%d %.0f (%.0f-%.0f", cores.empty() ? "" : ", ", k, cpu[k].avg(),
+                          cpu[k].lo, cpu[k].hi);
+            cores += part;
+            if (capped) std::snprintf(part, sizeof part, ", may reach %.0f)", cap / 1000), cores += part;
+            else cores += ")";
+        }
+        std::string gpuText = "not readable";
+        if (gpu.n) {
+            double cap = 0;
+            bool capped = false;
+            for (const char* p : gpuMaxPaths)
+                if (AndroidTelemetry::number(p, cap) && cap > 0) { capped = true; break; }
+            std::snprintf(part, sizeof part, "%.0f (%.0f-%.0f%s", gpu.avg(), gpu.lo, gpu.hi, capped ? ", may reach " : ")");
+            gpuText = part;
+            if (capped) std::snprintf(part, sizeof part, "%.0f)", cap / 1e6), gpuText += part;
+        }
+        std::string busyText = "not readable";
+        if (busy.n) std::snprintf(part, sizeof part, "%.0f%% (%.0f-%.0f)", busy.avg(), busy.lo, busy.hi), busyText = part;
+        AndroidTelemetry zones;
+        zones.read();
+        std::string heat;
+        for (const auto& [name, celsius] : zones.temperatures) {
+            std::snprintf(part, sizeof part, "%s%s %.1f C", heat.empty() ? "" : ", ", name.c_str(), celsius);
+            heat += part;
+        }
+        LOG("[perf] clocks (10 s, 1 s samples; MHz average (low-high)): CPU %s; GPU %s; GPU busy %s; thermal zones %s",
+            cores.empty() ? "not readable" : cores.c_str(), gpuText.c_str(), busyText.c_str(),
+            heat.empty() ? "not readable" : heat.c_str());
+        for (auto& c : cpu) c = Acc{};
+        gpu = Acc{}, busy = Acc{};
+    }
+}
+void start() {
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(run).detach(); });
+}
+}  // namespace clock_probe
+#endif
 }  // namespace
 
 const char* state_name(State s) {
@@ -1294,6 +1388,7 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
         constexpr bool kLinuxBuild = true;
 #endif
         const bool eyeCrop = eye_crop_on(config().eyeCrop, kLinuxBuild, steamvr_);
+        eyesCropped_.store(eyeCrop, std::memory_order_relaxed);
         static int eyeCropLogged = -1;
         if (int(eyeCrop) != eyeCropLogged) {
             eyeCropLogged = int(eyeCrop);
@@ -1437,6 +1532,10 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
                 handsViews[eye] = pv[eye];
                 handsViews[eye].next = nullptr;
                 handsViews[eye].subImage.swapchain = swapchains_[kHands + (shared ? 0 : eye)].handle;
+                // (2026-12-18) his layer at the size it was written (the eye's picture's own; the compositor scales it
+                // as it does the eyes), unless the eyes are sent cropped: then the eyes' part, as before
+                const int hw = handsRectW_.load(), hh = handsRectH_.load();
+                if (hw > 0 && hh > 0 && !eyeCrop) handsViews[eye].subImage.imageRect = {{0, 0}, {hw, hh}};
                 if (shared) handsViews[eye].subImage.imageRect.offset.x += int32_t(eye) * int32_t(swapchains_[0].width);
                 const auto& hp = hands->eye[eye].pose;
                 handsViews[eye].pose.orientation = {hp.orientation.x, hp.orientation.y, hp.orientation.z, hp.orientation.w};
@@ -1827,6 +1926,11 @@ void Session::declare_thread(XrThread kind) {
 // rate is held by the GPU or the CPU. Switched on once a session, every counter the runtime has read once a second,
 // all of them logged every 10 s ("[vr] runtime counters (10 s, ...)"), the main ones kept for gpu_counters
 void Session::poll_perf_metrics() {
+#ifdef __ANDROID__
+    // (the clocks' thread: started once, here on the render thread's first frame; after that a flag test a frame)
+    static bool probing = false;
+    if (!probing) probing = true, clock_probe::start();
+#endif
     if (!perfMetricsExt_ || !session_) return;
     const uint32_t begins = sessionBegins_.load(std::memory_order_relaxed);
     if (perfMetricsSession_ != begins) {

@@ -274,6 +274,7 @@ bool min_from_env() { return env_min() != nullptr; }
 // (watch_gpu) the busy time watched for the VR log, apart from dynamic resolution's own windows
 std::atomic<bool> g_watch{false};
 BusyUnion g_watched;  // under g_busy_mutex
+double g_watchedTaken = 0;  // (the same lock) what take_watched_ns has taken: watched_total_ns
 void gpu_interval(double startNs, double endNs) {
     std::lock_guard<std::mutex> lock(g_busy_mutex);
     if (on()) g_busy.add(startNs, endNs);
@@ -284,10 +285,17 @@ void watch_gpu(bool on) {
     std::lock_guard<std::mutex> lock(g_busy_mutex);
     g_watch.store(on, std::memory_order_relaxed);
     g_watched = {};
+    g_watchedTaken = 0;
 }
 double take_watched_ns() {
     std::lock_guard<std::mutex> lock(g_busy_mutex);
-    return g_watched.take();
+    const double ns = g_watched.take();
+    g_watchedTaken += ns;
+    return ns;
+}
+double watched_total_ns() {
+    std::lock_guard<std::mutex> lock(g_busy_mutex);
+    return g_watchedTaken + g_watched.busyNs;
 }
 
 // A fixed factor of the internal resolution while dynamic resolution is off (asked for, 2026-10-31): the internal

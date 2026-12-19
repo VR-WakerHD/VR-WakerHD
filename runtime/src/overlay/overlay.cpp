@@ -2172,19 +2172,50 @@ void tab_vr() {
                  "Applies at the next start.");
             ImGui::TextDisabled("Now: %s", vr::framesynth::status().c_str());
         }
-        changed |= ImGui::Checkbox("True size (your own height)", &c.trueSize);
-        help("First person: you see from your own eye height, not Link's (about 1 m up), in his world at its normal "
-             "scale, so you stand taller than him. Only his hands are drawn, free at your controllers. Your height "
-             "comes from the headset when it tracks the floor; otherwise, and when seated, from Your height below. "
-             "Crawling, swimming and climbing still put the view at his eyes. Recentre after turning it on.");
-        if (c.trueSize)
-            changed |= ImGui::SliderFloat("Your height", &c.playerHeight, 1.0f, 2.3f, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
-        changed |= ImGui::Checkbox("Hide Link's body", &c.hideBody);
-        help("First person: only his arms, hands and whatever is in them are drawn; not his body, legs and head, nor the "
-             "shield and sword on his back. His shadow goes with his body.");
-        changed |= ImGui::Checkbox("Hide Link's arms", &c.hideArms);
-        help("First person: his arms are not drawn, his hands (and whatever is in them) are. With Hide Link's body as "
-             "well, only the hands are left.");
+        {
+            // (2026-12-16, the owner) one dropdown: Body off, Toon Link VRIK, Real VRIK (vr::body_mode)
+            int mode = int(vr::body_mode(c));
+            if (ImGui::Combo("Body", &mode, "Body off\0Toon Link VRIK\0Real VRIK\0")) {
+                vr::set_body_mode(c, vr::BodyMode(mode));
+                changed = true;
+            }
+        }
+        help("Body off: only Link's hands and what they hold are drawn, free at your controllers, your view at the height's "
+             "eyes (below). Toon Link VRIK: Link's own body, "
+             "following yours (his legs, chest and head as yours face; his arms on his shoulders, his hands at your "
+             "controllers), your view at his eyes (about 1 m up). Real VRIK: a body with a person's proportions, your view "
+             "at its eyes, in his world at its normal scale; it works the same at every height. Crawling, swimming and "
+             "climbing still put the view at his eyes. Recentre after changing it.");
+        if (vr::body_mode(c) != vr::BodyMode::ToonLink) {
+            // (2026-12-16, the owner) the height, with Body off as with Real VRIK: True Height (yours, measured) or
+            // Manual (from Link's own 1.22 m)
+            int h = c.trueHeight ? 0 : 1;
+            if (ImGui::Combo("Height", &h, "True Height\0Manual\0")) {
+                c.trueHeight = h == 0;
+                changed = true;
+            }
+            help("True Height: your actual height, measured in the game when you hold both arms straight out to your sides "
+                 "for a moment (asked for until it is; again any time to measure again), kept, so sitting, standing and "
+                 "recentring never change it. Manual: the height set below, from Link's own 1.22 m. Your view is at that "
+                 "height's eyes; with Real VRIK its body is that height too.");
+            if (c.trueHeight) {
+                if (c.bodyStature > 0) ImGui::TextDisabled("Your height: %.2f m, measured", double(c.bodyStature));
+                else ImGui::TextDisabled("Your height: not measured yet (an average adult's, %.2f m, until then)",
+                                         double(vr::kAverageStatureMetres));
+            } else {
+                changed |= ImGui::SliderFloat("Manual height", &c.bodyHeight, vr::kBodyHeightMin, vr::kBodyHeightMax, "%.2f m",
+                                              ImGuiSliderFlags_AlwaysClamp);
+                help("The height without True Height: your eye height, and with Real VRIK its body's size and proportions, "
+                     "come from it (1.22 m is Link's own height). Real VRIK's arms are still yours, measured when you hold "
+                     "both arms straight out to your sides for a moment.");
+                if (vr::body_mode(c) == vr::BodyMode::Real) {
+                    if (c.bodyStature > 0)
+                        ImGui::TextDisabled("Your arms: %.2f m shoulder to wrist, measured", double(vr::kShoulderToWristShare * c.bodyStature));
+                    else ImGui::TextDisabled("Your arms: not measured yet (an average adult's, %.2f m, until then)",
+                                             double(vr::kShoulderToWristShare * vr::kAverageStatureMetres));
+                }
+            }
+        }
         if (kShowVrAdvanced) {  // (left out of the menu: the owner's list, 2026-12-09)
         changed |= ImGui::Checkbox("Shadows on Link", &c.shadowsOnLink);
         help("Off (the default for now): no shadows are drawn on Link, his hands and what they hold (his own shadow on the "
@@ -2193,6 +2224,8 @@ void tab_vr() {
         changed |= ImGui::Checkbox("Free shield rotation", &c.shieldFreeRotation);
         help("On (the default): the shield turns with your hand, rolling and twisting with the wrist. Off: it stays "
              "upright, flush with the body, and only turns to where the controller points.");
+        }
+        // (shown again: the owner, 2026-12-12; hidden with the rest on 2026-12-09)
         {
             bool look = c.moveDirection == vr::MoveDirection::Head;
             if (ImGui::Checkbox("Move where you look", &look)) {
@@ -2201,7 +2234,6 @@ void tab_vr() {
             }
             help("On (the default): pushing the left stick forward walks Link the way your head faces. Off: he walks the "
                  "way the left controller points, so you can look around while you walk.");
-        }
         }
         // (below Hide Link's arms since 2026-11-10, asked for: "move the settings turn view with spin attack below hide
         // links arms")

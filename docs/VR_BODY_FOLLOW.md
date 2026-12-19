@@ -244,3 +244,53 @@ stick against the way Link faces now; his body turning in the side move turned t
 down, and the side move ended. On a vine wall (0x3D .. 0x40) the stick is now read against the way he faced as he took
 hold, kept until he is in any other action (`controlled_angle_hook`, `g_vineFacing`). Log: `[vr] movement: on a vine
 wall: the stick kept to the way Link faced as he took hold (N degrees)`. `WWHD_VR_VINE_LATCH=0`: his facing now.
+
+## One moment, one source (an audit, 2026-12-16)
+
+The owner: "my sword was randomly flickering back and forth". A recorded run had it: six standing turns of 56 to 116
+degrees with the sword out, each one a step where both hands were drawn 22 to 39 units off the controllers and back the
+next. The turn about his eyes (room_scale_move, in link_executing) moves his position at once; his eye offset is turned
+with him only in link_executed, after his logic. link_arms, between the two, aimed the hands from the moved position
+plus the old offset: the eye point off by the turn's move for that step. An audit then looked for every other place
+where one thing was worked out from state of two different moments, or the same thing two ways. Fixed:
+
+| What | Was | Now |
+|---|---|---|
+| The hands' eye point on a turn step (link_arms) | moved position + old offset | less the turn's move (`turned_about_eyes_move`) |
+| The walls' eye point on a turn step (`eyes_now`: the walk, the back slide, the view's wall lean) | the same mismatch | the same fix |
+| The hands' eye point (`step_head`) | none of the view's limits: through a wall the view stopped and the hands and the sword's hit capsules went on, up to 1 m | the view's own: the walls' lean, leaning back, the floor (`view_floor`, one rule for both) |
+| The turn about his eyes while the view was held or gliding after a game turn | turned the held point, then dropped the hold in one step (a jump) | turns about his own eyes; the hold or glide carries on |
+| The hold point set in a step that also turned him about his eyes | moved position + old offset | where the view was |
+| An arm going to the animation (walking backwards, ledges, ladders, carrying, spins) | the frames went on pulling its hand to the controller from the last tracked targets; on its return the first blend came from a target seconds old (a one-frame flick) | its targets end; it starts afresh |
+| The room walk's "taken" after the back slide moved him in the same step | the slide counted against the walk: Link and the view crept walking backwards | the walk measured alone (`moved_after_walk`) |
+| The hand's target when his body is drawn at the new step (t = 1) | the controller's offset against the targets blended at the pass's phase | at the phase the body is drawn at |
+| The VR menu closed with B | the game ran in that pass and read B still held: a sword cut every close (left-handed, Y's item) | buttons held as it closes are no one's until let go (`g_menuHeldSwallow`) |
+| A thrust's forward, the hammer's side swing | the stick in your head's frame, Link facing your body: a side cut | in his own facing (`stick_in_link_frame`) |
+| A snap turn's step | the stick's frame taken before the turn: one step the old way | turned with it |
+| The bow's laser | from the arrow of the pass before (written later in the pass) | along the arrow's line, set as the bow is drawn (`bow_laser_drawn`), as the hookshot's |
+| The bow shot's rumble, left-handed | the other controller | the one whose trigger shot |
+| A teleport (400 units or more in a step) | the view blended across it while his model was cut to the new place | not blended either |
+
+Checked and consistent: the threads (link_executed, link_arms and every pass's frame_correct on the game thread under
+g_mutex), the swing detector across the menu, the hookshot's aim (its drawn barrel), the back slide's direction, the
+shield and item wheel's poses (one pad read), items placed from the drawn hand (every draw placed in the recorded runs:
+"held: placed in 900 draws", "from the last pass's carried on 0"). Left as they are (small, by design or not seen):
+the body estimate one step behind your head's turn (its smoothing), the walk's eye point taking the whole pending walk
+where his collision stops him short (a few cm), items drawn fresh as they are taken out floating off the hand for two
+frames, the sword's 3 cm grip offset turned by the pass's controller (under half a unit).
+
+### After the first headset run (2026-12-17)
+
+The run confirmed the turn fix (hands within 0.4 units of their neighbours on turn steps, 32 before) and showed three more:
+
+- **The menu's B still cut.** The paused passes read the controllers too, the overlay blanks them only while it is open,
+  and it closes itself on B in the middle of a pass: a read after that in the same pass gave the game B. The buttons are
+  now taken out from the menu's opening until each is let go (`swallow_menu_held`), not from its close.
+- **The sword struck back (0x5A): both hands swung behind the view for a quarter of a second.** The game turns his heading
+  180 degrees at once to throw him back, his animation still facing forwards. "Facing away from you" was judged by the
+  heading; now by the line of his shoulders as posed (that recoil: 19 of 19 steps away by his heading, 0 by his
+  shoulders); since later that day the arms stay on the controllers whichever way he faces. And the body IK's turns, kept from his heading, went round with it and were eased back; a turn of his
+  heading that is not yours now leaves him drawn the way he was (`DrawnFacing`).
+- **Sideways at speed a knee bent backwards** (29 % of the fast sideways steps): the recorded run's knee was taken from
+  the hip, thigh swing and all, against a stride running sideways. Now its bend off the cycle's own leg line, turned with
+  his hips (`run_pose`): with that run's recorded stride, 47 to 52 % of a sideways loop before, 0 now; forwards the same.

@@ -112,7 +112,9 @@ void draw(std::vector<uint8_t>& px, bool bgra) {
 
 void set_laser(const LaserView& v) {
     std::lock_guard<std::mutex> lock(g_viewMu);
+    const uint64_t serial = g_view.serial + 1;
     g_view = v;
+    g_view.serial = serial;
 }
 bool laser_view(LaserView& out) {
     std::lock_guard<std::mutex> lock(g_viewMu);

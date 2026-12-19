@@ -52,6 +52,7 @@
 #include "mods/item_icons.h"
 #include "mods/story_item_buttons.h"
 #include "runtime.h"
+#include "savestate.h"
 #include "screenshot.h"
 #include "vr.h"
 #include "vr_arm.h"
@@ -60,6 +61,9 @@
 #include "vr_chart_copy.h"
 #include "vr_head.h"
 #include "vr_ik.h"
+#include "vr_link_rig.h"
+#include "vr_body_estimate.h"
+#include "vr_gait_clips.h"
 #include "vr_locomotion.h"
 #include "vr_swing.h"
 #include "vr_sword_motion.h"
@@ -378,6 +382,23 @@ SwingDetector g_swing;
 // the sword hand's sword, measured at the headset's frame rate (docs/VR_SWORD_COMBAT_PLAN.md, stage 1)
 SwordMotion g_swordMotion;
 BladeSwing g_bladeSwing;  // (vr.swordPlayerOnly) real swings of the blade, not light movements (vr_sword_motion.h)
+// (vr.swordPlayerOnly) the logic step of the hand's last full thrust (SwingDetector: the hand pushed forward along the
+// blade, not rising, not heading down, the blade not turning), 0 none. For kThrustCutSteps after it:
+// - the first cut beginning is the thrust's (g_handThrustLabelled then): a hard thrust moves the blade fast across itself
+//   as the wrist turns, and BladeSwing took it for a slash (2026-12-15, the owner's log of Orca's training: all 9 thrusts
+//   a full thrust of the hand, each cut right, left or vertical). The blade's cut begins 2 to 8 steps after the hand's
+//   full thrust (two logs, hard and gentle thrusts), the blade still moving as the hand stops;
+// - the upward rule (UpwardLatch) does not stop it: the wrist tipping the blade up before a thrust was judged an upward
+//   swing, and its settle blocked the thrust's cut (3 of the 9 never cut). The rule itself is unchanged; the thrust's own
+//   check already refuses a rising path, so an upward swing is never this.
+// The hand's next swing starting clears it: a slash after a thrust is a slash
+std::atomic<uint64_t> g_handThrustStep{0};
+std::atomic<bool> g_handThrustLabelled{false};
+constexpr uint64_t kThrustCutSteps = 10;
+inline bool hand_thrust_recent(uint64_t step) {
+    const uint64_t t = g_handThrustStep.load(std::memory_order_relaxed);
+    return t && step >= t && step - t <= kThrustCutSteps;
+}
 int g_physicalBaseAtp = 1;
 // (2026-12-03, vr.swordUpwardSwings) this step's swing moving more up than across or forward (rising): off, such a
 // swing does not cut. (The upward push, by speed, the edge and the Deku Leaf's gust, removed 2026-12-03 at the owner's
@@ -575,6 +596,140 @@ int16_t g_angleOffset = 0;
 bool g_haveAngleOffset = false;
 // arms: tracking weight per Link arm (0 animation .. 1 controller), and whether this Link's arms check out
 float g_armWeight[2] = {0, 0};
+// each arm as last posed on the controller, in Link's own frame (his position and heading at that step): what it fades
+// from when it stops being tracked, so the fade-out is a blend as the fade-in is (link_arms)
+struct ArmLastPose {
+    bool valid = false;
+    uint32_t link = 0;
+    bool clavicle = false;  // (the clavicle was written too: g_claviclesOk)
+    Joint joints[4];        // clavicle, upper arm, forearm, hand
+};
+ArmLastPose g_armLast[2];
+// (body IK, docs/VR_BODY_IK.md "The body capture") WWHD_VR_CAPTURE_BODY=<file> (1: captures/body.wwvrbody): every
+// logic step link_arms runs, the headset and controllers (tracking space), the mapping into the game, Link's place,
+// action and arm weights, and all his joint matrices twice: as his animation (and the game's foot IK) left them, and as
+// the VR code left them. One run gives what an offline replay of the body IK needs; off, nothing is read or written
+struct BodyCapture {
+    FILE* f = nullptr;
+    bool tried = false;
+    uint16_t animN = 0;
+    float anim[64 * 12];
+    uint64_t records = 0;
+    // (version 3) his body as last drawn (frame_correct_pose's result: the neck fit, the stepping feet, True size's
+    // rebuild, the arms re-aimed) and the view's head it was drawn for (game space); a drawn frame, not the step
+    std::mutex drawnMutex;
+    uint16_t drawnN = 0;
+    float drawn[64 * 12];
+    float drawnHead[7] = {};
+};
+BodyCapture g_bodyCapture;
+FILE* body_capture_file() {
+    if (g_bodyCapture.tried) return g_bodyCapture.f;
+    g_bodyCapture.tried = true;
+    const char* p = std::getenv("WWHD_VR_CAPTURE_BODY");
+    if (!p || !*p || std::strcmp(p, "0") == 0) return nullptr;
+    const char* path = std::strcmp(p, "1") == 0 ? "captures/body.wwvrbody" : p;
+    g_bodyCapture.f = std::fopen(path, "wb");
+    if (!g_bodyCapture.f) {
+        LOG("[vr] body capture: could not open %s", path);
+        return nullptr;
+    }
+    const char magic[8] = {'W', 'W', 'V', 'R', 'B', 'O', 'D', 'Y'};
+    // (2: the body estimate after the joints; 3: the body as last drawn, and its view's head; 4: the held item, his body's
+    // draws since the step before and how many the frame pass corrected)
+    const uint32_t version = 4;
+    std::fwrite(magic, 1, 8, g_bodyCapture.f);
+    std::fwrite(&version, 4, 1, g_bodyCapture.f);
+    LOG("[vr] body capture: writing every logic step to %s (tools/vr/body_capture.py reads it)", path);
+    return g_bodyCapture.f;
+}
+// (body IK phase 2, docs/VR_BODY_IK.md "Pose estimation") Link's body estimated each step from the headset and hands:
+// logged and captured, not applied
+body::Estimator g_bodyEst;
+float g_bodyChestTurn = 0;  // (phase 3) the chest's turn from his facing applied this step: the shoulders' frame
+// (body IK, docs/VR_BODY_IK.md "Whose body") Whether his drawn body is yours this step: driven by your head and hands, his
+// feet on the ground stepping after it, or the game's animation. One table by the game's own procedures (their numbers
+// read from each daPy_lk_c::proc*_init's call of the common init, 023DFDD8: all 167; body_yours_proc), not per item: the
+// rules it replaces were lists that missed whatever was not on them (every item aim, the sword's cuts) and two of them
+// were labelled wrongly (8 and 9 as the sword's cuts are AtnActorWait/Move, locked on; 0x6D as a turn-round is
+// GuardSlip). "Fix the root cause don't give me this blind patch work" (the owner, 2026-12-16)
+bool body_yours_proc(uint32_t proc, uint32_t link);
+bool g_bodyYours = false;  // this step: the body IK active and body_yours_proc
+// this step: his animation walks his legs (his animated feet move against him while he travels: Move, the lock-on
+// walks, the aims' walks); then they are the game's, as walking was. Otherwise his feet stay planted and step after his
+// body whatever moves it (the room-scale walk, the stick while aiming, a turn): measured in the recorded sessions, he
+// travelled with his animated feet still in 52 % of his moving time standing, 89 % aiming the bow, 55 % the hookshot,
+// 0 % walking (Move)
+bool g_animWalks = false;
+// (body IK, docs/VR_BODY_IK.md "Running") his own run, recorded from the game's Move animation at each step
+body::RunRecorder g_runRecorder;
+float g_bodyIkWeight = 0;   // (phases 3 and 5) how far the body IK's turns and crouch are in, 0 .. 1 (faded)
+// (phases 3 and 5) how far they moved his head joint this step: taken back out of what the view measures from his head
+// (link_executed: his eyes' height and place), so the view never follows them, and they never feed themselves through it
+Vec3 g_bodyIkHeadMove{};
+// (body IK, vr.bodyIk with vr.trueSize: docs/VR_BODY_IK.md "True size") how much bigger his drawn body is, so it is
+// yours: the view's eye height above his feet (your own in True size) over his own standing eye height; 1 otherwise,
+// and in the postures where the view goes to his eyes (crawling, swimming, climbing: the eye height follows his there)
+// Whether the body IK is on (docs/VR_BODY_IK.md): its own setting, or True size with his body shown (the owner,
+// 2026-12-16: "if True Size is selected and the hide body isn't selected, then it should just use Body IK"). True size
+// with his body hidden is True size as it was: body and arms hidden, the hands free at the controllers
+bool body_ik(const Config& c) { return c.bodyIk || (c.trueSize && !c.hideBody); }
+// (phase 6, docs/VR_BODY_IK.md "While he moves") While his animation walks his legs (g_animWalks): his legs his
+// animation's way, his chest this share of the way to yours (at most 45 degrees), his head to your view. One share in
+// every action (2026-12-16, the owner: one body model, "only time they should change is between true height on and
+// off"): walking's, 0.3. It was by action until then: aiming walks all the way, locked on half, a cut's lunge none
+constexpr float kBodyIkWalkChestShare = 0.3f;
+// (body IK) His body yours (g_bodyYours) in every action he is on his feet and doing it himself: standing and walking
+// (Scope 0 .. AtnActorMove 9, WaitTurn 0x17, MoveTurn 0x18), the sword's cuts (CutA 0x41 .. CutKesa 0x4A, CutReverse
+// 0x5A), a picked-up weapon's and the Skull Hammer's swings (0x4B .. 0x54), holding and carrying (GrabReady 0x6E ..
+// GrabRebound 0x75), the grappling hook's aim (RopeSubject 0x76), the boomerang and hookshot (0x80 .. 0x84), the bow
+// (0x94, 0x95), the Wind Waker (0x9A .. 0x9D), the Iron Boots (0xA1), bottles and bait (0xA3 .. 0xA8). The game's pose
+// in the rest: side steps (0x0A, 0x0B), crouching and crawling (0x0C .. 0x12), hiding at walls (0x13 .. 0x16), slips,
+// slides, rolls, jumps, falls and landings (0x19 .. 0x2A), hanging, pushing and pulling, swimming, ladders and climbing
+// (0x2B .. 0x40), spin attacks (0x55 .. 0x59), jump attacks, damage and the guard's slip (0x5B .. 0x6D), the rope
+// (0x77 .. 0x7F), the hookshot's flight (0x85), the boat and the Deku Leaf (0x86 .. 0x93), tornadoes and whirlpools
+// (0x96 .. 0x99), ice (0x9E .. 0xA0). And the game's while he carries a pot, barrel or rock overhead: it sits the
+// carried actor on his hands right after his joints (a bomb is in your hand)
+bool body_yours_proc(uint32_t proc, uint32_t link) {
+    if (proc <= 0x09 || proc == 0x17 || proc == 0x18) return true;
+    if ((proc >= 0x41 && proc <= 0x54) || proc == 0x5A) return true;
+    if (proc >= 0x6E && proc <= 0x75) return !carries_overhead(link) || carried_bomb(link) != 0;
+    if (proc == 0x76 || (proc >= 0x80 && proc <= 0x84) || proc == 0x94 || proc == 0x95) return true;
+    if ((proc >= 0x9A && proc <= 0x9D) || proc == 0xA1 || (proc >= 0xA3 && proc <= 0xA8)) return true;
+    return false;
+}
+// (the drawn frames set it, frame_correct_pose: his standing neck base scaled to yours, docs/VR_BODY_IK.md "The neck")
+float g_trueSizeScale = 1.0f;
+// (2026-12-16, the owner: "when we set our own height in Real VRIK ... use the height selected but still detect our own
+// arm length") Real VRIK's arms are always yours, shoulder to wrist: a person's of your measured stature
+// (body::kHumanShoulderToWrist, the arms held out; an average adult's until then), with True Height or a height set
+static_assert(body::kHumanShoulderToWrist == kShoulderToWristShare, "the menus' arm share and the body's");
+float your_arm_metres(const Config& c) { return body::kHumanShoulderToWrist * true_size_stature(c.bodyStature); }
+float true_size_body_scale(const Config& c) {
+    if (!(c.trueSize && body_ik(c))) return 1.0f;
+    // (his legs' factor as rebuilt, body::human_factors: x1.39 at 0.8 m to x4.0 at 2.3 m, x2.97 at 1.71. Clamped to 2.5
+    // until 2026-12-16, which over 1.44 m made his crouch deeper than yours, by 19 % at 1.71 m; only a sanity range now,
+    // so Real VRIK is the same at every height)
+    return std::isfinite(g_trueSizeScale) ? std::clamp(g_trueSizeScale, 0.5f, 6.0f) : 1.0f;
+}
+// Your neck from your head (the owner, 2026-12-16: "everything should still line up correctly to the players actual
+// head"; "I want data and proof"): the base of your neck (C7), the pivot the head turns about, is 12.5 cm below and
+// about 9 cm behind your eyes in the head's frame (research_notes/Link VR body IK research/human_sagittal_geometry.md:
+// eye to C7 12.5 +- 1.3 cm down, ANSUR II 2012; eye 7.0-7.6 cm ahead of the ear, NASA RP-1024 Vol II; ear to C7 at the
+// craniovertebral angle 50 +- 5.2 degrees, Titcomb 2024, about 9 cm). As your head turns or tilts your eyes move round
+// it and it stays. kSkullBase* (the skull's base: 10 below, 8 behind) measures a crouch, where tilting must not count.
+// Metres; the camera is your eyes
+constexpr float kNeckPivotBelowEyes = 0.125f, kNeckPivotBehindEyes = 0.09f;
+constexpr float kSkullBaseBelowEyes = 0.10f, kSkullBaseBehindEyes = 0.08f;
+
+body::Inputs g_bodyIn;
+body::Estimate g_bodyEstimate;
+void capture_put(FILE* f, const float* v, size_t n) { std::fwrite(v, sizeof(float), n, f); }
+void capture_pose(FILE* f, const Pose& p) {
+    const float v[7] = {p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z,
+                        p.orientation.w};
+    capture_put(f, v, 7);
+}
 float g_detachWeight = 0;  // vr.detachedArms eased: 0 the arms held to Link's shoulders .. 1 detached
 uint32_t g_armsCheckedLink = 0;
 uint32_t g_armsPosedLink = 0;  // the Link whose hands' frames were measured from a clear pose (link_arms)
@@ -601,6 +756,15 @@ std::atomic<bool> g_hhWantsHands{false};  // the handheld GamePad out in first p
 // only when no pass has for 100 ms
 std::chrono::steady_clock::time_point g_laserPassAt{};
 std::atomic<uint64_t> g_passSerial{0};  // counts the passes (camera overrides): the wrist displays' per-pass cache
+// (diagnostics, 2026-12-16: "the body is see through" with the bow, his skeleton the same size as with the sword) his
+// body model's draws: how many a pass, and how many the per-frame pass (frame_correct_pose) carried to its end. A draw
+// it did not correct would be the game's own pose at his own size. Logged with the game's draw state by link_arms
+struct BodyDrawDiag {
+    std::atomic<uint32_t> calls{0}, corrected{0}, maxPerPass{0}, inPass{0};
+    std::atomic<uint32_t> totalCalls{0}, totalCorrected{0};  // (never reset: the capture's per-step counts)
+    std::atomic<uint64_t> pass{~0ull};
+};
+BodyDrawDiag g_bodyDrawDiag;
 // (diagnostics, WWHD_VR_TRACE_LAG=1) each hand's IK target at the last two logic steps and its scale from the
 // controller's offset to the target: how far the drawn hand (from the steps) trails the controller at each frame
 // Also what the arms re-aim from every frame (frame_correct): the two steps' targets and the controller's orientation
@@ -619,6 +783,7 @@ struct LagTrace {
 struct FrameHand {
     bool valid = false;
     Vec3 delta;
+    Vec3 at;  // the controller's place in the game this pass, as you see it: where the hand is drawn
     Quat turn;
     // the hand's turn now: as posed at the last step, turned by the controller's turn since that step. Not from the
     // drawn blend of two steps' hands: when Link's facing jumped (a full turn of the body: 136 degrees in a step,
@@ -657,6 +822,9 @@ enum { kLockBlade, kLockHilt, kLockShield, kLockCount };
 HandLock g_locks[kLockCount];
 DrawnHand g_drawnHandPrev[2];  // each hand as drawn the pass before g_drawnHand's (its last move: lock_target)
 struct LockPlaced { int fresh = 0, carried = 0, none = 0; } g_lockPlaced;  // passes (the input summary's log)
+// how many times its length an arm is drawn to end at its controller (the owner's rule, 2026-12-17: the hand is always at
+// the controller, the arm follows; 2.2 at the step and 1.5 and 1.25 a frame until then, the hand short of it past those)
+constexpr float kHandStretchMax = 4.0f;
 constexpr float kFrameHandCut = 200.0f;  // game units: a controller this far from its arm's blend is a cut, not a lag
 int g_frameHandFar = 0;          // passes a hand was not re-aimed: its controller kFrameHandCut or more from its blend
 float g_frameHandFarMax = 0;
@@ -710,7 +878,33 @@ struct WeaponGrip {
 struct WeaponPlaced { int fresh = 0, stale = 0, none = 0; } g_weaponPlaced;  // passes (the input summary's log)
 // this pass's turn of Link's body by the stick since the step drawn (g_head.turn_total), for what he holds away from his
 // hands
-struct BodyTurn { bool valid = false; Vec3 pivot; Quat rot; uint64_t serial = ~0ull; } g_bodyTurn;
+// his body's move this pass (frame_correct_pose): the stick's turn about the eyes, then `shift` (kept behind the eyes)
+// (and, body IK in True size, first scaled by `scale` about `scalePivot`: his body yours)
+struct BodyTurn {
+    bool valid = false;
+    Vec3 pivot;
+    Quat rot;
+    uint64_t serial = ~0ull;
+    Vec3 shift;
+    float scale = 1.0f;
+    Vec3 scalePivot, scaleTo;  // (True size: what is on his back moved from his back's place to the rebuilt one)
+} g_bodyTurn;
+// the most his drawn body is moved back behind the eyes (units; facing straight away from the view it is twice the eyes'
+// distance in front of his head, about 37)
+constexpr float kMaxViewShift = 45.0f;
+// (body IK phase 7) The Skull Hammer's handle, from just past its root to short of its head, in the drawn sword hand's
+// frame (learned as the hammer is drawn, frame_correct_pose). His off hand holds it where your off hand touches it with
+// the grip pressed, until the grip is let go (the owner, 2026-12-16: "his second hand must touch the hammer and press
+// grip")
+struct HammerGrip {
+    bool valid = false;
+    Vec3 from, to;  // the handle's two ends, in the sword hand's frame
+} g_hammerGrip;
+constexpr float kHammerHandleFrom = 2.0f, kHammerHandleShortOfHead = 6.0f;  // units along the shaft
+// the off hand's grip button held on the hammer: not its own binding while it holds (as g_liftGripClaim)
+bool g_hammerGripClaim = false;
+// how much nearer than the eyes' distance in front of his head his head may come along the view before the body moves
+constexpr float kViewShiftSlack = 8.0f;
 // each hand joint's straight-wrist direction in its own frame (per kArmJoints set): the forearm's direction (elbow to
 // wrist) as the idle pose holds the hand, i.e. the hand in line with the forearm
 Vec3 g_wristStraight[2] = {{0, 0, 1}, {0, 0, 1}};
@@ -988,6 +1182,16 @@ Joint read_joint(uint32_t mtx, int j) {
     return joint_from_matrix(m);
 }
 bool same(Vec3 a, Vec3 b) { return length(a - b) < 1e-4f; }
+uint32_t save_base();
+// the shield the save has equipped (mSelectEquip[1]: 0x3B Hero's, 0x3C Mirror, 0xFF none). Link's draw (02405098) reads
+// this byte: with none it still places and calculates the Hero's Shield model on his hand, only not drawn, so the
+// model's place alone does not say he holds one. No save to read (title, a save not loaded yet): as before, trusted.
+constexpr uint32_t kSaveSelectShield = 0x2F;
+constexpr uint8_t kNoShield = 0xFF;
+bool shield_equipped() {
+    const uint32_t b = save_base();
+    return !b || ld8(b + kSaveSelectShield) != kNoShield;
+}
 // the bow's place in the hand from the game's aiming pose (measure_held; docs/VR_AIMING.md, "The bow's turn in the hand")
 struct BowHold { bool valid = false; Quat rot; Vec3 pos; } g_bowHold;
 constexpr int kBowSettle = 5;
@@ -1027,7 +1231,7 @@ void measure_held(uint32_t link) {
     {
         uint16_t sn = 0;
         const uint32_t sm = matrices_of(ld32(link + kShieldModel), sn);
-        if (sm && sn <= 32) {
+        if (sm && sn <= 32 && shield_equipped()) {
             const Joint sr = read_joint(sm, 0), h = read_joint(body, kArmJoints[1][2]);
             if (hadShield && same(sr.pos, g_held.shieldPlaced)) {
                 g_held.shieldOnHand = true;  // as the draw left it: the attachment measured before
@@ -1360,8 +1564,16 @@ bool running() { return vr::active(); }
 constexpr float kFacingJump = 20.0f * 3.14159265f / 180.0f;
 // ---- the VR menu (docs/VR_MENU.md): the left stick's click opens the settings on the headset's panel, the game paused
 std::atomic<bool> g_menuOpen{false};
+// (2026-12-16, 17, the owner's logs: each close of the menu with B was a sword cut) The buttons pressed while the VR menu
+// is open are not the game's, nor VR's own uses of them, until each is let go (B that closed it, A on its last item, a
+// trigger). From the menu's opening, not from its close: the paused passes read the controllers too, the overlay blanks
+// them only while it is open, and it closes itself on B in the middle of a paused pass: a read after that in the same
+// pass gave the game B before menu_pause_pass knew of the close (blocked from there, 2026-12-16, Link still cut)
+uint32_t g_menuHeldSwallow = 0;  // (game thread, g_mutex) actions held over from the menu
+uint32_t g_inputRawHeld = 0;     // (likewise) the actions as the controllers were last read, none taken out
 std::atomic<bool> g_menuRequest{false};  // the click asked for it (filter_pad); opened at the next pass's start
 bool g_menuClickHeld = false;  // (the click is held: one toggle per press)
+bool g_menuOpeningClick = false;  // (the click that opened the menu, not let go yet: the right one with it is the recentre)
 // (a half-second hold to open it, 2026-10-31, was taken back the same day: in the headset a click no longer opened the
 // menu at all, as far as the player could tell. One click opens it, one closes it, as before)
 float g_gripMax[2] = {};  // the grips' highest values (input summary)
@@ -1904,6 +2116,16 @@ void recenter(const xr::Views& v) {
 }
 
 // the head's pose in the game world for located views (game units): first-person play (HeadController::first_person)
+// the lowest the first-person view may be with his eyes at `eyes` and his feet at `feet`: never under the ground he
+// stands on (crawling, at most half the eyes' height above his feet), and in the water above its surface (Steam Frame
+// video, 2026-11-03: swimming, the eyes sat at the surface, half the view a flat sheet of water, and dipped under it into
+// the black the game never draws below the sea). One rule for the drawn view (head_in_game) and the step's (link_arms)
+float view_floor(Vec3 eyes, float feet) {
+    float floor = g_link.valid && std::isfinite(feet) && eyes.y > feet
+                      ? feet + std::min(kViewAboveFeet, 0.5f * (eyes.y - feet)) : -INFINITY;
+    if (g_link.valid) floor = above_water(floor, feet, g_link.waterY);
+    return floor;
+}
 Pose head_in_game(const xr::Views& v, const Config& c) {
     const float t = interp::pass_t();  // (the anchor's blend of Link's position, the origin's with it)
     // test captures only: WWHD_VR_TEST_PITCH=degrees looks down that much (the headset may lie level on a desk)
@@ -1922,21 +2144,25 @@ Pose head_in_game(const xr::Views& v, const Config& c) {
     // his eyes are low, so at most half their height above his feet
     const Vec3 eyes = anchor();
     const float feet = t < 1.0f ? g_link.prevPos.y + (g_link.pos.y - g_link.prevPos.y) * t : g_link.pos.y;
-    float floor = g_link.valid && std::isfinite(feet) && eyes.y > feet
-                      ? feet + std::min(kViewAboveFeet, 0.5f * (eyes.y - feet)) : -INFINITY;
-    // and, in the water, above its surface (Steam Frame video, 2026-11-03: swimming, the eyes sat at the surface, half
-    // the view a flat sheet of water, and dipped under it into the black the game never draws below the sea)
-    if (g_link.valid) floor = above_water(floor, feet, g_link.waterY);
+    // (and, in the water, above its surface: view_floor)
+    const float floor = view_floor(eyes, feet);
     const Pose fp = g_head.first_person(head, eyes, facing, t, c.heightOffset, c.maxHeadOffset, world_scale(), leanBack, floor);
     set_turn_pivot(g_map.origin, std::min(c.maxHeadOffset, g_head.wall_lean()));  // (generated frames: the turn's pivot)
     return fp;
 }
 const char* stage_name() { return reinterpret_cast<const char*>(mem::ptr(play() + kPlayStage)); }
 
+// takes the menu's buttons (g_menuHeldSwallow) out of the actions; `read`: the controllers were read now (a kept read,
+// within 4 ms of the last, can be from before a press the menu's own read had: it lets nothing go)
+void swallow_menu_held(bool read) {  // g_mutex held
+    if (g_menuOpen.load()) g_menuHeldSwallow |= g_inputRawHeld;
+    else if (read) g_menuHeldSwallow &= g_inputRawHeld;
+    g_input.held &= ~g_menuHeldSwallow;
+}
 void sync_input_locked(const Config& c) {
     const auto now = std::chrono::steady_clock::now();
     // the pad is read several times per frame: sync the actions at most every 4 ms
-    if (now - g_lastInput < std::chrono::milliseconds(4)) return;
+    if (now - g_lastInput < std::chrono::milliseconds(4)) return swallow_menu_held(false);
     const float dt = std::chrono::duration<float>(now - g_lastInput).count();
     g_lastInput = now;
     xr::InputState in;
@@ -1952,6 +2178,7 @@ void sync_input_locked(const Config& c) {
     lastPoseTime = poseTime;
     if (!session().sync_input(poseTime, c.leftHanded, in)) {
         g_input = {};
+        g_inputRawHeld = 0;
         g_gripLatch[0] = g_gripLatch[1] = GripLatch{};  // no input: the hands open (no stuck fist)
         return;
     }
@@ -2005,6 +2232,8 @@ void sync_input_locked(const Config& c) {
         g_trackLost[h] += g_input.hand[h].active && !in.hand[h].active;
     }
     g_input = in;
+    g_inputRawHeld = in.held;
+    swallow_menu_held(true);
     // the controllers' pointing ray (aim pose) in their grip frame (fixed per controller and runtime): its pitch above
     // the line through the fist and its yaw, logged once per hand (docs/VR_HELD_ITEMS.md, the blade's direction)
     {
@@ -2144,6 +2373,14 @@ void sync_input_locked(const Config& c) {
                 last = now;
             }
         }
+        // (the thrust's head check, below: the head where the hand's swing began)
+        static bool thrustHeadKnown = false;
+        static Vec3 thrustHeadStart;
+        if (e.started) {
+            xr::Views hv;
+            thrustHeadKnown = game_views(display_time(), hv) && finite(hv.head.position);
+            if (thrustHeadKnown) thrustHeadStart = hv.head.position;
+        }
         if (e.started) {  // (the jump attack: a downward swing begun with the hand above the head)
             xr::Views sv;
             // (kJumpAttackAbove over the head: at head height, an ordinary overhead chop was taken for the jump attack
@@ -2193,6 +2430,25 @@ void sync_input_locked(const Config& c) {
         // (the player-only sword, vr.swordPlayerOnly) first person with the sword: a full swing presses nothing; the
         // tracked blade does the cutting (link_executed). Logged, as proof it ran
         const bool playerOnly = c.swordPlayerOnly && first_person_play() && !g_held.hammer;
+        if (e.started) g_handThrustStep.store(0, std::memory_order_relaxed);
+        if (e.full && playerOnly && e.fullKind == SwingKind::Thrust) {
+            // (asked for, 2026-12-15: the arm's push, not a step) the hand's path less the head's since the swing began,
+            // forward of the body: a step or a lean forward with the sword held out moves both and is no thrust. From
+            // kThrustArmForward of the arm's own push (the thrust check's own distance); the head not read: as before
+            constexpr float kThrustArmForward = 0.08f;
+            float armForward = -e.fullPath.z;
+            xr::Views hv;
+            if (thrustHeadKnown && game_views(display_time(), hv) && finite(hv.head.position))
+                armForward -= -rotate(yaw_quat(-g_bodyYaw), hv.head.position - thrustHeadStart).z;
+            if (armForward >= kThrustArmForward) {
+                g_handThrustLabelled.store(false, std::memory_order_relaxed);
+                g_handThrustStep.store(interp::logic_steps(), std::memory_order_relaxed);
+            } else {
+                LOG("[vr] swing: a full thrust at step %llu not the arm's: the hand %.2f m forward, the arm %.2f (from %.2f; "
+                    "the head moved with it)", (unsigned long long)interp::logic_steps(), double(-e.fullPath.z),
+                    double(armForward), double(kThrustArmForward));
+            }
+        }
         if (e.full && playerOnly)
             LOG("[vr] swing: a full %s at step %llu: your blade cuts, no game attack (vr.swordPlayerOnly)",
                 e.fullKind == SwingKind::Thrust ? "thrust" : e.fullKind == SwingKind::Vertical ? "downward swing" : "side swing",
@@ -4339,6 +4595,7 @@ CameraOverride::CameraOverride(uint32_t cam) {
                 const Vec3 now = head.position + offset * lag.k;
                 const Vec3 drawn = lerp(lag.prev, lag.cur, t);
                 f.delta = now - drawn;
+                f.at = now;
                 const Quat ctrlNow = to_game_orientation(g_map, g_input.hand[side].aim.orientation);
                 f.turn = normalize(ctrlNow * conjugate(slerp(lag.prevRot, lag.curRot, t)));
                 f.haveHandNow = lag.haveHand;
@@ -4346,7 +4603,9 @@ CameraOverride::CameraOverride(uint32_t cam) {
                 // (more: a cut or a teleport, not a lag. At 40, running while turning the view went past it (68 to 70
                 // units measured in the headset), and those passes drew the hand, and the sword in it, as the animation
                 // has it: the sword flickered; cuts and teleports are hundreds of units and more)
-                f.valid = finite(f.delta) && length(f.delta) < kFrameHandCut;
+                // (2026-12-17: where the hand is drawn at the controller's own place, f.at, none of it is measured from the step)
+                const bool atController = body_ik(c) || c.trueSize || c.detachedArms;
+                f.valid = finite(f.delta) && (atController || length(f.delta) < kFrameHandCut);
                 if (!f.valid && finite(f.delta)) {  // (diagnostics: such passes draw the hand as the animation has it)
                     ++g_frameHandFar;
                     g_frameHandFarMax = std::max(g_frameHandFarMax, length(f.delta));
@@ -4539,6 +4798,7 @@ const uint32_t kNormalCutAtParam = GC(0x023E5B0C);    // daPy_lk_c::setNormalCut
 const uint32_t kEnemyWeaponAtParam = GC(0x023ED2CC);  // daPy_lk_c::setEnemyWeaponAtParam(link, strong)
 const uint32_t kDeleteEquipItem = GC(0x023DC7AC);     // daPy_lk_c::deleteEquipItem(link, sound)
 constexpr uint32_t kCutRight = 3, kCutLeft = 4, kCutThrust = 2;  // procCutR_init / procCutL_init's cut types; 2: procCutF's (CUT_TYPE_CUT_F)
+constexpr uint32_t kCutVertical = 1;  // procCutA_init's (023E5F88: setNormalCutAtParam(link, 1)), the vertical slash
 
 // ---- the Skull Hammer's swing (vr_sword.h, docs/VR_SKULL_HAMMER.md)
 constexpr uint32_t kFrameCtrlUnder = 0x5898;  // daPy_lk_c::mFrameCtrlUnder[0] (J3DFrameCtrl: mRate +0, mFrame +4)
@@ -4576,6 +4836,18 @@ void hammer_windup(uint32_t link, uint64_t step) {
         (unsigned long long)step, (unsigned long long)g_hammerPressStep,
         k.endAnimation ? "its windup ended" : "moved to its hits");
 }
+// (an audit, 2026-12-16) a stick meaning `st` (x right, y forward) in Link's own facing, as the game reads its stick
+// (controlled_angle_hook: in first person against g_wantedHeading, where you look). The game picks a cut by the stick
+// against his facing (daPy_lk_c::changeCutProc); he faces your body (link_executing), so with your head turned from it a
+// thrust's forward or the hammer's side was read as another direction (a side cut for a thrust). Third person: as given
+Stick stick_in_link_frame(Stick st) {
+    const uint32_t l = g_link.link;
+    if (g_thirdPerson.load() || !g_haveWanted || !g_haveAngleOffset || !l || !g_link.valid) return st;
+    const float facing = body_follows_head(l) ? link_facing(g_map.heading, g_body.yaw)
+                                              : s16_to_radians(int16_t(ld16(l + kShapeAngleY)));
+    const Stick out = remap_stick(st, facing, g_wantedHeading);
+    return finite(Vec3{out.x, 0, out.y}) ? out : st;
+}
 // the hammer's button (and a side swing's stick) for the steps a swing presses it
 void hammer_press(input::PadState& s, uint64_t step) {
     if (step < g_bFrom || step >= g_bTo) return;
@@ -4592,8 +4864,9 @@ void hammer_press(input::PadState& s, uint64_t step) {
     }
     s.buttons |= b == 0 ? pad::kX : b == 1 ? pad::kY : pad::kR;
     if (g_hammerStick != 0) {
-        s.lx = g_hammerStick;
-        s.ly = 0;
+        const Stick st = stick_in_link_frame({g_hammerStick, 0});  // (to his side: his own, not your head's)
+        s.lx = st.x;
+        s.ly = st.y;
     }
 }
 // a thrust's press (docs/VR_HELD_ITEMS.md, "Thrusts"): the stick held forward with its B, so the game's choice of cut
@@ -4601,8 +4874,9 @@ void hammer_press(input::PadState& s, uint64_t step) {
 // forward thrust (procCutF_init). After the movement, so the stick is that alone for its two steps
 void thrust_press(input::PadState& s, uint64_t step) {
     if (step < g_bFrom || step >= g_bTo || !g_bThrust || g_bHammer) return;
-    s.lx = 0;
-    s.ly = 1.0f;
+    const Stick st = stick_in_link_frame({0, 1.0f});  // (forward: his own, not your head's)
+    s.lx = st.x;
+    s.ly = st.y;
 }
 // a downward swing locked on to a target: the game's vertical slash (daPy_lk_c::changeCutProc: locked on, B with the stick
 // in the middle, procCutA). The left stick is held in the middle for the press's two steps; walking while swinging gave
@@ -5074,6 +5348,11 @@ void link_executed(uint32_t link, Cpu* cpu) {
     } else if (step != g_link.step) {
         g_link.prevPos = g_link.pos;
         g_link.pos = pos;
+        // (an audit, 2026-12-16) a jump the models cut at (interp.cpp's model hook: a joint moved 400 units or more in a
+        // step, drawn at the new step at once) is not blended for the view either: the view slid through the middle for
+        // the frames between while his body was already there
+        constexpr float kModelCut = 400.0f;
+        if (length(pos - g_link.prevPos) >= kModelCut) g_link.prevPos = pos;
         g_link.roomPush = g_head.step(pos, carried);  // (walls: the origin takes what he took)
         g_link.prevEyeOffset = g_link.eyeOffset;  // (the eye point as drawn at the end of the step before: anchor)
         g_link.prevEyeHeight = g_link.eyeHeight;
@@ -5089,7 +5368,8 @@ void link_executed(uint32_t link, Cpu* cpu) {
     const Vec3 gameMoved = g_link.pos - g_link.prevPos - g_link.roomPush;
     // Link's eye height without the bob of his animation: a slow follow of his animated eyes (crawling,
     // swimming and climbing change it for good, walking only for a moment)
-    const float eye = float(ldf32(link + kEyePos + 4)) - pos.y;
+    // (less what the body IK moved his head by this step, g_bodyIkHeadMove: the view never follows the drawn body's crouch)
+    const float eye = float(ldf32(link + kEyePos + 4)) - pos.y - g_bodyIkHeadMove.y;
     // the water's surface where he is (swimming: the view stays above it, head_in_game); only in the actions swimming
     // is among (0x2B..0x3F, as below; swimming 0x37), so a water height left from before cannot hold the view on land
     {
@@ -5131,21 +5411,26 @@ void link_executed(uint32_t link, Cpu* cpu) {
             LOG("[vr] first person: the view's height held at his standing eye height, %.1f units", double(eye));
         }
         const bool posture = (proc >= 0x0D && proc <= 0x12) || (proc >= 0x2B && proc <= 0x3F);
-        // True size (vr.trueSize): the standing view at your own eye height above his feet, not at his eyes. The
-        // anchor is the head's place at the recentre, so with the head's height there (floor-level space) the view is
-        // exactly as high above his feet as your eyes are above your floor. Postures still follow his eyes (below)
+        // True size (vr.trueSize): the standing view at your own standing eye height above his feet, not at his eyes:
+        // your measured stature's (vr.bodyStature; an average adult's before it is measured), kept. Not the headset's
+        // height at the recentre: seated, or over a wrong floor, that is not your standing eye height (a seated player
+        // was given a view 2.16 m up, the PS VR2 on Monado's floor 0.94 m low, 2026-12-16). The recentre only says
+        // where your head is standing: your head below it is a crouch (the view goes down with it). Postures still
+        // follow his eyes (below)
         float standTarget = standEye;
         if (c.trueSize) {
-            const float metres = true_size_eye_metres(g_head.calibrated() && session().stage_space(), c.posture,
-                                                      g_head.room().base.y, c.playerHeight);
+            // (Real VRIK: the eyes of its body, your actual height's with True Height, else the height set: one value,
+            // body_vrik_stature, as for its size and arms)
+            const float metres = body_vrik_eye_metres(c);
             standTarget = metres * world_scale();
             static float logged = 0;
             if (std::fabs(logged - standTarget) > 1.0f) {
                 logged = standTarget;
-                LOG("[vr] first person: True size, the view at %.2f m (%s) above Link's feet: %.1f units (his eyes: %.1f)",
-                    double(metres), g_head.calibrated() && session().stage_space() && c.posture == Posture::Standing &&
-                    metres == g_head.room().base.y ? "the headset's height above the floor" : "vr.playerHeight",
-                    double(standTarget), double(standEye));
+                LOG("[vr] first person: %s, the view at %.2f m above Link's feet (%s, %.2f m tall): %.1f units "
+                    "(his eyes: %.1f)", body_mode(c) == BodyMode::Real ? "Real VRIK" : "Body off (only your hands)",
+                    double(metres), !c.trueHeight ? "the height set" : c.bodyStature > 0 ?
+                    "True Height: your measured stature" : "True Height, not measured yet: an average adult",
+                    double(body_vrik_stature(c)), double(standTarget), double(standEye));
             }
         }
         if (std::isfinite(standTarget) && !posture && !parry_move_proc(proc)) {
@@ -5216,11 +5501,14 @@ void link_executed(uint32_t link, Cpu* cpu) {
         const uint32_t block = body ? ld32(body + kMtxBlock) : 0;
         const uint32_t mtx = block ? ld32(block + kMtxBlockMatrices) : 0;
         if (mtx && ld16(block + 0x2C) > kHeadJointIndex) {
-            const Vec3 head{float(ldf32(mtx + kHeadJointIndex * 48 + 12)), float(ldf32(mtx + kHeadJointIndex * 48 + 28)),
-                            float(ldf32(mtx + kHeadJointIndex * 48 + 44))};
+            // (less what the body IK moved it by this step, g_bodyIkHeadMove, here and in his eye point below: the view's
+            // place is measured from his head as the game and the body hold have it, never from the drawn body's turns
+            // and crouch)
+            const Vec3 head = Vec3{float(ldf32(mtx + kHeadJointIndex * 48 + 12)), float(ldf32(mtx + kHeadJointIndex * 48 + 28)),
+                                   float(ldf32(mtx + kHeadJointIndex * 48 + 44))} - g_bodyIkHeadMove;
             {
                 const Vec3 fwd = heading_dir(g_link.heading), right = heading_right(g_link.heading);
-                const Vec3 e = ld_vec(link + kEyePos) - head;
+                const Vec3 e = (ld_vec(link + kEyePos) - g_bodyIkHeadMove) - head;
                 float sample = 0;
                 if (eye_forward_sample({dot(e, fwd), dot(e, right), e.y}, sample)) {
                     if (!g_link.forwardSeeded) g_link.eyeForward.reset(sample);
@@ -5228,7 +5516,7 @@ void link_executed(uint32_t link, Cpu* cpu) {
                     g_link.eyeForward.update(sample, 2.0f, kStepSeconds, 0.5f);
                 }
             }
-            g_link.headToEye = ld_vec(link + kEyePos) - head;  // where his animated head faces (rig_facing)
+            g_link.headToEye = (ld_vec(link + kEyePos) - g_bodyIkHeadMove) - head;  // where his animated head faces (rig_facing)
             const float eyeForward = g_link.forwardSeeded ? g_link.eyeForward.value : kEyeForwardDefault;
             Vec3 target = Vec3{head.x - pos.x, 0, head.z - pos.z} + heading_dir(g_link.heading) * eyeForward;
             if (finite(target) && length(target) < 40.0f) {
@@ -5253,6 +5541,7 @@ void link_executed(uint32_t link, Cpu* cpu) {
                 // (turned about his eyes with the head this step: room_scale_move. Only a turn of the game's own on
                 // top of the facing he was given is a jump)
                 float aboutFacing = 0;
+                const Vec3 aboutMove = g_head.turned_about_eyes_move();  // (his position's move by it: before it is taken)
                 const bool aboutEyes = g_head.take_turned_about_eyes(aboutFacing);
                 const float facingFrom = aboutEyes ? aboutFacing : headingBefore;
                 const bool facingJumped = feetStill && g_link.offsetSeeded &&
@@ -5261,7 +5550,14 @@ void link_executed(uint32_t link, Cpu* cpu) {
                 if (facingJumped && !g_link.eyeHold && jumpsLogged < 20 && ++jumpsLogged)
                     LOG("[vr] first person: Link turned %.0f degrees at once (action 0x%X): the eye point held, then glides",
                         double(std::fabs(wrap_radians(g_link.heading - headingBefore)) * 180.0f / kPi), ld32(link + kCurProc));
-                if (aboutEyes && !facingJumped) {
+                if (aboutEyes && !facingJumped && (g_link.eyeHold || g_link.eyeGlide)) {
+                    // (turned about his eyes while the view was still held or gliding after a turn of the game's: the
+                    // view stays where it was, his position having moved under it, and glides on to his eyes. Set to
+                    // his eyes at once, it jumped by what was left of the glide: an audit, 2026-12-16)
+                    g_link.eyeOffset = offsetBefore - aboutMove;
+                    g_link.eyeHold = false;
+                    g_link.eyeGlide = true;
+                } else if (aboutEyes && !facingJumped) {
                     g_link.eyeOffset = eyesNow;  // (his eyes are where they were: his position moved instead)
                     g_link.eyeHold = g_link.eyeGlide = false;
                 } else if ((g_body.following && (body_follow_proc(ld32(link + kCurProc)) || conducting_first_person(link))) ||
@@ -5269,7 +5565,8 @@ void link_executed(uint32_t link, Cpu* cpu) {
                     // (a ReDead holding him: the game turns him and bends him over, the eye point stays where it was)
                     if (!g_link.eyeHold) {
                         g_link.eyeHold = true;
-                        g_link.eyeHoldPoint = pos + offsetBefore;
+                        // (where the view was: before this step's turn about his eyes moved him, if any)
+                        g_link.eyeHoldPoint = pos - aboutMove + offsetBefore;
                     }
                     g_link.eyeOffset = Vec3{g_link.eyeHoldPoint.x - pos.x, 0, g_link.eyeHoldPoint.z - pos.z};
                     g_link.eyeGlide = true;
@@ -5877,6 +6174,8 @@ void link_executed(uint32_t link, Cpu* cpu) {
             wasCut = cuts;
         }
         const bool gameAttack = (ld32(link + kAtCps) & 1) != 0;
+        // (the upward rule, but not for a confirmed thrust: hand_thrust_recent)
+        const bool rising = g_physicalRising && !(playerOnlySword && hand_thrust_recent(step));
         const bool allowed = c.physicalSword && cpu && sword_gates() && g_sword.hits_allowed() && g_held.sword &&
                              melee_attack(ld16(link + 0x69B0), ld32(link + kKeptEquipActor)) != 0 &&
                              g_held.gameHand >= 0 && g_input.valid && g_input.hand[mainHand].active &&
@@ -5891,10 +6190,10 @@ void link_executed(uint32_t link, Cpu* cpu) {
                              // test, 2026-11-04)
                              (playerOnlySword || !locked_on(link)) &&
                              // (vr.swordUpwardSwings off: an upward swing does not cut)
-                             (c.swordUpwardSwings || !g_physicalRising) &&
+                             (c.swordUpwardSwings || !rising) &&
                              // (an upward swing cuts only fast with the edge leading: vr.swordUpwardHitSpeed,
                              // vr.swordEdgeDegrees)
-                             (!g_physicalRising || (g_physicalPeak >= c.swordUpwardHitSpeed && g_physicalEdge)) &&
+                             (!rising || (g_physicalPeak >= c.swordUpwardHitSpeed && g_physicalEdge)) &&
                              // (2026-12-03, the owner: "it just keeps landing as hits ... i wasn't even swinging") the
                              // blade pressed into an enemy pushes it: a swing starting there cuts only when fast
                              // (vr.swordPressCutSpeed), not from the small moves of a press
@@ -5912,7 +6211,12 @@ void link_executed(uint32_t link, Cpu* cpu) {
             g_ledger.begin_swing();
         // (a parry's finishing cut waits for your swing, parry_cut_wait: a real swing of the blade counts as one)
         if (playerOnlySword && g_bladeSwing.active() && g_parry.inMove) g_parry.lastSwing = std::max(g_parry.lastSwing, step);
-        const bool swinging = playerOnlySword ? g_bladeSwing.active() : handSwing || arm.fast;
+        // (a confirmed thrust of the hand cuts while the hand is still in it, the blade's own swing or not: a gentle
+        // thrust with the wrist turning is neither a slash, under 4.5 m/s, nor the blade's thrust, not along it, and 3 of
+        // 8 thrusts in Orca's training never cut, 2026-12-15. Its hits are the hand swing's own: sync_input_locked began
+        // them at its start. kPhysicalHold after the hand stops, as for any swing; kThrustCutSteps at most)
+        const bool handThrustArm = playerOnlySword && hand_thrust_recent(step) && handSwing;
+        const bool swinging = playerOnlySword ? g_bladeSwing.active() || handThrustArm : handSwing || arm.fast;
         const PhysicalStep p = g_physical.update(allowed, gameAttack, swinging, g_ledger.swing(), kStepSeconds);
         physical = p.armed;
         physicalBegan = p.began;
@@ -5940,7 +6244,15 @@ void link_executed(uint32_t link, Cpu* cpu) {
             const Vec3 v = rotate(yaw_quat(-g_bodyYaw), moving);  // +X: to the body's right
             cutType = v.x >= 0 ? kCutRight : kCutLeft;
             // (a real thrust: the game's forward thrust's cut, procCutF's CUT_TYPE_CUT_F)
-            if (playerOnlySword && g_bladeSwing.thrust()) cutType = kCutThrust;
+            const bool fromHandThrust = hand_thrust_recent(step) && !g_handThrustLabelled.load(std::memory_order_relaxed);
+            if (playerOnlySword && (g_bladeSwing.thrust() || fromHandThrust)) {
+                cutType = kCutThrust;
+                if (physicalBegan && fromHandThrust) g_handThrustLabelled.store(true, std::memory_order_relaxed);
+            }
+            // (a downward chop, the blade moving more down than across: the game's vertical slash's cut, procCutA's.
+            // 2026-12-15, the owner's log of Orca's training: every downward swing went in as a side cut, right or left,
+            // and the vertical slash he asked for never counted. Only the cut's name: its hits are the same)
+            else if (playerOnlySword && -v.y > std::fabs(v.x)) cutType = kCutVertical;
             g_physicalLink = link;
             for (int i = 0; i < 3; ++i) {
                 const uint32_t cps = link + kAtCps + i * kCpsStride;
@@ -5968,7 +6280,7 @@ void link_executed(uint32_t link, Cpu* cpu) {
         if (physicalBegan)
             LOG("[vr] physical sword: a swing cuts (%s) at step %llu: the blade at %.2f m/s, the hand %.2f m/s (%s); the hand's "
                 "path %.2f m up, %.2f across, %.2f forward",
-                cutType == kCutThrust ? "a thrust" : cutType == kCutRight ? "right" : "left", (unsigned long long)step, double(blade.valid ? blade.speed : 0.0f),
+                cutType == kCutThrust ? "a thrust" : cutType == kCutVertical ? "vertical" : cutType == kCutRight ? "right" : "left", (unsigned long long)step, double(blade.valid ? blade.speed : 0.0f),
                 double(g_swing.speed()), handSwing ? "the hand's swing" : "the blade's speed", double(g_physicalPath.y),
                 double(g_physicalPath.x), double(-g_physicalPath.z));
     }
@@ -7458,7 +7770,10 @@ static void filter_pad_controllers(input::PadState& s) {
     // recentre: both stick clicks held (consumed: the game never sees the combination)
     const bool mainClick = g_input.held & (1u << int(Action::MainStickClick));
     const bool offClick = g_input.held & (1u << int(Action::OffStickClick));
-    if (g_gesture.update(mainClick, offClick, dt)) g_head.request_recenter();
+    if (g_gesture.update(mainClick, offClick, dt)) {
+        g_head.request_recenter();
+        LOG("[vr] recentre: both stick clicks held");
+    }
     // the camera view: a short click of the physical right stick (not part of the recentre gesture) toggles first
     // and third person in normal play; the click itself reaches the game as nothing
     {
@@ -7564,6 +7879,12 @@ static void filter_pad_controllers(input::PadState& s) {
     // a grip the tablet claimed (g_hhGripClaim): not its own binding (R on the sword hand's) until let go
     for (int h = 0; h < 2; ++h)
         if (g_hhGripClaim[h]) held &= ~(1u << int(h == dominant_side(c) ? Action::MainGrip : Action::OffGrip));
+    // the off hand's grip holding the Skull Hammer (g_hammerGripClaim, body IK phase 7): not its own binding while held
+    if (g_hammerGripClaim) {
+        const int off = 1 - dominant_side(c);
+        if (!g_gripLatch[off].closed) g_hammerGripClaim = false;
+        else held &= ~(1u << int(Action::OffGrip));
+    }
     // a grip that lifted something (g_liftGripClaim): not its own binding until let go
     for (int h = 0; h < 2; ++h) {
         if (g_liftGripClaim[h] && !g_gripLatch[h].closed) g_liftGripClaim[h] = false;
@@ -7715,12 +8036,17 @@ static void filter_pad_controllers(input::PadState& s) {
     // the left stick's click opens the VR menu (docs/VR_MENU.md), paused; the game does not get it
     {
         const uint32_t leftClick = 1u << int(c.leftHanded ? Action::MainStickClick : Action::OffStickClick);
-        const bool down = (held & leftClick) != 0;
+        const bool down = (g_inputRawHeld & leftClick) != 0;  // (as read: the menu's buttons are taken out of `held`)
         held &= ~leftClick;
         // (asked for here, opened at the next pass's start: menu_pause_pass. This read holds the input's lock, which
         // opening the overlay takes as well: opening it here froze the game)
-        if (down && !g_menuClickHeld && !g_menuOpen.load()) g_menuRequest = true;
-        g_menuClickHeld = down;
+        // (while the menu is open the click is its own: menu_pause_pass follows it, from its own reads)
+        if (!g_menuOpen.load()) {
+            // (2026-12-17, the owner: "why can't i recenter now") never while both clicks are held, the recentre gesture: taken
+            // from `held` the click was left out meanwhile (g_gesture.holding, above); read raw it opened the menu instead
+            if (down && !g_menuClickHeld && !g_gesture.holding()) g_menuRequest = true;
+            g_menuClickHeld = down;
+        }
     }
     // command mode (a partner controlled: Medli, Makar, a stone head): the sword hand's trigger and the right stick down
     // are ZR, the game's Return, which leaves Medli holding her harp up (asked for, 2026-11-30; until then only B returned,
@@ -7847,7 +8173,11 @@ static void filter_pad_controllers(input::PadState& s) {
             g_bowDropArrow = g_bowLine.arrow;
         }
         if (bo.fire) {
-            session().haptic(bi.offTrigger && !bi.mainTrigger ? stringSide : bowSide, c.hapticStrength, 0.06f);
+            // (the controller whose trigger shot it: main and off are roles, swapped between the controllers left-handed,
+            // while bowSide / stringSide are the controllers themselves; an audit, 2026-12-16: left-handed, the other one
+            // rumbled) the string let go: the bow's
+            const int mainSide = c.leftHanded ? 0 : 1;
+            session().haptic(bi.mainTrigger ? mainSide : bi.offTrigger ? 1 - mainSide : bowSide, c.hapticStrength, 0.06f);
             LOG("[vr] bow: shot (%s) at step %llu",
                 bi.mainTrigger ? "the sword hand's trigger" : bi.offTrigger ? "the off hand's trigger"
                 : bo.drop ? "let go before drawn back: dropped" : "the string let go",
@@ -8798,6 +9128,9 @@ static void filter_pad_controllers(input::PadState& s) {
     } else {
         const float turn = g_turner.update(right.stickX, dt, c);
         g_head.turn(turn);  // (a snap: frame_correct turns Link's body with it every pass)
+        // (an audit, 2026-12-16) the stick's frame turns with it: g_wantedHeading was taken from the heading earlier in
+        // this read, so the step a snap turned the view, walking went the old way (a one-step kink)
+        if (turn != 0 && g_haveWanted) g_wantedHeading = wrap_radians(g_wantedHeading + turn);
     }
     g_smoothTurn.allowed = c.turn == Turn::Smooth && !wheel && !g_baton.conducting() && !windCompass && !aiming &&
                            !telescope_view() && !command_mode() &&
@@ -9327,6 +9660,52 @@ void link_arms(uint32_t link) {
         matrix_from_joint(joint, m);
         for (int i = 0; i < 12; ++i) stf32(mtx + j * 48 + i * 4, m[i]);
     };
+    // His feet as the game's foot IK left them (it runs in this hook just before), and his legs re-bent afterwards so they
+    // are there again once the VR code has moved his skeleton (the body hold, the body IK's crouch): each leg (thigh
+    // 32/37, shin 33/38, ankle 34/39, toe 35/40: Link's model, cl) from its moved hip to the ankle's place before the
+    // move, the knee in the plane it was in. Beyond a straight leg's reach the foot stays short of it by the rest
+    constexpr int kLegJoints[2][4] = {{32, 33, 34, 35}, {37, 38, 39, 40}};
+    struct Feet {
+        bool ok = false;
+        Joint was[2][2];  // ankle, toe
+    };
+    auto feet_now = [&]() {
+        Feet f;
+        f.ok = ld16(block + 0x2C) > 40;
+        for (int s = 0; f.ok && s < 2; ++s) f.was[s][0] = read(kLegJoints[s][2]), f.was[s][1] = read(kLegJoints[s][3]);
+        return f;
+    };
+    auto replant_feet = [&](const Feet& f, Vec3 kneeForward) {
+        for (int s = 0; f.ok && s < 2; ++s) {
+            const int* L = kLegJoints[s];
+            Joint hip = read(L[0]), knee = read(L[1]), ankle = read(L[2]), toe = read(L[3]);
+            const Joint& ankleWas = f.was[s][0];
+            const Joint& toeWas = f.was[s][1];
+            if (!finite(hip.pos) || !finite(knee.pos) || !finite(ankle.pos) || !finite(ankleWas.pos) ||
+                !finite(toeWas.pos))
+                continue;
+            const ArmChain chain{length(knee.pos - hip.pos), length(ankle.pos - knee.pos)};
+            if (!(chain.upper > 1.0f && chain.lower > 1.0f)) continue;
+            const Vec3 line = normalize(ankle.pos - hip.pos);
+            Vec3 pole = (knee.pos - hip.pos) - line * dot(knee.pos - hip.pos, line);
+            if (!finite(pole) || length(pole) < 1e-3f) pole = kneeForward;  // (a straight leg: the knee bends forward)
+            const ArmSolution sol = solve_arm(hip.pos, ankleWas.pos, pole, chain);
+            if (!finite(sol.elbow) || !finite(sol.wrist)) continue;
+            const Quat r1 = rotation_between(knee.pos - hip.pos, sol.elbow - hip.pos);
+            const Quat r2 = rotation_between(rotate(r1, ankle.pos - knee.pos), sol.wrist - sol.elbow);
+            hip.rot = normalize(r1 * hip.rot);
+            knee.rot = normalize(r2 * r1 * knee.rot);
+            knee.pos = sol.elbow;
+            ankle.pos = sol.wrist;
+            ankle.rot = ankleWas.rot;  // (the foot as the game turned it to the ground)
+            toe.pos = toeWas.pos + (sol.wrist - ankleWas.pos);  // (on the ground with it; off by a clamped reach)
+            toe.rot = toeWas.rot;
+            write(L[0], hip);
+            write(L[1], knee);
+            write(L[2], ankle);
+            write(L[3], toe);
+        }
+    };
     if (g_armsCheckedLink != link) {
         // the joint numbers must give two arms of believable bone lengths (game units; Link's arm is about 30)
         g_armsCheckedLink = link;
@@ -9355,6 +9734,18 @@ void link_arms(uint32_t link) {
             g_claviclesOk = g_claviclesOk && std::isfinite(d) && d > 1.0f && d < 25.0f;
         }
         if (g_armsOk && !g_claviclesOk) LOG("[vr] the clavicles do not check out: the shoulders keep the animation");
+        // (body IK, docs/VR_BODY_IK.md) Link's live bones against the measured skeleton (vr_link_rig.h), once per Link
+        {
+            const int jn = int(ld16(block + 0x2C));
+            const rig::RigCheck rc = rig::check(jn, [&](int j) { return read(j).pos; });
+            if (!rc.checked)
+                LOG("[vr] body rig: %d joints, not Link's measured skeleton's %d: not compared", jn, rig::kJointCount);
+            else
+                LOG("[vr] body rig: %d of %d bones within %.0f%% of the measured skeleton; the furthest %s (%d): %.2f units "
+                    "live, %.2f measured", rc.checked - rc.off, rc.checked, double(rig::kTolerance * 100.0f),
+                    rc.worst >= 0 ? rig::kLink[rc.worst].name : "-", rc.worst,
+                    double(rc.worstLive), rc.worst >= 0 ? double(rig::kLink[rc.worst].length) : 0.0);
+        }
     }
     // The hands' frames (the wrists' straight line, controller to hand, the mirror between the hands) are measured
     // from his idle pose, and only once his shoulders stand clearly apart across his heading. Measured on the Link's
@@ -9428,12 +9819,53 @@ void link_arms(uint32_t link) {
                 clear ? "" : " (not clear: the right hand's grip is not mirrored)");
         }
     }
+    // (the body capture: his joints as the animation and the game's foot IK left them, before any VR write)
+    if (FILE* const capture = body_capture_file()) {
+        const uint16_t jn = std::min<uint16_t>(ld16(block + 0x2C), 64);
+        for (uint32_t i = 0; i < uint32_t(jn) * 12; ++i) g_bodyCapture.anim[i] = float(ldf32(mtx + i * 4));
+        g_bodyCapture.animN = jn;
+        (void)capture;
+    }
     // Link's position and heading for this step. This hook runs inside his execute, before link_executed records
     // them in g_link: g_link.pos is still the step before. Measuring his head, shoulders and the arms' targets
     // against it put everything one step's travel behind him while he moved (measured with WWHD_VR_TRACE_LAG: the
     // hands' targets 17 to 23 cm behind the controllers while running, under 1 cm standing).
     const Vec3 stepPos = ld_vec(link + kPos);
     const float stepHeading = link_frame_heading(link);
+    // (body IK) whether his animation walks his legs this step (g_animWalks): as he travels a unit or more, his stiller
+    // animated foot moves less than half as far as he does on the ground (a walk has a foot planted while the other
+    // swings; a slide carries both with him); held for 6 steps through a stride's both-feet-moving moments. Measured
+    // over the recorded sessions (the stiller foot's move over his travel): walking (Move) median 0.59, 92.5 % counted;
+    // the bow's and hookshot's aims while the stick slid him 0.99, 0 and 2.9 %; standing as the room-scale walk moved
+    // him 1.00, 10 % (his walk's end); a sword cut's lunge 0.12, a real step. (His feet in his own frame were tried first:
+    // his aiming pose's small shifts counted as walking in 36 to 70 % of the slides)
+    {
+        static Vec3 lastPos{NAN, NAN, NAN}, lastFoot[2];
+        static uint32_t lastLink = 0;
+        static int heldSteps = 0;
+        const Vec3 foot[2] = {read(34).pos, read(39).pos};
+        const float travel = std::sqrt((stepPos.x - lastPos.x) * (stepPos.x - lastPos.x) + (stepPos.z - lastPos.z) * (stepPos.z - lastPos.z));
+        if (lastLink == link && std::isfinite(travel) && travel >= 1.0f && finite(foot[0]) && finite(foot[1])) {
+            auto moved = [&](int k) {
+                return std::sqrt((foot[k].x - lastFoot[k].x) * (foot[k].x - lastFoot[k].x) + (foot[k].z - lastFoot[k].z) * (foot[k].z - lastFoot[k].z));
+            };
+            heldSteps = std::min(moved(0), moved(1)) < 0.5f * travel ? 6 : std::max(0, heldSteps - 1);
+        } else {
+            heldSteps = std::max(0, heldSteps - 1);
+        }
+        g_animWalks = heldSteps > 0;
+        lastPos = stepPos, lastFoot[0] = foot[0], lastFoot[1] = foot[1], lastLink = link;
+        // his own run, recorded while the game's Move animation walks his legs (body::RunRecorder): his hips, knees and
+        // ankles as animated, before anything of VR's moves them
+        if (lastLink == link) {
+            const Joint hipJ[2] = {read(32), read(37)}, kneeJ[2] = {read(33), read(38)}, ankJ[2] = {read(34), read(39)};
+            const Vec3 hipP[2] = {hipJ[0].pos, hipJ[1].pos}, kneeP[2] = {kneeJ[0].pos, kneeJ[1].pos}, ankP[2] = {ankJ[0].pos, ankJ[1].pos};
+            const Quat ankR[2] = {ankJ[0].rot, ankJ[1].rot};
+            const float legLen = length(kneeP[0] - hipP[0]) + length(ankP[0] - kneeP[0]);
+            g_runRecorder.step(g_animWalks && ld32(link + kCurProc) == 6, stepPos, stepHeading, hipP, kneeP, ankP, ankR, legLen,
+                               world_scale(), kStepSeconds);
+        }
+    }
     // third person: no motion controls, the arms play the game's animation (they fade over 0.15 s, as on a lost
     // controller, and back in first person)
     // Link's body held steady against the eyes in first person. The camera's eye height and forward offset are held
@@ -9489,14 +9921,311 @@ void link_arms(uint32_t link) {
                     m = 0; lo = 1e9f; hi = -1e9f; worst = 0;
                 }
             }
+            // (2026-12-16) with his legs drawn, no further than they reach: a capture with his body shown had the hold at
+            // its 12 units (forwards or back, running) beyond his short legs, and the feet dragged up to 9.5 units off
+            // the game's place. The largest share of the move that keeps each hip within 99 % of its leg's length of
+            // where the game put the ankle (the upper body bobs that little more instead)
+            if (finite(d) && length(d) > 1e-4f && !c.hideBody) {
+                const Feet f = feet_now();
+                auto reaches = [&](float share) {
+                    for (int s = 0; f.ok && s < 2; ++s) {
+                        const Vec3 hip = read(kLegJoints[s][0]).pos, knee = read(kLegJoints[s][1]).pos;
+                        const float leg = length(knee - hip) + length(f.was[s][0].pos - knee);
+                        if (length(f.was[s][0].pos - (hip + d * share)) > 0.99f * leg) return false;
+                    }
+                    return true;
+                };
+                if (f.ok && !reaches(1.0f)) {
+                    float lo = 0.0f, hi = 1.0f;
+                    for (int it = 0; it < 8; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        (reaches(mid) ? lo : hi) = mid;
+                    }
+                    d = d * lo;
+                }
+            }
             if (finite(d) && length(d) > 1e-4f) {
+                // his feet stay where the game's foot IK put them (it ran just before this, in the same hook): the whole
+                // skeleton moved, his feet with it, so with his body drawn (vr.hideBody off) they floated above the
+                // ground or sank into it by up to 12 units through the stride (the 2026-12-16 body IK audit): replant_feet
+                const Feet feet = feet_now();
                 for (uint32_t i = 0; i < n; ++i) {
                     const uint32_t at = mtx + i * 48;
                     stf32(at + 12, float(ldf32(at + 12)) + d.x);
                     stf32(at + 28, float(ldf32(at + 28)) + d.y);
                     stf32(at + 44, float(ldf32(at + 44)) + d.z);
                 }
+                replant_feet(feet, fwd);
                 st16(block + kMtxBlockFlags, uint16_t(ld16(block + kMtxBlockFlags) | kMatricesChanged));
+            }
+        }
+    }
+    // (body IK phase 3, vr.bodyIk, docs/VR_BODY_IK.md "The drawn body's facing") Standing in first-person play his facing
+    // in the game is the head's at once (the body follow); drawn, his legs now face the estimated pelvis (turning only
+    // once your view is 30 degrees from it), his spine turns his chest towards the estimated chest's facing (40 % at the
+    // stomach, 60 % at the chest) and his neck turns his head back to the head's. Turns about the vertical through each
+    // joint, after his animation and the body hold, before the arms (which are posed from the turned shoulders). The
+    // estimate is the step before's (the arms below give this step's hands), turned by any turn of the view since. Faded
+    // in and out over 0.25 s; only the drawing changes, never his facing, position or collision
+    g_bodyChestTurn = 0;
+    g_bodyIkHeadMove = {};
+    {
+        float& weight = g_bodyIkWeight;
+        const body::Estimate& e = g_bodyEstimate;
+        // (No turn-round guard: it held his body to his facing where the game had turned him away from you (0x6D, which is
+        // GuardSlip, not a turn-round), the opposite of a body that is yours: it stays with you, whatever he faces)
+        const uint32_t ikProc = ld32(link + kCurProc);
+        const bool active = body_ik(c) && e.valid && play_view() && !g_thirdPerson.load() && first_person_play();
+        // (docs/VR_BODY_IK.md "Whose body") his body yours and his animation not walking his legs: wholly yours, the hips,
+        // chest and head as you have them, his feet stepping after it (frame_correct_pose); his animation walking: its legs,
+        // the chest a share of the way to you. The game's pose: none of it
+        g_bodyYours = active && body_yours_proc(ikProc, link);
+        // (diagnostics: his body's draws and the game's draw state, on each change of action or held item and every 10 s:
+        // the camera's attention status (0x20 close camera, 0x02 the player not drawn), his flags (+0x3B8, +0x3BC), the
+        // colour and fog his draw sets (+0x1B0 .. +0x1BC), his body model's draws a pass and how many were corrected)
+        if (body_ik(c) && play_view() && !g_thirdPerson.load()) {
+            static uint32_t diagProc = ~0u;
+            static uint16_t diagItem = 0xFFFF;
+            static auto diagAt = std::chrono::steady_clock::now();
+            const uint16_t item = game_item(link);
+            const auto now = std::chrono::steady_clock::now();
+            if (ikProc != diagProc || item != diagItem || now - diagAt > std::chrono::seconds(10)) {
+                const uint32_t idx = ld32(link + kCameraInfoIdx);
+                const uint32_t attn = idx < 4 ? ld32(play() + kPlayCameraInfo + idx * kCameraInfoSize + kAttentionStatus) : 0;
+                BodyDrawDiag& dd = g_bodyDrawDiag;
+                const uint32_t calls = dd.calls.exchange(0), corrected = dd.corrected.exchange(0), most = dd.maxPerPass.exchange(0);
+                LOG("[vr] body draw diag (since the last line; now action 0x%X, item 0x%X, %s): his body drawn %u times, %u "
+                    "corrected by the frame pass, at most %u in one pass; camera %u attention 0x%08X; flags 3B8 0x%08X 3BC "
+                    "0x%08X; colour %d %d %d, fog %.1f .. %.1f; body yours %d, his animation walking %d",
+                    ikProc, unsigned(item), diagProc == ~0u ? "first" : ikProc != diagProc ? "action changed"
+                                                                : item != diagItem ? "item changed" : "10 s",
+                    calls, corrected, most, idx, attn, ld32(link + 0x3B8), ld32(link + 0x3BC), int(int16_t(ld16(link + 0x1B0))),
+                    int(int16_t(ld16(link + 0x1B2))), int(int16_t(ld16(link + 0x1B4))), double(float(ldf32(link + 0x1B8))),
+                    double(float(ldf32(link + 0x1BC))), int(g_bodyYours), int(g_animWalks));
+                diagProc = ikProc;
+                diagItem = item;
+                diagAt = now;
+            }
+        }
+        const bool standing = g_bodyYours && !g_animWalks;
+        const float chestShare = !g_bodyYours ? 0.0f : standing ? 1.0f : kBodyIkWalkChestShare;
+        const uint16_t jn = ld16(block + 0x2C);
+        // This step's wanted turns from his facing (legs, chest, head) and crouch, by what he is doing (phase 6), and the
+        // drawn ones eased to them over kBodyIkEase: every change of action, standing to running and back, a turn-round,
+        // the setting switched, turns him smoothly. (One weight over the last standing step's turns faded standing out
+        // without a snap, 2026-12-16; between several actions the wanted turns jump, his facing being the head's
+        // standing and his run's running)
+        float wantDp = 0, wantDc = 0, wantDh = 0, wantDrop = 0;
+        if (active && chestShare > 0) {
+            const float turn = body::wrap(g_map.heading - e.mapHeading);
+            if (standing) {
+                // (his hips wholly where yours are, as the estimate has them, whatever the game faces him to)
+                wantDp = body::wrap(e.pelvisYaw + turn - stepHeading);
+                wantDc = body::wrap(e.chestYaw + turn - stepHeading);
+                wantDh = body::wrap(e.headYaw + turn - stepHeading);
+                // (True size with the body IK: his drawn body is scaled up to you as it is drawn, so his crouch is your
+                // eyes' drop over that scale)
+                wantDrop = e.eyeDrop / true_size_body_scale(c);
+            } else {
+                // (your crouch is his too, walking as standing, whatever he holds: crouching to aim left his body standing
+                // and his neck above your eyes, 2026-12-16; it was for the aims alone until the one body model)
+                wantDrop = e.eyeDrop / true_size_body_scale(c);
+                // (moving: his legs his own way, his chest a share of the way to yours, at most kChestMaxTwist, his head to
+                // your view, at most kHeadMaxTurn)
+                constexpr float kChestMaxTwist = 45.0f * kPi / 180.0f, kHeadMaxTurn = 80.0f * kPi / 180.0f;
+                wantDc = chestShare * std::clamp(body::wrap(e.chestYaw + turn - stepHeading), -kChestMaxTwist, kChestMaxTwist);
+                wantDh = std::clamp(body::wrap(e.headYaw + turn - stepHeading), -kHeadMaxTurn, kHeadMaxTurn);
+            }
+        }
+        // (2026-12-16, the owner: one body model, "there should only ever be 1"; it changes only between True size on
+        // and off) Your hips and chest are his wherever his body is yours, whatever he holds or does: the turns go from
+        // where his animation actually has his hips and shoulders, not from his facing. With the sword his animation
+        // faces his heading (a body capture: shoulders 0.0 degrees, hips 0.0, signed medians), so nothing changes there;
+        // the game's bow aim (0x94) stands him side-on, shoulders +33 and hips -31 degrees from his heading (twisted 65
+        // degrees apart in 99 % of its steps), and the same turns added to that left his chest 41 degrees from yours
+        // (median, 89 at the 90th percentile). A separate bow stance (his shoulders along the line between your hands)
+        // took its place until then: a second body model, and the one the owner saw wrong (shoulders, legs, his body
+        // facing away), removed. Faded with the rest (bodyOwn) so standing in and out of it turns him smoothly
+        const bool own = active && standing && chestShare > 0;
+        constexpr float kBodyIkEase = 0.1f;
+        static float drawnDp = 0, drawnDc = 0, drawnDh = 0, drawnDrop = 0, bodyOwn = 0;
+        // (2026-12-17) which way he was drawn the step before, in the world, and what the turns were measured from then
+        // (yawOwn: where his animation has his hips and chest, his body yours; else his facing)
+        struct DrawnFacing { bool valid = false, yawOwn = false; float hips = 0, chest = 0, head = 0, heading = 0, yours = 0, map = 0; };
+        static DrawnFacing was;
+        const float ease = 1.0f - std::exp(-kStepSeconds / kBodyIkEase);
+        drawnDrop += (wantDrop - drawnDrop) * ease;
+        bodyOwn += ((own ? 1.0f : 0.0f) - bodyOwn) * ease;
+        const bool turned = (active && chestShare > 0) || weight > 1e-4f || bodyOwn > 1e-4f;
+        if (!turned || jn < rig::kJointCount) was.valid = false, drawnDp = drawnDc = drawnDh = 0;
+        if (turned && jn >= rig::kJointCount) {
+            const Vec3 headBefore = read(kHeadJointIndex).pos;
+            // (one body model, all items: docs/VR_BODY_IK.md "Every held-item state") His spine standing as he stands,
+            // whatever the game's pose bends it to: the item aims and lock-on are keyframed into his stomach and chest
+            // (from his standing pose, median: the bow's aim 33 and 51.5 degrees, the hookshot's 7.5 and 44.7, locked on
+            // 5 to 7 and 30 to 48; standing with the sword 1.3 and 3.1, its breathing), leaning him 22 to 30 degrees off
+            // upright (standing 2), shorter and his chest out from under your view. His body yours, the stomach and chest
+            // take their standing turns from their parents (kStandingSpine: the game's idle, the same in all 12
+            // recorded sessions within 1 to 2 degrees), faded with the rest (bodyOwn); then the turns below bring the
+            // hips and chest to yours. His view does not follow (g_bodyIkHeadMove)
+            if (bodyOwn > 1e-4f) {
+                static const Quat kStandingSpine[2] = {Quat{-0.0002f, 0.0000f, 0.7063f, 0.7079f},   // stomach_jnt in body_chn
+                                                       Quat{0.0007f, 0.0005f, -0.0235f, 0.9997f}};  // chest_jnt in stomach_jnt
+                const int spineJoint[2] = {3, 4}, spineParent[2] = {2, 3};
+                for (int k = 0; k < 2; ++k) {
+                    const Joint par = read(spineParent[k]), jt = read(spineJoint[k]);
+                    if (!finite(par.pos) || !finite(jt.pos)) continue;
+                    const Quat local = normalize(conjugate(par.rot) * jt.rot);
+                    const Quat want = slerp(local, normalize(kStandingSpine[k]), bodyOwn);
+                    const Quat turn = normalize(par.rot * want * conjugate(jt.rot));
+                    const Vec3 at = jt.pos;
+                    for (int m = 0; m < rig::kJointCount; ++m) {
+                        if (!rig::in_subtree(m, spineJoint[k])) continue;
+                        Joint q = read(m);
+                        if (!finite(q.pos)) continue;
+                        q.pos = at + rotate(turn, q.pos - at);
+                        q.rot = normalize(turn * q.rot);
+                        write(m, q);
+                    }
+                }
+                // and his hips at their standing height over his feet (kStandingHips: the game's idle, his hip joints
+                // 27.4 units over the lower ankle, 26.9 to 27.8; the bow's aim 27.3, a bomb held 27.1), not the lock-on
+                // stance's bent knees (23.5): your crouch alone lowers him (below). His feet stay where the game put them
+                // (replant_feet), each leg reaching at most 99 % of its length
+                constexpr float kStandingHips = 27.4f;
+                const Feet feet = feet_now();
+                if (feet.ok) {
+                    const Vec3 hipL = read(kLegJoints[0][0]).pos, hipR = read(kLegJoints[1][0]).pos;
+                    const float ankleY = std::min(feet.was[0][0].pos.y, feet.was[1][0].pos.y);
+                    float lift = bodyOwn * std::max(0.0f, kStandingHips - (0.5f * (hipL.y + hipR.y) - ankleY));
+                    for (int s = 0; s < 2 && lift > 0; ++s) {
+                        const Vec3 hip = read(kLegJoints[s][0]).pos, knee = read(kLegJoints[s][1]).pos;
+                        const Vec3 ankle = feet.was[s][0].pos;
+                        const float leg = 0.99f * (length(knee - hip) + length(ankle - knee));
+                        const float across = std::hypot(hip.x - ankle.x, hip.z - ankle.z);
+                        const float most = leg > across ? std::sqrt(leg * leg - across * across) - (hip.y - ankle.y) : 0.0f;
+                        lift = std::min(lift, std::max(0.0f, most));
+                    }
+                    if (std::isfinite(lift) && lift > 0.05f) {
+                        for (int m = 0; m < rig::kJointCount; ++m) {
+                            Joint q = read(m);
+                            if (!finite(q.pos)) continue;
+                            q.pos.y += lift;
+                            write(m, q);
+                        }
+                        replant_feet(feet, heading_dir(stepHeading));
+                    }
+                }
+            }
+            // (one body model) where his animation has his hips and shoulders now, from his facing: the turns go from
+            // there, not from his facing (above)
+            auto line_yaw = [&](Vec3 leftPt, Vec3 rightPt) {  // the yaw whose right side runs left -> right
+                const Vec3 v{rightPt.x - leftPt.x, 0, rightPt.z - leftPt.z};
+                return length(v) > 1e-3f ? std::atan2(v.z, -v.x) : stepHeading;
+            };
+            float animHips = body::wrap(line_yaw(read(32).pos, read(37).pos) - stepHeading);
+            float animChest = body::wrap(line_yaw(read(5).pos + rotate(read(5).rot, rig::kClavicleToUpperArm),
+                                                  read(9).pos + rotate(read(9).rot, rig::kClavicleToUpperArm)) -
+                                         stepHeading);
+            if (!std::isfinite(animHips) || !std::isfinite(animChest)) animHips = animChest = 0;
+            // (2026-12-17, the owner's run: the sword struck back, 0x5A, both hands swung behind the view for a quarter of
+            // a second) The game turns his heading at once where his body does not turn, the recoil's 180 degrees to throw
+            // him back, his animation still facing forwards. The turns kept from his heading went round with it and were
+            // eased back, whipping his body round; and at each change between his body yours and not, what they are
+            // measured from changed over the same ease, the long way round when his animation faces away from his heading.
+            // On such a step they start from the way he was drawn the step before (turned with the view), so he is drawn
+            // on from there and eases to where he is wanted by the short way
+            const float yours = e.valid ? body::wrap(e.chestYaw + g_map.heading - e.mapHeading) : stepHeading;
+            constexpr float kGameTurn = 45.0f * kPi / 180.0f;  // a turn of his heading that is not yours, in one step
+            const float gameTurn = was.valid ? body::wrap(body::wrap(stepHeading - was.heading) - body::wrap(yours - was.yours)) : 0.0f;
+            if (was.valid ? own != was.yawOwn || (own && std::fabs(gameTurn) > kGameTurn) : own) {
+                const float mapTurn = was.valid ? body::wrap(g_map.heading - was.map) : 0.0f;
+                const float hips = was.valid ? was.hips + mapTurn : stepHeading + animHips;  // (not turned until now: as animated)
+                const float chest = was.valid ? was.chest + mapTurn : stepHeading + animChest;
+                drawnDp = body::wrap(hips - stepHeading - (own ? 0.0f : animHips));
+                drawnDc = body::wrap(chest - stepHeading - (own ? 0.0f : animChest));
+                if (was.valid) drawnDh = body::wrap(was.head + mapTurn - stepHeading);
+            }
+            drawnDp = body::wrap(drawnDp + body::wrap(wantDp - drawnDp) * ease);
+            drawnDc = body::wrap(drawnDc + body::wrap(wantDc - drawnDc) * ease);
+            drawnDh = body::wrap(drawnDh + body::wrap(wantDh - drawnDh) * ease);
+            weight = std::max({std::fabs(drawnDp), std::fabs(drawnDc), std::fabs(drawnDh), drawnDrop * 0.01f});
+            // the turns applied: the hips and chest to where they are wanted (from his facing) from where they are animated
+            const float turnHips = body::wrap(drawnDp - (own ? animHips : 0.0f));
+            const float turnChest = body::wrap(drawnDc - (own ? animChest : 0.0f));
+            was = {true, own, body::wrap(stepHeading + animHips + turnHips), body::wrap(stepHeading + animChest + turnChest),
+                   body::wrap(stepHeading + drawnDh), stepHeading, yours, g_map.heading};
+            const float dp = drawnDp, dc = drawnDc, dh = drawnDh;
+            auto turn_about = [&](int root, Vec3 at, float angle, bool whole) {
+                if (!(std::fabs(angle) > 1e-5f) || !finite(at)) return;
+                const Quat q = yaw_quat(angle);
+                for (int j = 0; j < rig::kJointCount; ++j) {
+                    if (!whole && !rig::in_subtree(j, root)) continue;
+                    Joint jt = read(j);
+                    if (!finite(jt.pos)) continue;
+                    jt.pos = at + rotate(q, jt.pos - at);
+                    jt.rot = normalize(q * jt.rot);
+                    write(j, jt);
+                }
+            };
+            constexpr float kStomachShare = 0.4f;
+            (void)dp;
+            const float spineTurn = body::wrap(turnChest - turnHips);
+            turn_about(0, stepPos, turnHips, true);                                     // his whole body: the pelvis
+            turn_about(2, read(3).pos, spineTurn * kStomachShare, false);                 // the spine, at the stomach
+            turn_about(4, read(4).pos, spineTurn * (1.0f - kStomachShare), false);        // and at the chest
+            turn_about(14, read(14).pos, body::wrap(dh - turnChest), false);           // the neck: the head to the view
+            // (the chest's facing against his for what follows, as drawn: the shoulder hold's frame, the elbows' rule)
+            g_bodyChestTurn = body::wrap(animChest + turnChest);
+            // (phase 5) Crouching: your eyes lower than you stand moved only the view, into his chest. His drawn body goes
+            // down with them: first his hips, his knees bending (at most kCrouchLegDrop: his legs are 28 units long),
+            // then for the rest a squat, his spine bending forward about the stomach (at most kCrouchPitchMax) while his
+            // hips go back by half of what that brings his head forward (kCrouchHipsBack). His feet stay where the game
+            // put them (replant_feet). Replayed on a capture's standing poses: the feet exactly where the game put them,
+            // the knees bent 40 to 87 degrees at the deepest, the head about 10 units forward; with the hips going back
+            // by the whole lean the knees straightened to 161 degrees (a bend from the waist, not a squat). The game's
+            // crouch is not started: his collision, his height for the game and its roof checks are his own (only
+            // standing, body_follow_proc)
+            constexpr float kCrouchLegDrop = 16.0f, kCrouchPitchMax = 35.0f * kPi / 180.0f, kCrouchHipsBack = 0.5f;
+            const float drop = drawnDrop;
+            if (drop > 0.05f) {
+                const Vec3 chestFwd = heading_dir(stepHeading + g_bodyChestTurn), up{0, 1, 0};
+                const float legDrop = std::min(drop, kCrouchLegDrop);
+                const Vec3 stomach = read(3).pos;
+                const float spine = std::max(1.0f, read(kHeadJointIndex).pos.y - stomach.y);
+                const float rest = drop - legDrop;
+                const float pitch = rest > 0 ? std::min(std::acos(std::clamp(1.0f - rest / spine, -1.0f, 1.0f)), kCrouchPitchMax) : 0.0f;
+                const Vec3 back = chestFwd * (-kCrouchHipsBack * spine * std::sin(pitch));
+                const Feet feet = feet_now();
+                for (int j = 0; j < rig::kJointCount; ++j) {
+                    Joint jt = read(j);
+                    if (!finite(jt.pos)) continue;
+                    jt.pos = jt.pos + Vec3{0, -legDrop, 0} + back;
+                    write(j, jt);
+                }
+                if (pitch > 1e-4f) {
+                    const Quat q = axis_angle(normalize(cross(up, chestFwd)), pitch);  // (up towards forward)
+                    const Vec3 at = read(3).pos;
+                    for (int j = 0; j < rig::kJointCount; ++j) {
+                        if (!rig::in_subtree(j, 2)) continue;
+                        Joint jt = read(j);
+                        if (!finite(jt.pos)) continue;
+                        jt.pos = at + rotate(q, jt.pos - at);
+                        jt.rot = normalize(q * jt.rot);
+                        write(j, jt);
+                    }
+                }
+                replant_feet(feet, chestFwd);
+            }
+            g_bodyIkHeadMove = read(kHeadJointIndex).pos - headBefore;
+            st16(block + kMtxBlockFlags, uint16_t(ld16(block + kMtxBlockFlags) | kMatricesChanged));
+            static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+            if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(5)) {
+                lastLog = std::chrono::steady_clock::now();
+                LOG("[vr] body IK: drawn legs %.0f deg from his facing, chest %.0f, head %.0f; crouched %.1f units "
+                    "(action 0x%X: %s, the chest's share %.1f)", double(dp * 180.0f / kPi), double(dc * 180.0f / kPi),
+                    double(dh * 180.0f / kPi), double(drop), ikProc, standing ? "standing" : active ? "moving" : "off",
+                    double(chestShare));
             }
         }
     }
@@ -9519,7 +10248,8 @@ void link_arms(uint32_t link) {
     bool changed = false;
     // detached arms (vr.detachedArms): eased in and out over a quarter of a second, so switching it never snaps
     // (True size: always detached, so the hands reach your controllers from well above his shoulders)
-    g_detachWeight = std::clamp(g_detachWeight + (c.detachedArms || c.trueSize ? 1.0f : -1.0f) * kStepSeconds / 0.25f,
+    // (body IK, vr.bodyIk: the arms stay on his shoulders, in normal and True size alike: the owner, 2026-12-16)
+    g_detachWeight = std::clamp(g_detachWeight + ((c.detachedArms || c.trueSize) && !body_ik(c) ? 1.0f : -1.0f) * kStepSeconds / 0.25f,
                                 0.0f, 1.0f);
     // the game's shield hand as its animation posed it, before the arms below: what the shield's own axes are learnt
     // from (measure_held)
@@ -9528,77 +10258,18 @@ void link_arms(uint32_t link) {
     g_animHand[0] = read(kArmJoints[0][2]);
     g_animHand[1] = g_animShieldHand;
     g_animHandFresh = true;
-    // (Link turned away from the head: walking backwards, g_stickBack, the game turns him round to walk that way while
-    // the controllers stay in front of the head, and each arm reached across his back for the controller on the other
-    // side: the hands crossed, reported in the headset. While he faces more than 100 degrees from the head (back under
-    // 80) the arms take the game's animation; his hands are behind the view then)
-    // Not with the Deku Leaf (its fan swing and glide): the swing turns him round past 100 degrees, and at every use the
-    // arms went to the animation and back, the hands and the shield on them popping into view (reported in the headset)
-    // Nor while aiming an item (the bow, hookshot, boomerang, grappling hook: aiming_item, standing or moving): the game
-    // turns him to the aim, and the bow's aim is the line between his hands (bow_aim). Turned away (that line pointing
-    // back, the drawing hand past the bow hand), the arms took the animation, the aim came from the animation's hands
-    // and kept him turned: the arms, the aim and the shots no longer followed the controllers until the bow was put
-    // away (reported with a video, 2026-11-04: "frozen and I can't aim")
-    static bool facesAway = false;
+    // (2026-12-17, the owner: "in all cases hand must always be where the hands in the vr controllers are, thats the only real
+    // data point we have and the players height ... everything else must be based off of it") The arms stay on the controllers
+    // whichever way Link faces. Until then, while he faced more than 100 degrees from the head, both took the game's
+    // animation (2026-10-31, his arms crossing behind his back as he walked backwards): the struck-back sword, and 139 steps
+    // in a row standing in a recorded run. What stays the game's: tracked, below
     const uint32_t armProc = ld32(link + kCurProc);
-    // (nor in a spin attack or the Hurricane Spin: the view turns round with him, spin_attack_proc, and the arms, on the
-    // controllers, with it; the spin turned his model past 100 degrees and both arms went to the animation and back in
-    // every spin of a play test, 2026-11-04, the hand and sword not turning round with the view)
-    // (nor locked on: the game turns him to the target while the view turns there too, eased; moving back locked on, the
-    // turn left him past 100 degrees from the head and the arms took the animation, the sword and shield out of his
-    // hands, play test 2026-11-04)
-    // (and for kAfterLockSteps after a lock-on ends: moving back, the game let go of its target and turned him round
-    // to walk away before the walk backwards, g_backStep, turned him back; the arms took the animation between: play
-    // test, 2026-11-04)
-    constexpr uint64_t kAfterLockSteps = 30;  // (a second: the smooth turn back to the head after it, too)
-    static uint64_t lastLockedStep = 0;
-    if (locked_on(link)) lastLockedStep = interp::logic_steps();
-    const bool justLocked = lastLockedStep && interp::logic_steps() <= lastLockedStep + kAfterLockSteps;
-    // (nor on the boat: he sits facing its way, so looking round from the tiller turned the arms to the animation and the
-    // hands and what they held out of view; 2026-11-06, the boat's weapons to work as on land)
-    if (armProc == kProcLeafSwing || armProc == kProcLeafGlide || mods::camera_mouse::aiming_item(armProc) ||
-        ship_ride_proc(armProc) || spin_attack_proc(armProc) || locked_on(link) || justLocked ||
-        // (nor while the stick is pushed back: the walk backwards, g_backStep, turns him to face the head, and the step or
-        // two the game turns him round first took the arms to the animation, the sword and shield out of his hands)
-        g_stickBack || g_backStep)
-        facesAway = false;
-    else if (haveHead) {
-        const float off = std::fabs(wrap_radians(stepHeading - link_facing(g_map.heading, yaw_of(v.head.orientation))));
-        // (2026-11-15) nor while the stick moves him a way within 100 degrees of the view (g_stickPushed, not g_stickBack),
-        // or for kAfterStickSteps after: he walks that way, at most 100 degrees off the view, and faces further away
-        // only while the game turns him to it. Circling both sticks in opposite ways (moving round while the view
-        // turns the other way) left him past 100 degrees for moments at a time, and each time both arms went to the
-        // animation and back in 0.15 s: the hand and what it held flipped and spun (the Hookshot, the Skull Hammer's
-        // free hand, the Deku Leaf), and with the leaf his animated arms were seen away from the view (a player's
-        // video, 2026-11-15). Walking backwards keeps its own exemption (g_stickBack, g_backStep)
-        constexpr uint64_t kAfterStickSteps = 15;  // (half a second: he finishes the turn after the stick lets go)
-        static uint64_t lastStickStep = 0;
-        if (g_stickPushed && !g_stickBack) lastStickStep = interp::logic_steps();
-        const bool turningToStick = lastStickStep && interp::logic_steps() <= lastStickStep + kAfterStickSteps;
-        const bool wouldFaceAway = off > (facesAway ? 80.0f : 100.0f) * kPi / 180.0f;
-        facesAway = wouldFaceAway && !turningToStick;
-        // (proof it ran, every 10 s while it does: the steps the arms stayed on the controllers that would have gone
-        // to the animation, and how far he faced from the view)
-        static int keptSteps = 0;
-        static float keptMax = 0;
-        static uint64_t lastKeptStep = ~0ull;
-        static auto keptSince = std::chrono::steady_clock::now();
-        if (wouldFaceAway && turningToStick && interp::logic_steps() != lastKeptStep) {
-            lastKeptStep = interp::logic_steps();
-            ++keptSteps;
-            keptMax = std::max(keptMax, off);
-        }
-        if (keptSteps && std::chrono::steady_clock::now() - keptSince > std::chrono::seconds(10)) {
-            LOG("[vr] arms kept on the controllers while Link turns to the stick (10 s): %d steps he faced past 100 "
-                "degrees from the view (at most %.0f), action 0x%X, held item 0x%X",
-                keptSteps, double(keptMax * 180.0f / kPi), unsigned(armProc), unsigned(ld16(link + 0x69B0)));
-            keptSteps = 0;
-            keptMax = 0;
-            keptSince = std::chrono::steady_clock::now();
-        } else if (!keptSteps) {
-            keptSince = std::chrono::steady_clock::now();
-        }
-    }
+    g_bodyIn = {};  // (body IK phase 2: filled by the arms below)
+    // (body IK phase 4, vr.bodyIk) the arms' share of the body IK in first-person play: the estimated clavicles and the
+    // animation's elbow (below), faded over 0.25 s
+    static float bodyIkArms = 0;
+    bodyIkArms = std::clamp(bodyIkArms + (body_ik(c) && g_bodyEstimate.valid && first_person_play() ? 1.0f : -1.0f) *
+                                             kStepSeconds / 0.25f, 0.0f, 1.0f);
     for (int side = 0; side < 2; ++side) {
         // Link's left arm follows the left controller, his right arm the right one
         const auto& hand = g_input.hand[side];
@@ -9620,17 +10291,22 @@ void link_arms(uint32_t link) {
         // moving, the arms re-aimed to the controllers meanwhile) on a vine wall (CLIMB_UP_START 0x3D .. CLIMB_MOVE_SIDE
         // 0x40) too: the game's pose, his hands on the vines, as on a ledge
         const bool vineWall = armProc >= 0x3D && armProc <= 0x40;
-        const bool hanging = hang_proc(armProc) || vineWall;
-        const bool tracked = haveHead && hand.active && !carrying && !facesAway && !hanging;
+        // (2026-12-16, the owner: "ladders for now his hands should stay on the ladder and move as he climbs") on a
+        // ladder (LADDER_UP_START 0x38 .. LADDER_MOVE 0x3C) too: the game's climb, his hands on the rungs. At once, as on
+        // a ledge: whether the game reads his hands there is not known
+        const bool ladder = armProc >= 0x38 && armProc <= 0x3C;
+        const bool hanging = hang_proc(armProc) || vineWall || ladder;
+        // (a spin attack too: on the controllers, with a body as without, the owner's rule above)
+        const bool tracked = haveHead && hand.active && !carrying && !hanging;
         {
             static bool wasTracked[2] = {};
             if (tracked != wasTracked[side]) {
                 wasTracked[side] = tracked;
                 const char* why = tracked ? "follows the controller again"
                                   : hanging && vineWall ? "stops: Link climbs a vine wall (the game's pose: his hands move him along it)"
+                                  : hanging && ladder ? "stops: Link climbs a ladder (the game's climb: his hands on the rungs)"
                                   : hanging ? "stops: Link hangs from a ledge (the game's pose: his hands move him along it)"
                                   : carrying ? "stops: Link carries something overhead (the game's carry pose)"
-                                  : facesAway ? "stops: Link faces away from the head (walking backwards)"
                                   : !g_armsOk ? "stops: Link's arm joints did not check out"
                                   : !c.armIK ? "stops: arm IK is off"
                                   : !g_head.calibrated() ? "stops: not recentred yet"
@@ -9639,7 +10315,7 @@ void link_arms(uint32_t link) {
                                   : g_thirdPerson.load() ? "stops: third-person view (motion controls off)"
                                   : !haveHead ? "stops: the headset's pose was lost for more than 2 s"
                                   : "stops: the controller's pose was lost for more than 2 s";
-                // (with Link's action: on the boat it should never be "faces away", ship_ride_proc)
+                // (with Link's action)
                 LOG("[vr] %s arm %s (action 0x%X)", side ? "right" : "left", why, unsigned(armProc));
                 if (!tracked && g_armsOk && c.armIK && g_head.calibrated() && g_input.valid && !play_view()) {
                     // which of normal play's conditions failed (aspect.cpp play_camera) and Link's action: a Quest 3
@@ -9660,11 +10336,68 @@ void link_arms(uint32_t link) {
         const float fadeSeconds = gliding || glideFade[side] > 0 ? kGlideFadeSeconds : 0.15f;
         g_armWeight[side] =
             std::clamp(g_armWeight[side] + (tracked ? 1.0f : -1.0f) * kStepSeconds / fadeSeconds, 0.0f, 1.0f);
-        if (!g_armWeight[side] || !tracked) continue;  // tracking lost: the animation (no target to blend to)
+        // Tracking stopped (tracking lost for more than 2 s, third person, an event or a
+        // menu): the arm fades from where it was last posed to the animation over the same 0.15 s as it fades in. It
+        // used to skip the pose at once (the weight counted down unused), so the arm jumped to the animation in one
+        // step (the 2026-12-16 body IK audit). The last pose is kept in Link's own frame, so the fading arm
+        // turns with him.
+        // Not hanging from a ledge or a vine wall, nor carrying overhead: there the game reads his hands right after this
+        // hook (the shimmy moves him by their gap; the carried actor sits on them), so they take the animation at once,
+        // as before
+        if (!tracked) {
+            ArmLastPose& last = g_armLast[side];
+            if (g_armWeight[side] > 0 && last.valid && last.link == link && !hanging && !carrying) {
+                const int* jf = kArmJoints[g_jointSet[side]];
+                const int idx[4] = {kClavicleJoints[g_jointSet[side]], jf[0], jf[1], jf[2]};
+                const Quat q = yaw_quat(stepHeading);
+                const float w = g_armWeight[side];
+                Joint now[4], was[4];
+                bool ok = true;
+                for (int k = 0; k < 4; ++k) {
+                    now[k] = read(idx[k]);
+                    was[k] = last.joints[k];
+                    was[k].pos = stepPos + rotate(q, last.joints[k].pos);
+                    was[k].rot = normalize(q * last.joints[k].rot);
+                    ok = ok && finite(now[k].pos) && finite(was[k].pos);
+                }
+                if (ok) {
+                    if (last.clavicle) {
+                        Joint cl = now[0];
+                        cl.pos = lerp(now[0].pos, was[0].pos, w);
+                        cl.rot = normalize(slerp(now[0].rot, was[0].rot, w));
+                        write(idx[0], cl);
+                    }
+                    // (each bone its own length through the fade: blend_arm)
+                    const ArmJoints arm = blend_arm(ArmJoints{now[1], now[2], now[3]}, ArmJoints{was[1], was[2], was[3]}, w);
+                    write(idx[1], arm.upper);
+                    write(idx[2], arm.lower);
+                    write(idx[3], arm.hand);
+                    changed = true;
+                }
+            }
+            if (!(g_armWeight[side] > 0) || hanging || carrying) last.valid = false;
+            // (an audit, 2026-12-16) its targets end here: the frames between steps no longer pull the hand to the
+            // controller from the last tracked steps' targets while it goes to the animation (on ledges, ladders and
+            // carrying it was pulled off them for the fade), and when it follows the controller again its first step's
+            // blend starts afresh, not from a target seconds old (the hand, and the sword, flicked once: walking backwards)
+            g_lag[side].valid = false;
+            continue;
+        }
+        if (!g_armWeight[side]) continue;
         const int* j = kArmJoints[g_jointSet[side]];
         ArmJoints anim{read(j[0]), read(j[1]), read(j[2])};
+        g_bodyIn.anim[side][0] = anim.upper.pos, g_bodyIn.anim[side][1] = anim.lower.pos, g_bodyIn.anim[side][2] = anim.hand.pos;
+        g_bodyIn.animOk[side] = finite(anim.upper.pos) && finite(anim.lower.pos) && finite(anim.hand.pos);
         const Quat glideHandRot = anim.hand.rot;  // (gliding: the game's pose turns the hand to hold the leaf up)
         Joint clavicle = read(kClavicleJoints[g_jointSet[side]]), clavicleOut = clavicle;
+        // (body IK) His clavicles are never turned by the arms: a person's arm moves at the shoulder and bends at the
+        // elbow, the shoulder does not roll in to reach ("the arm can only bend at the elbow, the shoulder should never
+        // roll inwards", the owner, 2026-12-16). Three turns put together had them up to 87 degrees from where his chest
+        // carries them, 152 to 178 in a recorded bow session, and his shoulders' width went from 28 units to 17 to 23
+        // and back as he held it ("the arm zigs in and out of the shoulder"): the shoulder hold below (to 34 degrees,
+        // lagging a turning chest), the estimate's clavicle (to 33 forwards and up) and the solver's shrug (to 20). With
+        // the body IK none of them: his clavicle where his animated, turned chest has it. Without it, as before
+        const bool clavicleFixed = body_ik(c);
         // The shoulder held steady against the run cycle: the animation lifts and drops Link's shoulders with every
         // stride, and an arm hanging from them carried the hand and the sword up and down while he ran (reported in
         // the headset; worst at full reach, where the hand is clamped to the reach around the shoulder). The upper
@@ -9672,8 +10405,9 @@ void link_arms(uint32_t link) {
         // the bob (measured: it rises and falls 7 to 16 units a second while running; a 9-unit dead zone) and follows a
         // real change of posture (crouching, climbing); the clavicle turns to put it there, at most about 34 degrees,
         // so the arm keeps its bones.
-        if (g_claviclesOk) {
-            const Vec3 fwd = heading_dir(stepHeading), right = heading_right(stepHeading);
+        if (g_claviclesOk && !clavicleFixed) {
+            // (held in the chest's frame: his facing turned by the body IK's chest turn, g_bodyChestTurn)
+            const Vec3 fwd = heading_dir(stepHeading + g_bodyChestTurn), right = heading_right(stepHeading + g_bodyChestTurn);
             const Vec3 rel = anim.upper.pos - stepPos;
             const Vec3 local{dot(rel, right), rel.y, dot(rel, fwd)};
             auto& held = g_shoulderHold[side];
@@ -9730,23 +10464,68 @@ void link_arms(uint32_t link) {
                 }
             }
         }
+        // (body IK phase 4) The clavicle turned as the estimate has it (VRArmIK's: forwards as the hand reaches out in front,
+        // up as it rises, from half an arm on, at most 33 degrees; body::Estimator), about its pivot on his centre line,
+        // the arm carried with it. It takes the place of the shrug on long reaches (ArmStyle::shrug, faded out below).
+        // From the step before's estimate, after the shoulder hold (which steadies the shoulder against the run's bob)
+        if (bodyIkArms > 0 && g_claviclesOk && g_bodyEstimate.valid && !clavicleFixed) {
+            const float fwdA = g_bodyEstimate.clavicleForward[side] * bodyIkArms;
+            const float upA = g_bodyEstimate.clavicleUp[side] * bodyIkArms;
+            const Vec3 C = clavicle.pos;
+            const Vec3 out = Vec3{anim.upper.pos.x - C.x, 0, anim.upper.pos.z - C.z};
+            const Vec3 cf = heading_dir(stepHeading + g_bodyChestTurn), up{0, 1, 0};
+            if ((fwdA > 1e-4f || upA > 1e-4f) && length(out) > 1.0f && finite(C)) {
+                const Vec3 o = normalize(out);
+                const Vec3 yawAxis = cross(o, cf);  // (turning the shoulder from out towards the front)
+                Quat q{};
+                if (length(yawAxis) > 1e-3f) q = axis_angle(normalize(yawAxis), fwdA);
+                const Vec3 o2 = rotate(q, o);
+                const Vec3 liftAxis = cross(o2, up);  // (and from there up)
+                if (length(liftAxis) > 1e-3f) q = normalize(axis_angle(normalize(liftAxis), upA) * q);
+                auto carry = [&](Joint& jt) {
+                    jt.pos = C + rotate(q, jt.pos - C);
+                    jt.rot = normalize(q * jt.rot);
+                };
+                carry(anim.upper);
+                carry(anim.lower);
+                carry(anim.hand);
+                clavicle.rot = normalize(q * clavicle.rot);
+                clavicleOut = clavicle;
+            }
+        }
         const float linkArm = length(anim.lower.pos - anim.upper.pos) + length(anim.hand.pos - anim.lower.pos);
         // (True size: your hands where they are, not scaled to his shorter arm: the controller's offset from your eyes
         // taken as it is, at the world's own scale)
-        const float playerArmUnits = c.trueSize ? linkArm : c.realArmLength * world_scale();
+        // (with the body IK in normal play too: his hand where your hand is, 1:1, his arm drawn longer to reach it,
+        // ArmStyle::maxStretch. Scaled down to his arm's length the hands moved 0.59 of yours and stopped at his reach:
+        // "they don't move with my movements in normal mode", "my arms kept shaking", 2026-12-16)
+        const bool stretchArms = body_ik(c) && !c.trueSize;
+        const float playerArmUnits = c.trueSize || stretchArms ? linkArm : c.realArmLength * world_scale();
         // from the eyes, not the shoulders: the hand is drawn in the direction you see the controller in (the
         // camera's own position for this step: Link's eyes plus the head's lean)
         // (HeadController::step_head: this step's room-scale walk in the origin, stepPos has it too)
-        const Vec3 eyes = g_head.step_head(v.head, stepPos + g_link.eyeOffset + Vec3{0, g_link.eyeHeight, 0},
-                                           c.heightOffset, c.maxHeadOffset, world_scale()).position;
+        // (2026-12-16, the owner: "my sword was randomly flickering back and forth") His eye point as the view has it:
+        // on a step he was turned about his eyes with your body (room_scale_move), his position has moved already and
+        // his eye offset is turned with him only after this (link_executed), so the two together put the eyes off by the
+        // turn's move: both hands, and the sword, were aimed from there for that step, 22 to 39 units from the
+        // controllers, and back the next (a recorded run: six turns of 56 to 116 degrees standing, each the hands' jump
+        // equal to his position's). The turn's move taken back out (HeadController::turned_about_eyes_move)
+        const Vec3 stepEyes = stepPos - g_head.turned_about_eyes_move() + g_link.eyeOffset + Vec3{0, g_link.eyeHeight, 0};
+        // (with the view's own limits, as head_in_game: the walls' lean, leaning back, the floor; an audit, 2026-12-16)
+        const Vec3 eyes = g_head.step_head(v.head, stepEyes, c.heightOffset, c.maxHeadOffset, world_scale(), stepHeading,
+                                           kLeanBackMetres * world_scale(), view_floor(stepEyes, stepPos.y)).position;
         const Vec3 offset = to_game_dir(g_map, hand.grip.position - v.head.position) * world_scale();
         const Vec3 seen = eye_wrist_target(eyes, offset, linkArm, playerArmUnits);
-        Vec3 wrist = keep_in_view(eyes, seen, anim.upper.pos, linkArm * 0.98f);
+        Vec3 wrist = stretchArms ? seen : keep_in_view(eyes, seen, anim.upper.pos, linkArm * 0.98f);
         // detached arms: the hand goes where you see the controller, not held to his shoulder's reach. Beyond it the
         // whole arm (upper arm, forearm, hand) moves out from the shoulder by what the reach lacks, at most one arm's
         // length; every bone keeps its length and the solver below poses it as always. Faded with the arm (tracking
         // lost: the animation's arm, where it was)
         const float detach = g_detachWeight * g_armWeight[side];
+        // (with the body IK too: the step's hand at the controller is what the sword's hits and the held items are placed
+        // from, and what each drawn frame aims his scaled arm at, from his scaled shoulder: frame_correct_pose. Without
+        // it, his own-size arm could not reach and the hand stayed at the edge of its reach: "in true height mode the
+        // hands are locked in a place and cant move 6dof", 2026-12-16)
         if (c.trueSize && finite(seen) && g_armWeight[side] > 0) {
             // True size (asked for, 2026-11-20: "the hands detach from the body ... the hands must be able to move
             // freely"): the hand exactly at the controller, with no reach limit. The (hidden) arm is carried from your
@@ -9797,7 +10576,9 @@ void link_arms(uint32_t link) {
         // (smoothed), the shoulder following extended reaches, the wrist within its range, the controller's roll
         ArmStyle style;
         // from your body's facing (you may have turned away from Link's heading) and where the hand is
-        const Vec3 bodyForward = to_game_dir(g_map, rotate(yaw_quat(g_bodyYaw), {0, 0, -1}));
+        // (with the body IK, the chest's facing: g_bodyChestTurn from his)
+        const Vec3 bodyForward = g_bodyChestTurn != 0 ? heading_dir(stepHeading + g_bodyChestTurn)
+                                                      : to_game_dir(g_map, rotate(yaw_quat(g_bodyYaw), {0, 0, -1}));
         Vec3 natural = natural_pole_body(bodyForward, side ? 1 : -1, wrist - anim.upper.pos, linkArm);
         // the sword hand: its hand is turned to the sword (below); the elbow goes where the forearm lines up with that
         // hand, so the wrist stays straight (asked for in the headset: the wrist bent up to hold the sword). Of the
@@ -9840,12 +10621,78 @@ void link_arms(uint32_t link) {
             const Vec3 axis = normalize(wrist - anim.upper.pos);
             Vec3 toward = elbowWant - anim.upper.pos;
             toward = toward - axis * dot(toward, axis);
-            if (finite(toward) && length(toward) > 1e-3f) natural = normalize(toward);
+            // (2026-12-16) The natural elbow, the wrist bending up to kSwordWristBend to hold the sword; past that the
+            // elbow goes towards the straight-wrist one only as far as it must, and never up and in towards his body.
+            // Taking the straight-wrist elbow outright put it up and inwards in 80 % of the steps with the sword out
+            // (a body capture: the right elbow on its natural side in 388 of 1920 steps, the left in all): "elbows all
+            // twisted around ... don't look natural". The wrist was asked to stay straight (44ee39a2); it now bends a
+            // little, as a real wrist holding a sword does
+            if (finite(toward) && length(toward) > 1e-3f) {
+                // (45: at 30 the natural elbow held the sword in only a quarter of the steps, a 52-degree bend needed at
+                // the median in a capture; tried at 45 on the owner's word, 2026-12-16)
+                constexpr float kSwordWristBend = 45.0f * kPi / 180.0f;
+                const ArmChain chain{length(anim.lower.pos - anim.upper.pos), length(anim.hand.pos - anim.lower.pos)};
+                const Vec3 bf = normalize(Vec3{bodyForward.x, 0, bodyForward.z}, {0, 0, 1});
+                const Vec3 outward = Vec3{-bf.z, 0, bf.x} * (side ? 1.0f : -1.0f);
+                const Vec3 straight = normalize(toward);
+                // how far the wrist bends with the elbow a share t of the way to the straight-wrist one; < 0: that elbow
+                // is up and in, or into his body
+                auto bend_at = [&](float t) {
+                    const Vec3 pole = normalize(lerp(natural, straight, t), natural);
+                    const ArmSolution s = solve_arm(anim.upper.pos, wrist, pole, chain);
+                    if (!finite(s.elbow) || !finite(s.wrist)) return -1.0f;
+                    Vec3 e = s.elbow - anim.upper.pos;
+                    e = e - axis * dot(e, axis);
+                    if (length(e) > 1e-3f) {
+                        e = normalize(e);
+                        const float out = dot(e, outward);
+                        if ((e.y > 0.35f && out < -0.2f) || out < -0.6f) return -1.0f;
+                    }
+                    return std::acos(std::clamp(dot(normalize(s.wrist - s.elbow), along), -1.0f, 1.0f));
+                };
+                auto holds = [&](float t) { const float b = bend_at(t); return b >= 0 && b <= kSwordWristBend; };
+                // (2026-12-16) the least share that holds the sword within kSwordWristBend, found continuously
+                // (halving), not from nine fixed candidates: stepping between those the elbow jumped up to 36 degrees
+                // from one step to the next (a capture). Where none holds it, the acceptable candidate bending least
+                float t = 0.0f;
+                if (!holds(0.0f)) {
+                    if (holds(1.0f)) {
+                        float lo = 0.0f, hi = 1.0f;
+                        for (int it = 0; it < 10; ++it) {
+                            const float mid = 0.5f * (lo + hi);
+                            (holds(mid) ? hi : lo) = mid;
+                        }
+                        t = hi;
+                    } else {
+                        float bestBend = 1e9f;
+                        for (int k = 0; k <= 8; ++k) {
+                            const float b = bend_at(float(k) / 8.0f);
+                            if (b >= 0 && b < bestBend) bestBend = b, t = float(k) / 8.0f;
+                        }
+                    }
+                }
+                // and eased over kSwordElbowSeconds, so it moves, never jumps
+                constexpr float kSwordElbowSeconds = 0.08f;
+                static float eased[2] = {};
+                eased[side] += (t - eased[side]) * (1.0f - std::exp(-kStepSeconds / kSwordElbowSeconds));
+                natural = normalize(lerp(natural, straight, eased[side]), natural);
+            }
         }
         const float k = 1.0f - std::exp(-kStepSeconds / 0.1f);
         g_elbowPole[side] = normalize(lerp(g_elbowPole[side], natural, k), natural);
         style.pole = g_elbowPole[side];
         style.poleBlend = 1.0f;  // not the idle animation's elbow: it sways with his breathing while you hold still
+        if (stretchArms) style.maxStretch = kHandStretchMax;  // (your arm is about 1.7 of his; as far as the controller is)
+        // the roll about the arm kept from step to step (ArmStyle::twistMemory), afresh after the arm was not posed
+        static float twistMemory[2] = {NAN, NAN};
+        static uint64_t twistStep[2] = {};
+        if (interp::logic_steps() > twistStep[side] + 1) twistMemory[side] = NAN;
+        twistStep[side] = interp::logic_steps();
+        style.twistMemory = &twistMemory[side];
+        // (body IK phase 4) no shrug: the clavicle stays where his chest carries it. (Until 2026-12-16 his empty hands
+        // also took a share of the animation's elbow, a fifth standing, half moving, 0.6 swimming, and held ones none: a
+        // second arm model by what the hands held. One body model: the same elbow rule with or without anything held)
+        if (bodyIkArms > 0) style.shrug *= 1.0f - bodyIkArms;
         style.twist = controller_roll(hand.aim.orientation);
         // detached arms: the hand bends and twists as far as the controller (80 and 100 degrees otherwise)
         style.wristLimit = detached_limit(style.wristLimit, kPi, detach);
@@ -9884,9 +10731,16 @@ void link_arms(uint32_t link) {
                 style.rigid = true;
                 style.ctrl = to_game_orientation(g_map, hand.aim.orientation);
                 style.ctrlToHand = g_ctrlToHand[g_jointSet[side]];
+                // (2026-12-17, the owner's rule: the hand where the controller is, its turn too) not held to 80 degrees off the
+                // forearm, which is the step's, not the one drawn: the arrow's hand was turned up to 25 degrees off its
+                // controller in 7 to 10 % of three recorded runs' bow steps
+                style.wristLimit = kPi;
             }
         }
-        ArmJoints posed = pose_arm_natural(anim, g_claviclesOk ? &clavicle : nullptr, wrist, point, style,
+        g_bodyIn.eye = eyes;
+        g_bodyIn.wrist[side] = wrist;
+        g_bodyIn.hand[side] = finite(wrist);
+        ArmJoints posed = pose_arm_natural(anim, g_claviclesOk && !clavicleFixed ? &clavicle : nullptr, wrist, point, style,
                                            g_armWeight[side], &clavicleOut, &g_hingeLocal[side]);
         if (!finite(posed.hand.pos) || !finite(posed.lower.pos)) continue;
         // (diagnostics, 2026-11-13: a Quest 3S player's empty hands showed open, palms forward and down, fingers up, while
@@ -9978,6 +10832,22 @@ void link_arms(uint32_t link) {
         write(j[0], posed.upper);
         write(j[1], posed.lower);
         write(j[2], posed.hand);
+        g_bodyIn.posed[side][0] = posed.upper.pos, g_bodyIn.posed[side][1] = posed.lower.pos, g_bodyIn.posed[side][2] = posed.hand.pos;
+        g_bodyIn.posedOk[side] = finite(posed.upper.pos) && finite(posed.lower.pos) && finite(posed.hand.pos);
+        {
+            // (kept in Link's frame for the fade-out above)
+            ArmLastPose& last = g_armLast[side];
+            const Quat qi = conjugate(yaw_quat(stepHeading));
+            const Joint world[4] = {clavicleOut, posed.upper, posed.lower, posed.hand};
+            for (int k = 0; k < 4; ++k) {
+                last.joints[k] = world[k];
+                last.joints[k].pos = rotate(qi, world[k].pos - stepPos);
+                last.joints[k].rot = normalize(qi * world[k].rot);
+            }
+            last.clavicle = g_claviclesOk;
+            last.link = link;
+            last.valid = finite(posed.hand.pos) && finite(posed.upper.pos) && finite(posed.lower.pos);
+        }
         g_lag[side].handRot = posed.hand.rot;  // (the hand each pass is turned from: FrameHand::handNow)
         g_lag[side].haveHand = finite(posed.hand.pos);
         // diagnostics (WWHD_VR_TRACE_HAND=1): the posed hand against the eyes, per step, with Link's speed
@@ -10010,6 +10880,215 @@ void link_arms(uint32_t link) {
         }
     }
     if (changed) st16(block + kMtxBlockFlags, uint16_t(ld16(block + kMtxBlockFlags) | kMatricesChanged));
+    // (body IK phase 2) the body estimated from the headset and the hands this step: logged every 2 s and captured, not
+    // applied to his skeleton (docs/VR_BODY_IK.md, "Pose estimation")
+    g_bodyEstimate = {};
+    // (True size) Your stature, measured once and kept (docs/VR_BODY_IK.md "Your size"): from your arms held straight out
+    // to the sides for half a second (body::ArmsOutMeasure: no floor needed), or, when the tracking space is floor level
+    // and your eye height above it then gives the same stature within 5 % (standing, the floor right), from that, which
+    // is 4 times as close (ANSUR II: a stature from the eye height within 0.9 cm, one standard error; from the span 3.9).
+    // Asked for until measured. Saved (vr.bodyStature); sitting, standing and recentring never change it
+    if (c.trueSize && haveHead) {  // (Real VRIK: with True Height your height, with a height set still your arms)
+        static body::ArmsOutMeasure armsOut;
+        const xr::HandState& hl = g_input.hand[0];
+        const xr::HandState& hr = g_input.hand[1];
+        const bool handsOk = g_input.valid && hl.active && hr.active && !hl.held && !hr.held && !hl.estimated && !hr.estimated;
+        const float span = armsOut.update(v.head.position, hl.grip.position, hr.grip.position, handsOk);
+        // (True Height is your actual height, the owner, 2026-12-16: measured, again whenever you hold your arms out;
+        // a height of your choosing is Real VRIK with True Height off, vr.bodyHeight)
+        if (span > 0) {
+            float stature = span;
+            const float fromEyes = v.head.position.y / kEyeShareOfHeight;
+            const bool floorAgrees = session().stage_space() && std::fabs(fromEyes - span) < 0.05f * span;
+            if (floorAgrees) stature = fromEyes;
+            LOG("[vr] True size: your stature measured, %.3f m (arms out: %.3f m; the eyes %.2f m over the floor give %.3f m, "
+                "%s)", double(stature), double(span), double(v.head.position.y), double(fromEyes),
+                floorAgrees ? "agreeing: used" : session().stage_space() ? "not agreeing: the floor or your posture is off, not used"
+                                                                          : "no floor-level space");
+            save_body_stature(stature);
+            char note[160];
+            std::snprintf(note, sizeof note, "VR: measured you at %.2f m tall (your arms %.2f m, shoulder to wrist)",
+                          double(stature), double(body::kHumanShoulderToWrist * stature));
+            ss::notice(note);
+        }
+        static auto lastAsk = std::chrono::steady_clock::now() - std::chrono::seconds(25);
+        // (asked for only where it is used: True Height's height, Real VRIK's arms; not Body off at a height set)
+        const bool needed = c.trueHeight || body_mode(c) == BodyMode::Real;
+        if (needed && !(c.bodyStature > 0) && first_person_play() &&
+            std::chrono::steady_clock::now() - lastAsk > std::chrono::seconds(30)) {
+            lastAsk = std::chrono::steady_clock::now();
+            ss::notice("VR: hold both arms straight out to your sides for a moment to measure your height and arms");
+        }
+    }
+    // (True size) Your standing eye height is the most you stand at: no one's eyes are above it but on tiptoe. The view's
+    // reference was only where you recentred, so recentred seated or slouched and then standing straight, the view rose
+    // past your standing eye height and your eyes were up to 47 cm above his neck (a replay of a recorded run, 2026-12-16;
+    // a person's is 12.5). Your head held more than 6 cm above it for a second (not on the way up or down) raises it to
+    // your head, eased over about a quarter second: a crouch or sitting is then measured from your real standing height
+    // (as the shipped systems do: research_notes/VR avatar body size calibration/). Not with vr.posture seated
+    if (c.trueSize && haveHead && c.posture != Posture::Seated && first_person_play() && g_head.calibrated()) {
+        static int heldAbove = 0;
+        static float lastY = NAN;
+        const float rise = v.head.position.y - g_head.origin_now().y;
+        const bool steady = std::isfinite(lastY) && std::fabs(v.head.position.y - lastY) < 0.01f;
+        lastY = v.head.position.y;
+        heldAbove = rise > 0.06f && steady ? heldAbove + 1 : rise > 0.02f && heldAbove >= 30 ? heldAbove : 0;
+        if (heldAbove >= 30) {
+            const float dy = rise * 0.25f;
+            g_head.raise_standing_reference(dy);
+            static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+            if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(5)) {
+                lastLog = std::chrono::steady_clock::now();
+                LOG("[vr] True size: your head held %.0f cm above your standing reference: it is raised to it (your eyes "
+                    "back at your standing eye height)", double(rise * 100.0f));
+            }
+        }
+    } 
+    if (haveHead && (g_bodyIn.hand[0] || g_bodyIn.hand[1]) && first_person_play()) {
+        g_bodyIn.valid = true;
+        g_bodyIn.head = to_game_orientation(g_map, v.head.orientation);
+        g_bodyIn.linkPos = stepPos;
+        g_bodyIn.linkHeading = stepHeading;
+        g_bodyIn.dt = kStepSeconds;
+        g_bodyIn.mapHeading = g_map.heading;
+        // (your head below where it was at the recentre, in game units: the crouch, whatever the view's height is)
+        // (seated, vr.posture: none; leaning down from a chair is a reach, not a crouch: "i wasn't crouching i was seated")
+        // Measured at the base of your skull (below and behind your eyes, turning with your head), not at the eyes: looking
+        // down at his body lowered your eyes by 13 to 37 units and read as a crouch of 0.3 to 0.45, his body sinking
+        // whenever you looked at it (a capture, 2026-12-16); at the skull's base looking down is no drop at all
+        const float skullBelow = (g_map.origin.y - kSkullBaseBelowEyes) -
+                                 (v.head.position + rotate(v.head.orientation, Vec3{0, -kSkullBaseBelowEyes, kSkullBaseBehindEyes})).y;
+        g_bodyIn.headDrop = c.posture == Posture::Seated ? 0.0f : std::max(0.0f, skullBelow * world_scale());
+        // (the pelvis kept on his facing unless he stands: the game turns him while he moves, and the drawn body
+        // follows the estimate only standing, phase 3 above)
+        g_bodyIn.holdPelvis = !(g_bodyYours && !g_animWalks);
+        g_bodyEstimate = g_bodyEst.update(g_bodyIn);
+        static struct {
+            int n = 0;
+            double twist = 0, pelvisOff = 0, crouch = 0, lean = 0, clav = 0;
+            float twistMax = 0, chestStep = 0, pelvisStep = 0, elbowStep[2] = {}, natPosed[2] = {}, animPosed[2] = {};
+            int natPosedN[2] = {}, animPosedN[2] = {};
+            float lastChest = 0, lastPelvis = 0, lastElbow[2] = {};
+            bool have = false, haveElbow[2] = {};
+        } st;
+        const body::Estimate& e = g_bodyEstimate;
+        if (e.valid) {
+            const float deg = 180.0f / kPi;
+            const float twist = std::fabs(body::wrap(e.chestYaw - e.headYaw));
+            st.twist += twist;
+            st.twistMax = std::max(st.twistMax, twist);
+            st.pelvisOff += std::fabs(body::wrap(e.pelvisYaw - e.headYaw));
+            st.crouch += e.crouch;
+            st.lean += e.leanForward;
+            st.clav += std::max({e.clavicleForward[0], e.clavicleForward[1], e.clavicleUp[0], e.clavicleUp[1]});
+            if (st.have) {
+                st.chestStep = std::max(st.chestStep, std::fabs(body::wrap(e.chestYaw - st.lastChest)));
+                st.pelvisStep = std::max(st.pelvisStep, std::fabs(body::wrap(e.pelvisYaw - st.lastPelvis)));
+            }
+            st.lastChest = e.chestYaw, st.lastPelvis = e.pelvisYaw, st.have = true;
+            for (int s = 0; s < 2; ++s) {
+                if (e.elbowNaturalOk[s]) {
+                    if (st.haveElbow[s])
+                        st.elbowStep[s] = std::max(st.elbowStep[s], std::fabs(body::wrap(e.elbowNatural[s] - st.lastElbow[s])));
+                    st.lastElbow[s] = e.elbowNatural[s], st.haveElbow[s] = true;
+                }
+                if (e.elbowNaturalOk[s] && e.elbowPosedOk[s])
+                    st.natPosed[s] += std::fabs(body::wrap(e.elbowNatural[s] - e.elbowPosed[s])), ++st.natPosedN[s];
+                if (e.elbowAnimOk[s] && e.elbowPosedOk[s])
+                    st.animPosed[s] += std::fabs(body::wrap(e.elbowAnim[s] - e.elbowPosed[s])), ++st.animPosedN[s];
+            }
+            if (++st.n == 60) {
+                auto avg = [](float sum, int n) { return n ? double(sum / float(n)) : std::nan(""); };  // (nan: none)
+                LOG("[vr] body estimate (2 s): chest turned from the head %.0f deg on average (at most %.0f), pelvis %.0f; "
+                    "crouch %.2f, neck %.1f units ahead of his feet, clavicles up to %.0f deg; steadiness, most per step: "
+                    "chest %.1f, pelvis %.1f, elbows %.1f / %.1f deg; elbow posed against the natural one %.0f / %.0f, "
+                    "against the animation's %.0f / %.0f deg (left / right)",
+                    st.twist / st.n * deg, double(st.twistMax * deg), st.pelvisOff / st.n * deg, st.crouch / st.n,
+                    st.lean / st.n, st.clav / st.n * deg, double(st.chestStep * deg), double(st.pelvisStep * deg),
+                    double(st.elbowStep[0] * deg), double(st.elbowStep[1] * deg), avg(st.natPosed[0], st.natPosedN[0]) * deg,
+                    avg(st.natPosed[1], st.natPosedN[1]) * deg, avg(st.animPosed[0], st.animPosedN[0]) * deg,
+                    avg(st.animPosed[1], st.animPosedN[1]) * deg);
+                st = {};
+            }
+        }
+    } else {
+        g_bodyEst.reset();
+    }
+    if (FILE* const f = body_capture_file(); f && g_bodyCapture.animN) {
+        // one record (tools/vr/body_capture.py has the layout)
+        const uint32_t tag = 0x50545342;  // "BSTP"
+        const uint64_t step = interp::logic_steps();
+        const uint32_t proc = ld32(link + kCurProc);
+        const uint32_t flags = (haveHead ? 1u : 0u) | (g_input.hand[0].active ? 2u : 0u) |
+                               (g_input.hand[1].active ? 4u : 0u) | (g_thirdPerson.load() ? 8u : 0u) |
+                               (play_view() ? 16u : 0u) | (first_person_play() ? 32u : 0u) | (c.hideBody ? 64u : 0u) |
+                               (c.showBody ? 128u : 0u) | (c.hideArms ? 256u : 0u) | (c.detachedArms ? 512u : 0u) |
+                               (c.matchLinkBody ? 1024u : 0u) | (locked_on(link) ? 2048u : 0u) |
+                               (g_input.hand[0].held ? 4096u : 0u) | (g_input.hand[1].held ? 8192u : 0u) |
+                               (g_input.valid ? 16384u : 0u);
+        std::fwrite(&tag, 4, 1, f);
+        std::fwrite(&step, 8, 1, f);
+        std::fwrite(&proc, 4, 1, f);
+        std::fwrite(&flags, 4, 1, f);
+        const float place[10] = {stepPos.x, stepPos.y, stepPos.z, stepHeading, g_body.yaw, g_armWeight[0], g_armWeight[1],
+                                 world_scale(), float(g_jointSet[0]), float(g_jointSet[1])};
+        capture_put(f, place, 10);
+        const float map[8] = {g_map.anchor.x, g_map.anchor.y, g_map.anchor.z, g_map.heading, g_map.unitsPerMetre,
+                              g_map.origin.x, g_map.origin.y, g_map.origin.z};
+        capture_put(f, map, 8);
+        capture_pose(f, v.head);
+        for (int side = 0; side < 2; ++side) {
+            capture_pose(f, g_input.hand[side].grip);
+            capture_pose(f, g_input.hand[side].aim);
+        }
+        const uint16_t jn = g_bodyCapture.animN;
+        std::fwrite(&jn, 2, 1, f);
+        capture_put(f, g_bodyCapture.anim, size_t(jn) * 12);
+        float out[64 * 12];
+        for (uint32_t i = 0; i < uint32_t(jn) * 12; ++i) out[i] = float(ldf32(mtx + i * 4));
+        capture_put(f, out, size_t(jn) * 12);
+        {
+            // (version 2) the body estimate: 32 floats (tools/vr/body_capture.py)
+            const body::Estimate& e = g_bodyEstimate;
+            float est[32];
+            int k = 0;
+            for (const Vec3& p : {e.headJoint, e.neck, e.shoulderCentre, e.shoulder[0], e.shoulder[1]})
+                est[k++] = p.x, est[k++] = p.y, est[k++] = p.z;
+            est[k++] = e.headYaw, est[k++] = e.chestYaw, est[k++] = e.pelvisYaw, est[k++] = e.crouch;
+            est[k++] = e.leanForward, est[k++] = e.leanRight;
+            for (int s = 0; s < 2; ++s) est[k++] = e.clavicleForward[s], est[k++] = e.clavicleUp[s];
+            for (int s = 0; s < 2; ++s) est[k++] = e.elbowNatural[s], est[k++] = e.elbowAnim[s], est[k++] = e.elbowPosed[s];
+            est[k++] = float((e.valid ? 1 : 0) | (e.elbowNaturalOk[0] ? 2 : 0) | (e.elbowNaturalOk[1] ? 4 : 0) |
+                             (e.elbowAnimOk[0] ? 8 : 0) | (e.elbowAnimOk[1] ? 16 : 0) | (e.elbowPosedOk[0] ? 32 : 0) |
+                             (e.elbowPosedOk[1] ? 64 : 0));
+            capture_put(f, est, size_t(k));
+        }
+        {
+            // (version 3) his body as last drawn and the view's head for it: u16 count, count x 12 floats, 7 floats
+            std::lock_guard<std::mutex> dl(g_bodyCapture.drawnMutex);
+            const uint16_t dn = g_bodyCapture.drawnN;
+            std::fwrite(&dn, 2, 1, f);
+            capture_put(f, g_bodyCapture.drawn, size_t(dn) * 12);
+            capture_put(f, g_bodyCapture.drawnHead, 7);
+            g_bodyCapture.drawnN = 0;
+        }
+        {
+            // (version 4) the held item as the game has it (game_item), then his body model's draws since the step
+            // before and how many the frame pass carried to its end (u16 each)
+            const uint16_t item = game_item(link);
+            static uint32_t lastCalls = 0, lastCorrected = 0;
+            const uint32_t calls = g_bodyDrawDiag.totalCalls.load(), corrected = g_bodyDrawDiag.totalCorrected.load();
+            const uint16_t dc = uint16_t(std::min<uint32_t>(calls - lastCalls, 0xFFFF));
+            const uint16_t dk = uint16_t(std::min<uint32_t>(corrected - lastCorrected, 0xFFFF));
+            lastCalls = calls;
+            lastCorrected = corrected;
+            std::fwrite(&item, 2, 1, f);
+            std::fwrite(&dc, 2, 1, f);
+            std::fwrite(&dk, 2, 1, f);
+        }
+        g_bodyCapture.animN = 0;
+        if (++g_bodyCapture.records % 30 == 0) std::fflush(f);
+    }
 }
 
 // ---- Link's first-person presentation
@@ -10295,6 +11374,8 @@ struct HookPullDiag {
 // rests inside the barrel). The laser starts there and runs along +X, both from the model as drawn (frame_correct_pose)
 constexpr float kHookMuzzleX = 24.27f;
 struct HookBarrel { bool valid = false; Vec3 dir; std::chrono::steady_clock::time_point at; } g_hookBarrel;  // (game space)
+std::chrono::steady_clock::time_point g_bowLaserAt{};  // the bow's laser last set (bow_laser_drawn)
+uint64_t g_bowLaserPass = ~0ull;  // the pass it was set in: with the bow, or with the arrow when the bow had no line
 void hookshot_tip_begin(uint32_t link) {
     g_hookshotTip.rest = false;
     if (!first_person_play() || game_item(link) != kItemHookshot) return;
@@ -10604,7 +11685,16 @@ void link_draw_begin(uint32_t link) {
             const int side = aim_side(c, game_item(link));
             const int set = g_jointSet[side];
             if (g_input.valid && g_input.hand[side].active && g_ctrlToHandOk[set]) {
-                const Quat ctrlHand = normalize(to_game_orientation(g_map, g_input.hand[side].aim.orientation) * g_ctrlToHand[set]);
+                // (2026-12-17, the owner: the arrow's laser ghosts back and forth turning with the stick, the hookshot's
+                // does not) the controller as the step posed the hand from it (g_lag, link_arms), not as it is now: this runs
+                // at every draw, his hand is the step's until the next one, and each pass then turns both by the controller's
+                // turn since the step (frame_correct_pose). From the controller of now that turn counted twice, by a share
+                // that changed each pass: the bow, and the line of its arrow and laser, turned back and forth against the
+                // hand by 0.6 degrees a frame (15 cm at the laser's end), as the picked-up stick had (g_weaponGrip)
+                const auto& lag = g_lag[side];
+                const Quat ctrl = lag.valid && lag.haveHand ? lag.curRot
+                                                            : to_game_orientation(g_map, g_input.hand[side].aim.orientation);
+                const Quat ctrlHand = normalize(ctrl * g_ctrlToHand[set]);
                 if (std::isfinite(ctrlHand.x) && std::isfinite(ctrlHand.w)) frame = ctrlHand;
             }
         }
@@ -10792,6 +11882,7 @@ Joint moved_with(const Joint& j, const HandMove& h) {
     return out;
 }
 void hook_laser_drawn(Vec3 muzzleGame, Vec3 barrelGame);  // (the aiming laser, below)
+void bow_laser_drawn(Vec3 headGame, Vec3 dirGame);         // (likewise for the arrow, below)
 // the arrow square to the bow (g_bowRest): its rest, its way (the bow's +X) and its nock (the drawing hand's place
 // along that way, the head kept kHeadPastBow past the rest); false until the bow has been drawn
 bool bow_arrow_square(uint64_t pass, Vec3& rest, Vec3& dir, Vec3& nock) {
@@ -10843,6 +11934,16 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
     const bool arrow = keptArrow && model == ld32(keptArrow + kArrowModel);
     const bool glow = keptArrow && g_arrowGlow.arrow == keptArrow && model == g_arrowGlow.model &&
                       ld32(g_arrowGlow.actor + kGlowModel) == model;  // (still that effect's model)
+    if (body) {  // (diagnostics: every draw of his body model, corrected or not)
+        BodyDrawDiag& dd = g_bodyDrawDiag;
+        dd.calls.fetch_add(1, std::memory_order_relaxed);
+        dd.totalCalls.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t ps = g_passSerial.load(std::memory_order_relaxed);
+        if (dd.pass.exchange(ps) != ps) dd.inPass.store(0);
+        const uint32_t k = dd.inPass.fetch_add(1) + 1;
+        uint32_t m = dd.maxPerPass.load();
+        while (k > m && !dd.maxPerPass.compare_exchange_weak(m, k)) {}
+    }
     if (!body && !hands && !heldModel && !bracelets && !weapon && !arrow && !glow) return false;
     const Config c = config();
     if (!c.armIK) return false;
@@ -10864,22 +11965,410 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
         const float tc = std::clamp(t, 0.0f, 1.0f);
         const Vec3 eyeOffset = g_link.eyeBlendSeeded ? lerp(g_link.prevEyeOffset, g_link.eyeOffset, tc) : g_link.eyeOffset;
         const Vec3 pivot = turn_pivot(lerp(g_link.prevPos, g_link.pos, tc), eyeOffset, g_link.offsetSeeded);
-        g_bodyTurn = {turning, pivot, turnRot, pass};
+        // (2026-12-16) his body kept behind your eyes along where you look. The eyes are his eye point: in front of his
+        // head along *his* facing (link_executed: the head joint plus g_link.eyeForward, about 18.6 units). Where he faces
+        // away from where you look (running and turning, the stick taking him one way while you look another) his head
+        // and body came out level with or in front of your eyes: a body capture, his chest and shoulders 24 units in
+        // front of the eyes along the view with him facing more than 90 degrees from it, level at 30 to 60 (reported:
+        // "running and turning with Link your body gets in front of you"). Where his head is less than that distance
+        // behind the eyes along the view, his drawn body (and what is on his back) moves back along the view until it
+        // is; facing the view it is already, and nothing moves. Only where he is drawn: his position, collision, the
+        // game's reads of his joints and the view are unchanged
+        Vec3 viewShift{};
+        // (with the body IK his body is placed under your head instead: the neck fit below)
+        const bool fitNeck = body_ik(c) && g_passHeadValid && uint32_t(kNeckJoint) < n && finite(g_passHead.position);
+        if (!fitNeck && g_passHeadValid && g_link.forwardSeeded && uint32_t(kHeadJointIndex) < n) {
+            const Vec3 vd = to_game_dir(g_map, rotate(yaw_quat(yaw_of(g_passXrHead.orientation)), Vec3{0, 0, -1}));
+            const Vec3 view = normalize(Vec3{vd.x, 0, vd.z}, Vec3{});
+            Joint hj = be_joint(w + 12 * kHeadJointIndex);
+            if (turning) hj.pos = pivot + rotate(turnRot, hj.pos - pivot);
+            const Vec3 eye = lerp(g_link.prevPos, g_link.pos, tc) + eyeOffset;
+            // (kViewShiftSlack: the eye point trails his head by up to 4 units through its dead zone, and the run's bob moves
+            // the head; without the slack the body slid by a few units in half the steps for nothing: replayed on a capture)
+            const float gap = g_link.eyeForward.value - kViewShiftSlack;
+            const float ahead = dot(Vec3{hj.pos.x - eye.x, 0, hj.pos.z - eye.z}, view);
+            if (length(view) > 0.5f && finite(hj.pos) && std::isfinite(ahead) && std::isfinite(gap) && gap > 0 &&
+                ahead > -gap)
+                viewShift = view * -std::min(ahead + gap, kMaxViewShift);
+            // (diagnostics: how often and how far, every 10 s while it happens)
+            static int shifted = 0, passes = 0;
+            static float most = 0;
+            static auto since = std::chrono::steady_clock::now();
+            ++passes;
+            if (length(viewShift) > 1e-3f) ++shifted, most = std::max(most, length(viewShift));
+            if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) {
+                if (shifted)
+                    LOG("[vr] body kept behind the eyes (10 s): in %d of %d frames, by up to %.1f units (Link facing away "
+                        "from the view)", shifted, passes, double(most));
+                shifted = passes = 0;
+                most = 0;
+                since = std::chrono::steady_clock::now();
+            }
+        }
+        const bool shifting = length(viewShift) > 1e-3f;
+        g_bodyTurn = {turning || shifting, pivot, turnRot, pass, viewShift};
         Joint handBlend[2], lowerBlend[2];  // as blended, before the turn (what models on them are placed against)
         for (int set = 0; set < 2; ++set) {
             const uint32_t jl = uint32_t(kArmJoints[set][1]), jh = uint32_t(kArmJoints[set][2]);
             if (jh < n) handBlend[set] = be_joint(w + 12 * jh);
             if (jl < n) lowerBlend[set] = be_joint(w + 12 * jl);
         }
-        if (turning) {
+        // (body IK in True size, vr.bodyIk with vr.trueSize) His drawn body scaled up to you: the view is at your own eye
+        // height above his feet, his body his own size under it (his head about at your chest), so it was hidden. Scaled
+        // by your eye height over his (true_size_body_scale), about the ground under his head, so his head comes up to
+        // your view and his arms reach as far as yours; the arms are re-aimed below from the scaled shoulders, with the
+        // scaled bones. His hands are scaled with him; what he holds is not (the sword's reach and hits stay the game's).
+        // Only the drawing (the owner, 2026-12-16: "in True Height mode ... unhide the body and have the IK match your
+        // own real body")
+        // (True size with the body IK: docs/VR_BODY_IK.md "Human proportions") His drawn skeleton rebuilt to an average
+        // person of your height (the owner, 2026-12-16: "you can't have unreal body demensions"; chose human proportions).
+        // Your height from your standing eye height (the view's: True size's height, any height offset, your skull's base
+        // above where you recentred when you stand taller; not a crouch, that is his crouch), eased over 0.3 s. Each bone
+        // keeps its turn and is resized along itself (body::human_body), his skin with it: legs about 3 times his own, his
+        // torso about his own length, his shoulders and hips a person's width, his arms your own length; his head and neck
+        // are a person's (the neck fit below). His feet are put back on the ground. Held items keep the game's size
+        float bodyScale = 1.0f;  // (his legs' factor: the stepping's sizes)
+        bool scaling = false;
+        g_bodyTurn.scale = 1.0f;
+        if (c.trueSize && body_ik(c) && n >= uint32_t(rig::kJointCount)) {
+            const float ws = world_scale();
+            // your stature, measured and kept (vr.bodyStature, docs/VR_BODY_IK.md "Your size"): nothing about your head's
+            // height now. (It was your eye height at the recentre plus your head above that place: a seated recentre over
+            // the PS VR2 on Monado's floor, 0.94 m low, built him for 230 cm and standing 169, and rising grew him, 2026-12-16)
+            // Eased over 0.5 s only when a new measurement comes in
+            const float wantHeight = body_vrik_stature(c) * ws;  // (Real VRIK's one height: body_vrik_stature)
+            static float height = NAN;
+            static auto lastAt = std::chrono::steady_clock::now();
+            const auto nowAt = std::chrono::steady_clock::now();
+            const float sdt = std::clamp(std::chrono::duration<float>(nowAt - lastAt).count(), 0.0f, 0.1f);
+            lastAt = nowAt;
+            if (std::isfinite(wantHeight) && wantHeight > 60.0f && wantHeight < 300.0f) {
+                if (!std::isfinite(height)) height = wantHeight;
+                height += (wantHeight - height) * (1.0f - std::exp(-sdt / 0.5f));
+            }
+            // his arms yours (your_arm_metres: your measured stature's, so with True Height a person's span at his
+            // height; with a height set, still your own arms), eased as his height is
+            static float armWant = NAN;
+            {
+                const float want = your_arm_metres(c) * ws;
+                if (std::isfinite(want) && want > 10.0f) {
+                    if (!std::isfinite(armWant)) armWant = want;
+                    armWant += (want - armWant) * (1.0f - std::exp(-sdt / 0.5f));
+                }
+            }
+            if (std::isfinite(height)) {
+                Joint J[rig::kJointCount];
+                for (int j = 0; j < rig::kJointCount; ++j) J[j] = be_joint(w + 12 * j);
+                // his standing spans as drawn, averaged over about a second while he stands still and you do not crouch
+                // (body::StandingSpans), so the rebuilt body standing is a person's at your height
+                static body::StandingSpans stand;
+                if (body_follow_proc(ld32(link + kCurProc)) && g_bodyIn.headDrop < 0.5f) {
+                    auto ball = [&](int clav) { return J[clav].pos + rotate(J[clav].rot, rig::kClavicleToUpperArm); };
+                    const float legs = 0.5f * ((J[32].pos.y - J[34].pos.y) + (J[37].pos.y - J[39].pos.y));
+                    const float torso = J[14].pos.y - 0.5f * (J[32].pos.y + J[37].pos.y);
+                    const float shoulders = length(ball(5) - ball(9));
+                    constexpr float k = 0.02f;
+                    if (legs > 15.0f && legs < 40.0f) stand.legs += (legs - stand.legs) * k;
+                    if (torso > 30.0f && torso < 70.0f) stand.torso += (torso - stand.torso) * k;
+                    // (the shoulders' width from his bones, not the pose: his shoulders rolled forward or up narrowed the
+                    // span and his rebuilt body came out 1.5 times wide and deep, a capture, 2026-12-16)
+                    (void)shoulders;
+                    // his shoulder joints' middle ahead of his neck along his chest's forward (body::kHumanShoulderAhead)
+                    Vec3 cf = rotate(J[4].rot, Vec3{0, 1, 0});
+                    cf = Vec3{cf.x, 0, cf.z};
+                    if (length(cf) > 1e-3f) {
+                        const float ahead = dot((ball(5) + ball(9)) * 0.5f - J[14].pos, normalize(cf));
+                        if (std::isfinite(ahead) && std::fabs(ahead) < 20.0f) stand.shoulderAhead += (ahead - stand.shoulderAhead) * k;
+                    }
+                }
+                const body::HumanFactors f = body::human_factors(height, armWant, stand);
+                const Vec3 podFrom = J[13].pos;
+                const float feetY = lerp(g_link.prevPos, g_link.pos, tc).y;
+                if (body::human_body(J, f, feetY + body::kHumanAnkle * height)) {
+                    for (int j = 0; j < rig::kJointCount; ++j) put_be_joint(w + 12 * j, J[j]);
+                    scaling = true;
+                    changed = true;
+                    bodyScale = f.thigh;
+                    g_trueSizeScale = f.thigh;  // (the step's crouch: his legs' factor)
+                    g_bodyTurn.scale = f.width;
+                    g_bodyTurn.scalePivot = podFrom;
+                    g_bodyTurn.scaleTo = J[13].pos;
+                    g_bodyTurn.valid = true;
+                    static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                    if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(10)) {
+                        lastLog = std::chrono::steady_clock::now();
+                        LOG("[vr] True size body: human proportions for %.0f units tall (%s): legs x%.2f / %.2f, torso "
+                            "x%.2f, shoulders x%.2f, hips x%.2f, arms x%.2f (shoulder to wrist %.0f)", double(height),
+                            !c.trueHeight ? "the height set" : c.bodyStature > 0 ? "True Height: your measured stature"
+                                                                                  : "True Height, not measured yet: an average adult",
+                            double(f.thigh), double(f.shin), double(f.torso), double(f.shoulder), double(f.hipSide),
+                            double(f.arm), double(armWant));
+                    }
+                }
+            }
+        } else {
+            g_trueSizeScale = 1.0f;
+        }
+        if (turning || shifting) {
             for (uint32_t j = 0; j < n; ++j) {
                 Joint jt = be_joint(w + 12 * j);
                 if (!finite(jt.pos)) continue;
-                jt.pos = pivot + rotate(turnRot, jt.pos - pivot);
-                jt.rot = normalize(turnRot * jt.rot);
+                if (turning) {
+                    jt.pos = pivot + rotate(turnRot, jt.pos - pivot);
+                    jt.rot = normalize(turnRot * jt.rot);
+                }
+                jt.pos = jt.pos + viewShift;
                 put_be_joint(w + 12 * j, jt);
             }
             changed = true;
+        }
+        // (2026-12-16, the neck; body IK) His drawn body placed under your actual head: his neck base where yours is, from
+        // this frame's head pose (the base of your neck, the pivot your head turns about, below and behind your eyes in the
+        // head's frame: kNeckPivotBelowEyes, kNeckPivotBehindEyes, from measured anatomy), across the ground; his feet carry it.
+        // Turning your head about your neck, as it turns, moves your eyes round it and leaves it where it is. His eye
+        // point was 18.6 units in front of his head along his facing, so his neck base was 19 to 21 cm behind your eyes
+        // (a capture), and with him facing away from your view his body came out in front of you (the shift above,
+        // which this takes the place of). At most kMaxNeckFit
+        bool fitting = false;
+        if (fitNeck) {
+            // (his body yours: under your head wherever it is, as yours is; 40 units held it to where the game had him and
+            // it stayed there while you moved, "frozen in place". The 300 only against a jump of the world: a load, a warp)
+            const float kMaxNeckFit = g_bodyYours ? 300.0f : 40.0f;
+            const float ws = world_scale();
+            // (always a human head and neck, whatever his size: "neck size must be human average, you can't have unreal
+            // body demensions", 2026-12-16)
+            const float behind = kNeckPivotBehindEyes;
+            // (his neck joint, the base of his neck, at yours: the pivot your head turns about; his torso hangs from it in
+            // its own direction, as a person's does: the chest's middle under the neck, its front about 12 to 15 cm ahead
+            // of the neck's line, so 3 to 6 cm ahead of the eyes with the head level and behind them looking down,
+            // human_sagittal_geometry.md)
+            const Vec3 target = g_passHead.position + rotate(g_passHead.orientation, Vec3{0, -kNeckPivotBelowEyes, behind}) * ws;
+            const Joint nj = be_joint(w + 12 * uint32_t(kNeckJoint));
+            // (placing his chest 12 cm behind your eyes along your gaze was tried and taken out the same day: with your head
+            // turned from your body, as drawing a bow, it slid his torso back along the gaze, and the measured anatomy has
+            // the torso hang from the neck in its own direction)
+            Vec3 d{target.x - nj.pos.x, 0, target.z - nj.pos.z};
+            if (length(d) > kMaxNeckFit) d = d * (kMaxNeckFit / length(d));
+            if (finite(d) && length(d) > 1e-3f) {
+                for (uint32_t j = 0; j < n; ++j) {
+                    Joint jt = be_joint(w + 12 * j);
+                    if (!finite(jt.pos)) continue;
+                    jt.pos = jt.pos + d;
+                    put_be_joint(w + 12 * j, jt);
+                }
+                g_bodyTurn.shift = g_bodyTurn.shift + d;
+                g_bodyTurn.valid = true;
+                fitting = true;
+                changed = true;
+            }
+            static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+            if (std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(10)) {
+                lastLog = std::chrono::steady_clock::now();
+                LOG("[vr] body IK neck: his neck base under your head, moved %.1f units across; %.1f units below your eyes "
+                    "(%.1f wanted), %.0f cm behind them%s", double(length(d)), double(g_passHead.position.y - nj.pos.y),
+                    double(g_passHead.position.y - target.y), double(behind * 100.0f),
+                    bodyScale > 1.001f ? " (True size, his body scaled to yours)" : "");
+            }
+        }
+        // (body IK phase 7, docs/VR_BODY_IK.md "Stepping") His body yours (g_bodyYours) and his animation not walking his
+        // legs (g_animWalks): his drawn feet stay where they are planted on the ground while his body moves and turns over
+        // them, whatever moves it (your walking, the room-scale walk, the stick while he aims, a turn), each leg bent to its
+        // foot; when a foot is kStepDistance or kStepAngle from where his body will have it, it steps there, lifted, one
+        // foot at a time. Where his body will have it: where it has it now and the way it is travelling for a step's time
+        // (VRIK's prediction), so walking the steps keep up and alternate instead of each foot trailing; a step's time from
+        // 0.30 s standing to 0.18 s at a run (cadence about 1.7 to 2.8 steps a second, walking to running). Before this the
+        // feet were planted only while his position did not change, so whenever anything moved him they slid with his
+        // body: 52 % of his moving time standing, 89 % aiming the bow (the recorded sessions). His animation walking: its
+        // feet, as before. A turn of the view by the stick turns the planted feet with it
+        if (body_ik(c) && n > 40) {
+            static body::FootStepper stepper;
+            static uint32_t feetLink = 0;
+            static float lastTurn = NAN;
+            static auto lastAt = std::chrono::steady_clock::now();
+            const auto nowAt = std::chrono::steady_clock::now();
+            const float fdt = std::clamp(std::chrono::duration<float>(nowAt - lastAt).count(), 0.0f, 0.1f);
+            lastAt = nowAt;
+            const bool plant = g_bodyYours && !g_animWalks && feetLink == link && first_person_play();
+            feetLink = link;
+            // his drawn body's travel (his root joint, after the neck fit: where your head took it), eased over 0.1 s
+            static Vec3 lastRoot{NAN, NAN, NAN}, travel{};
+            const Vec3 root = be_joint(w).pos;
+            const float wsc = world_scale();
+            if (finite(lastRoot) && finite(root) && fdt > 1e-4f) {
+                Vec3 v = (root - lastRoot) * (1.0f / fdt);
+                v.y = 0;
+                if (length(v) > 15.0f * wsc) {  // (faster than any run: the world jumped, a load or a warp; feet afresh)
+                    v = {};
+                    stepper.feet[0].planted = stepper.feet[1].planted = false;
+                }
+                travel = travel + (v - travel) * (1.0f - std::exp(-fdt / 0.1f));
+            }
+            lastRoot = root;
+            if (!plant) travel = {};
+            const float turnTotal = g_head.turn_total();
+            if (std::isfinite(lastTurn) && std::isfinite(turnTotal)) {
+                const float dTurn = body::wrap(turnTotal - lastTurn);
+                if (std::fabs(dTurn) > 1e-5f && std::fabs(dTurn) < 3.0f) {
+                    const Quat q = yaw_quat(dTurn);
+                    for (body::FootStepper::Foot& f : stepper.feet) {
+                        f.pos = pivot + rotate(q, f.pos - pivot), f.from = pivot + rotate(q, f.from - pivot);
+                        f.rot = normalize(q * f.rot), f.fromRot = normalize(q * f.fromRot);
+                    }
+                }
+            }
+            lastTurn = turnTotal;
+            constexpr int kLegs[2][4] = {{32, 33, 34, 35}, {37, 38, 39, 40}};
+            const float size = scaling ? bodyScale : 1.0f;
+            const float kStepDistance = 6.0f * size, kStepLift = 2.5f * size;
+            Joint legJ[2][4];
+            bool legsOk = plant;
+            for (int sd = 0; sd < 2 && legsOk; ++sd)
+                for (int k = 0; k < 4; ++k) {
+                    legJ[sd][k] = be_joint(w + 12 * kLegs[sd][k]);
+                    legsOk = legsOk && finite(legJ[sd][k].pos);
+                }
+            Vec3 footAt[2];
+            Quat footRot[2];
+            const float speed = length(travel) / wsc;  // m/s
+            const Vec3 rest[2] = {legJ[0][2].pos, legJ[1][2].pos};
+            const Quat restRot[2] = {legJ[0][2].rot, legJ[1][2].rot};
+            if (!legsOk) {
+                stepper.feet[0].planted = stepper.feet[1].planted = false;
+                stepper.feet[0].stepping = stepper.feet[1].stepping = false;
+            } else {
+                const float leg = length(legJ[0][1].pos - legJ[0][0].pos) + length(legJ[0][2].pos - legJ[0][1].pos);
+                // (True size's body a person's, the adults' gait; his own body, his own animation's: body::kLinkGait)
+                stepper.update(fdt, rest, restRot, travel, wsc, leg, kStepDistance, kStepLift, footAt, footRot,
+                               scaling ? body::kHumanGait : body::kLinkGait);
+            }
+            // (docs/VR_BODY_IK.md "Running", "Moving backwards") faster than planted steps can follow (body::run_speed: a
+            // Froude number of 0.5 for his drawn legs), his legs run, blended in and out over 0.15 s; before a stride of
+            // his own has been recorded or read, his feet go with his body (no stretched legs). The planted stepper starts
+            // afresh after. Facing and movement apart: his movement measured in his hips' frame (the signed angle from
+            // their facing), forwards his own run (body::RunRecorder's cycle), backwards the game's own back run
+            // (gait_clips::back_run, "atndb": his feet still facing forward), the stride along his travel and his knees
+            // and feet with his hips. Until 2026-12-16 the run was laid along his travel, knees and feet too: moving
+            // backwards his legs turned round and ran forwards that way (the owner; knees pointing back in 52 to 75 % of
+            // the backward steps of two recorded runs). Switching between the two his steps take over for a moment
+            static float runBlend = 0, runPhase[2] = {0, 0};
+            static bool running = false;
+            static int runWay = 0, wantWay = 0;  // 0 forwards, 1 backwards
+            Vec3 kneeDir[2];
+            bool haveKneeDir = false;
+            if (legsOk) {
+                const float leg = length(legJ[0][1].pos - legJ[0][0].pos) + length(legJ[0][2].pos - legJ[0][1].pos);
+                const float vRun = body::run_speed(leg / wsc);
+                running = running ? speed >= 0.85f * vRun : speed >= vRun;
+                // his hips' facing (the line from his left hip to his right is his right) and his travel's angle from it
+                const Vec3 across{legJ[1][0].pos.x - legJ[0][0].pos.x, 0, legJ[1][0].pos.z - legJ[0][0].pos.z};
+                const float facingYaw = length(across) > 1e-3f ? std::atan2(across.z, -across.x) : g_link.heading;
+                const float travelYaw = game_heading(travel);
+                const float off = std::fabs(body::wrap(travelYaw - facingYaw));
+                if (speed > 0.05f) wantWay = wantWay ? (off > 80.0f * kPi / 180.0f ? 1 : 0) : (off > 100.0f * kPi / 180.0f ? 1 : 0);
+                if (runBlend <= 0.0f) runWay = wantWay;  // (a change of way: through his steps)
+                const body::RunCycle* back = body_ik(c) ? gait_clips::back_run() : nullptr;
+                const body::RunCycle& fore = g_runRecorder.cycle[1].valid ? g_runRecorder.cycle[1] : g_runRecorder.cycle[0];
+                // (the back run's travel a loop from the recorded forward run's, swing for swing, once there is one:
+                // gait_clips's own from the recorded runs until then)
+                static body::RunCycle backHere;
+                if (back) {
+                    backHere = *back;
+                    const float foreSpan = fore.valid ? body::cycle_span(fore) : 0.0f;
+                    if (foreSpan > 1.0f) backHere.length = fore.length / foreSpan * body::cycle_span(*back), backHere.speed = fore.speed;
+                }
+                const body::RunCycle* cycP = runWay ? (back ? &backHere : nullptr) : &fore;
+                runBlend = std::clamp(runBlend + (running && runWay == wantWay ? fdt : -fdt) / 0.15f, 0.0f, 1.0f);
+                if (runBlend > 0) {
+                    const Vec3 hipP[2] = {legJ[0][0].pos, legJ[1][0].pos};
+                    Vec3 runAt[2];
+                    Quat runRot[2];
+                    if (cycP && cycP->valid && cycP->leg > 1.0f && speed > 0.05f) {
+                        const body::RunCycle& cyc = *cycP;
+                        // a stride at this speed for his drawn leg's length (body::run_stride_factor, as before), its
+                        // swing lengthened with it, never shortened (body::run_along)
+                        const float legScale = leg / cyc.leg;
+                        const float along = body::run_along(cyc, legScale, speed);
+                        const float stride = std::max(cyc.length * legScale * body::run_stride_factor(cyc, speed), 1.0f);
+                        runPhase[runWay] += length(travel) * fdt / stride;
+                        runPhase[runWay] -= std::floor(runPhase[runWay]);
+                        body::run_pose(cyc, runPhase[runWay], legScale, runWay ? travelYaw + kPi : travelYaw, facingYaw, along,
+                                       hipP, runAt, kneeDir, runRot);
+                        haveKneeDir = true;
+                        // (diagnostics, every 5 s while it runs: which way, his travel from his hips' facing, the stride)
+                        static auto lastRunLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                        if (std::chrono::steady_clock::now() - lastRunLog > std::chrono::seconds(5)) {
+                            lastRunLog = std::chrono::steady_clock::now();
+                            LOG("[vr] legs running %s: travel %.0f degrees from his hips' facing at %.1f m/s; stride %.0f units "
+                                "(x%.2f along), his feet and knees with his hips", runWay ? "backwards (the game's back run)"
+                                                                                           : "forwards (his recorded run)",
+                                double(body::wrap(travelYaw - facingYaw) * 180.0f / kPi), double(speed), double(stride),
+                                double(along));
+                        }
+                    } else {
+                        for (int k = 0; k < 2; ++k) runAt[k] = rest[k], runRot[k] = restRot[k];  // (none recorded yet)
+                    }
+                    for (int k = 0; k < 2; ++k) {
+                        footAt[k] = lerp(footAt[k], runAt[k], runBlend);
+                        footRot[k] = normalize(slerp(footRot[k], runRot[k], runBlend));
+                    }
+                    if (runBlend >= 1.0f) stepper.feet[0].planted = stepper.feet[1].planted = false;
+                }
+            }
+            // (body::hip_drop_for) his whole drawn body lowered while his feet are spread past what straight legs reach
+            // from his standing hips, at most 15 % of his leg, eased over 0.08 s: a walker's hips come down as the feet
+            // part. Everything moves down together (the arms are aimed at the controllers again below)
+            static float hipDrop = 0;
+            {
+                float want = 0;
+                if (legsOk) {
+                    const float legLen = length(legJ[0][1].pos - legJ[0][0].pos) + length(legJ[0][2].pos - legJ[0][1].pos);
+                    for (int k = 0; k < 2; ++k) want = std::max(want, body::hip_drop_for(legJ[k][0].pos, footAt[k], legLen));
+                    want = std::min(want, 0.15f * legLen);
+                }
+                hipDrop += (want - hipDrop) * (1.0f - std::exp(-fdt / 0.08f));
+                if (hipDrop > 0.01f) {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        Joint jt = be_joint(w + 12 * j);
+                        if (!finite(jt.pos)) continue;
+                        jt.pos.y -= hipDrop;
+                        put_be_joint(w + 12 * j, jt);
+                    }
+                    for (int k = 0; k < 2 && legsOk; ++k)
+                        for (int m = 0; m < 4; ++m) legJ[k][m].pos.y -= hipDrop;
+                    changed = true;
+                }
+            }
+            for (int sd = 0; sd < 2 && legsOk; ++sd) {
+                const int* L = kLegs[sd];
+                Joint hip = legJ[sd][0], knee = legJ[sd][1], ankle = legJ[sd][2], toe = legJ[sd][3];
+                const Vec3 at = footAt[sd];
+                const Quat atRot = footRot[sd];
+                // the leg bent from his hip to the foot (as replant_feet, on the drawn joints)
+                const ArmChain chain{length(knee.pos - hip.pos), length(ankle.pos - knee.pos)};
+                if (!(chain.upper > 0.5f && chain.lower > 0.5f)) continue;
+                const Vec3 toeLocal = rotate(conjugate(ankle.rot), toe.pos - ankle.pos);
+                const Quat toeRotLocal = normalize(conjugate(ankle.rot) * toe.rot);
+                const Vec3 line = normalize(ankle.pos - hip.pos);
+                Vec3 pole = (knee.pos - hip.pos) - line * dot(knee.pos - hip.pos, line);
+                if (haveKneeDir && runBlend > 0.5f && finite(kneeDir[sd])) pole = kneeDir[sd];  // (running: his run's knee)
+                if (!finite(pole) || length(pole) < 1e-3f) pole = rotate(ankle.rot, Vec3{0, 0, 1});
+                const ArmSolution sol = solve_arm(hip.pos, at, pole, chain);
+                if (!finite(sol.elbow) || !finite(sol.wrist)) continue;
+                const Quat r1 = rotation_between(knee.pos - hip.pos, sol.elbow - hip.pos);
+                const Quat r2 = rotation_between(rotate(r1, ankle.pos - knee.pos), sol.wrist - sol.elbow);
+                hip.rot = normalize(r1 * hip.rot);
+                knee.rot = normalize(r2 * r1 * knee.rot);
+                knee.pos = sol.elbow;
+                ankle.pos = sol.wrist;
+                ankle.rot = atRot;
+                toe.pos = sol.wrist + rotate(atRot, toeLocal);
+                toe.rot = normalize(atRot * toeRotLocal);
+                put_be_joint(w + 12 * L[0], hip);
+                put_be_joint(w + 12 * L[1], knee);
+                put_be_joint(w + 12 * L[2], ankle);
+                put_be_joint(w + 12 * L[3], toe);
+                changed = true;
+            }
         }
         for (int set = 0; set < 2; ++set) {  // each hand as drawn (corrected below where its controller drives it)
             const uint32_t jl = uint32_t(kArmJoints[set][1]), jh = uint32_t(kArmJoints[set][2]);
@@ -10894,14 +12383,18 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             // as their own copy of his forearm)
             if (finite(handBlend[set].pos)) g_blendHand[set] = {handBlend[set].rot, handBlend[set].pos, pass};
             if (finite(lowerBlend[set].pos)) g_blendFore[set] = {lowerBlend[set].rot, lowerBlend[set].pos, pass};
-            if (turning && finite(handBlend[set].pos) && finite(lowerBlend[set].pos)) {
+            if ((turning || shifting || scaling || fitting) && finite(handBlend[set].pos) && finite(lowerBlend[set].pos)) {
                 // (what is on the hand and the forearm turns with them: a controller below may move them further)
                 g_handMove[set] = {true, handBlend[set].pos, h.pos, normalize(h.rot * conjugate(handBlend[set].rot)), pass};
                 const Joint lo = be_joint(w + 12 * jl);
                 g_foreMove[set] = {true, lowerBlend[set].pos, lo.pos, normalize(lo.rot * conjugate(lowerBlend[set].rot)), pass};
             }
         }
-        for (int side = 0; side < 2; ++side) {  // (controller side: its Link arm's joints, its tracking weight)
+        // (the sword hand first: the off hand may go onto the Skull Hammer in it, below)
+        Joint domDrawn;
+        bool domDrawnOk = false;
+        for (int pass2 = 0; pass2 < 2; ++pass2) {  // (controller side: its Link arm's joints, its tracking weight)
+            const int side = pass2 == 0 ? dominant_side(c) : 1 - dominant_side(c);
             const int set = g_jointSet[side];
             HandMove& move = g_handMove[set];
             const FrameHand& f = g_frameHand[side];
@@ -10911,6 +12404,17 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             if (jh >= n) continue;
             Joint upper = be_joint(w + 12 * ju), lower = be_joint(w + 12 * jl), hand = be_joint(w + 12 * jh);
             if (!finite(upper.pos) || !finite(lower.pos) || !finite(hand.pos)) continue;
+            if (scaling && uint32_t(kClavicleJoints[set]) < n) {
+                // (True size with the body IK) the arm from his scaled shoulder: the step carried it out to your own
+                // shoulder so its hand is at the controller (True size's own arm); drawn scaled, it starts where his
+                // clavicle ends, and is aimed from there at the controller below, with its scaled bones
+                const Joint clav = be_joint(w + 12 * uint32_t(kClavicleJoints[set]));
+                const Vec3 root = clav.pos + rotate(clav.rot, rig::kClavicleToUpperArm * clav.scale.x);
+                if (finite(root)) {
+                    const Vec3 move = root - upper.pos;
+                    upper.pos = upper.pos + move, lower.pos = lower.pos + move, hand.pos = hand.pos + move;
+                }
+            }
             const ArmChain chain{length(lower.pos - upper.pos), length(hand.pos - lower.pos)};
             if (!(chain.upper > 1.0f && chain.lower > 1.0f)) continue;
             // the elbow's side of the shoulder-to-wrist line, as drawn: the same bend plane
@@ -10919,11 +12423,188 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             if (!finite(pole) || length(pole) < 1e-3f) pole = Vec3{0, -1, 0};
             // the controller's place this pass (its offset is against the blended hand: the step's place in the
             // view of now); with the arm's weight below 1, between that and the hand as turned with the body
-            const Vec3 target = lerp(hand.pos, handBlend[set].pos + f.delta, weight);
-            const ArmSolution sol = solve_arm(upper.pos, target, pole, chain);
+            // (an audit, 2026-12-16) f.delta is against the step targets blended at the pass's phase; drawn at another
+            // (the model hook draws a cut, new or still model at the new step, t = 1), the blend its matrices are at:
+            // else the hand sat (1 - t) of the step's hand move off the controller for those frames
+            Vec3 delta = f.delta;
+            if (const auto& lag = g_lag[side]; lag.valid) {
+                const float passT = std::clamp(interp::pass_t(), 0.0f, 1.0f), drawnT = std::clamp(t, 0.0f, 1.0f);
+                if (std::fabs(passT - drawnT) > 1e-4f) delta = delta + (lerp(lag.prev, lag.cur, passT) - lerp(lag.prev, lag.cur, drawnT));
+            }
+            // (the hand always at the controller, the owner's rule: its place itself, not the step's hand moved by what the
+            // controller moved since, which kept whatever the step's arm had fallen short by)
+            const bool atController = body_ik(c) || c.trueSize || c.detachedArms;
+            Vec3 target = lerp(hand.pos, atController ? f.at : handBlend[set].pos + delta, weight);
+            // (phase 7) The off hand onto the Skull Hammer: your off hand touching its handle (within kTouch of it) as you
+            // press its grip takes hold there, and keeps that place on the handle while the grip is held; letting the grip
+            // go (or your hand more than kLetGo away) lets it go. Eased on and off over kGripSeconds. Only how it is drawn:
+            // the hammer is still the sword hand's and the step's hand the controller's; the grip's own binding is held
+            // back while it holds (g_hammerGripClaim)
+            if (side != dominant_side(c)) {
+                static float gripW = 0, gripAlong = 0;
+                static bool gripping = false;
+                static auto gripAt = std::chrono::steady_clock::now();
+                const auto nowAt = std::chrono::steady_clock::now();
+                const float gdt = std::clamp(std::chrono::duration<float>(nowAt - gripAt).count(), 0.0f, 0.1f);
+                gripAt = nowAt;
+                const bool can = body_ik(c) && g_held.hammer && g_held.hammerKnown && g_hammerGrip.valid && domDrawnOk;
+                const bool pressed = g_gripLatch[side].closed;
+                if (g_held.hammer) {  // (diagnostics: what stands in the way, every 10 s while the hammer is out)
+                    static auto lastWhy = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                    if (std::chrono::steady_clock::now() - lastWhy > std::chrono::seconds(10)) {
+                        lastWhy = std::chrono::steady_clock::now();
+                        float nearest = -1.0f;
+                        if (g_hammerGrip.valid && domDrawnOk) {
+                            const Vec3 a = domDrawn.pos + rotate(domDrawn.rot, g_hammerGrip.from);
+                            const Vec3 b = domDrawn.pos + rotate(domDrawn.rot, g_hammerGrip.to);
+                            const float len2 = dot(b - a, b - a);
+                            const float t = len2 > 1e-4f ? std::clamp(dot(target - a, b - a) / len2, 0.0f, 1.0f) : 0.0f;
+                            nearest = length(target - (a + (b - a) * t)) / world_scale() * 100.0f;
+                        }
+                        LOG("[vr] Skull Hammer two hands: %s (body IK %s, measured %s, handle learned %s, sword arm drawn %s; "
+                            "your off hand %.0f cm from the handle, its grip %s)",
+                            can ? "ready" : "not ready", body_ik(c) ? "on" : "off", g_held.hammerKnown ? "yes" : "no",
+                            g_hammerGrip.valid ? "yes" : "no", domDrawnOk ? "yes" : "no", double(nearest),
+                            pressed ? "pressed" : "open");
+                    }
+                }
+                Vec3 grip{};
+                if (can) {
+                    const Vec3 a = domDrawn.pos + rotate(domDrawn.rot, g_hammerGrip.from);
+                    const Vec3 b = domDrawn.pos + rotate(domDrawn.rot, g_hammerGrip.to);
+                    const Vec3 ab = b - a;
+                    const float len2 = dot(ab, ab);
+                    const float ws = world_scale();
+                    constexpr float kTouch = 0.07f, kLetGo = 0.30f;  // metres
+                    if (len2 > 1e-4f) {
+                        if (!gripping) {
+                            const float t = std::clamp(dot(target - a, ab) / len2, 0.0f, 1.0f);
+                            if (pressed && !g_hammerGripClaim && length(target - (a + ab * t)) < kTouch * ws)
+                                gripping = true, gripAlong = t;
+                        }
+                        grip = a + ab * gripAlong;
+                        if (gripping && (!pressed || length(target - grip) > kLetGo * ws)) gripping = false;
+                    } else {
+                        gripping = false;
+                    }
+                } else {
+                    gripping = false;
+                }
+                g_hammerGripClaim = gripping || (g_hammerGripClaim && pressed);  // (held back until the grip is let go)
+                constexpr float kGripSeconds = 0.1f;
+                gripW = std::clamp(gripW + (gripping ? 1.0f : -1.0f) * gdt / kGripSeconds, 0.0f, 1.0f);
+                if (gripW > 0 && can && finite(grip)) target = lerp(target, grip, gripW);
+                static bool loggedGrip = false;
+                if (gripping != loggedGrip) {
+                    loggedGrip = gripping;
+                    LOG("[vr] Skull Hammer: the off hand %s its handle%s", gripping ? "takes hold of" : "lets go of",
+                        gripping ? " (touching it, the grip pressed)" : "");
+                }
+            }
+            if (scaling) {
+                // (True size with the body IK) the elbow by the natural rule (down, out and back from his chest, as the
+                // step's arms in normal play), not the drawn one: the step's arm here is True size's own, from your
+                // shoulder, and its elbow pointed up in 84 % of the steps (the right arm, a capture, 2026-12-16)
+                // (a spin attack: from your body's facing in the view, which turns round with him; his heading stays while the
+                // animation spins him, and the elbows swung from side to side once a turn)
+                const Vec3 fwd = spin_attack_proc(ld32(link + kCurProc))
+                                     ? to_game_dir(g_map, rotate(yaw_quat(g_bodyYaw), Vec3{0, 0, -1}))
+                                     : rotate(turnRot, heading_dir(g_link.heading + g_bodyChestTurn));
+                const Vec3 natural = natural_pole_body(fwd, side ? 1 : -1, target - upper.pos, chain.upper + chain.lower);
+                if (finite(natural)) pole = natural;
+            }
+            // (body IK) stretched further where this frame's target is beyond the drawn arm (his body moved under your head
+            // since the step: the neck fit), as at the step (ArmStyle::maxStretch)
+            float frameStretch = 1.0f;
+            if (scaling) {
+                // (True size) his arms a person's of your stature, shoulder to wrist (body::kHumanShoulderToWrist, as at the
+                // rebuild above), not his scaled up, which is longer than yours, unless the controller is farther: they looked "way too
+                // unnatural and long and fold up against the body" (the owner, 2026-12-16)
+                const float want = your_arm_metres(c) * world_scale();  // (your own arms: your_arm_metres)
+                const float total = chain.upper + chain.lower;
+                if (total > 1e-3f) {
+                    frameStretch = std::clamp(want / total, 0.6f, 1.25f);
+                    // (2026-12-17, the owner's rule) the controller farther than that arm: the arm straight and as long as it
+                    // takes (an average adult's 52 until your own is measured, the controllers up to 63 in recorded play: the
+                    // bow hand 7 to 8 short of its controller)
+                    const float need = length(target - upper.pos) / (kMaxReach * total);
+                    if (std::isfinite(need) && need > frameStretch) frameStretch = std::min(need, kHandStretchMax);
+                }
+            } else if (body_ik(c)) {
+                // (2026-12-17, an audit) from his bones' own lengths, the step's stretch (their scale) taken out: the step
+                // stretches them from his shoulder before his body is moved under your head, and kept, what was too long
+                // from the shoulder as drawn went into the elbow's bend
+                float stretched = upper.scale.y > 1e-3f ? upper.scale.x / upper.scale.y : 1.0f;
+                if (!std::isfinite(stretched) || stretched < 1.0f) stretched = 1.0f;
+                const float reach = kStretchStart * (chain.upper + chain.lower) / stretched;
+                const float dist = length(target - upper.pos);
+                if (reach > 1e-3f && std::isfinite(dist))
+                    frameStretch = std::clamp(dist / reach, 1.0f, kHandStretchMax) / stretched;
+            }
+            ArmSolution sol =
+                solve_arm(upper.pos, target, pole, ArmChain{chain.upper * frameStretch, chain.lower * frameStretch});
             if (!finite(sol.elbow) || !finite(sol.wrist)) continue;
-            upper.rot = normalize(rotation_between(lower.pos - upper.pos, sol.elbow - upper.pos) * upper.rot);
-            lower.rot = normalize(rotation_between(hand.pos - lower.pos, sol.wrist - sol.elbow) * lower.rot);
+            // (2026-12-17, the owner's rule: the hand always at the controller) what the arm still lacks, the whole arm moves:
+            // with Body off all of it (the hidden body, kept behind the eyes, viewShift, takes his shoulders up to 45 units back
+            // where he faces away from the view: the hands stopped at the arm's end, up to 20 units off struck back, 32
+            // standing); with a body only past kHandStretchMax, or the controller closer to the shoulder than an arm folds
+            if (atController) {
+                const Vec3 lacks = target - sol.wrist;
+                if (finite(lacks)) {
+                    upper.pos = upper.pos + lacks, lower.pos = lower.pos + lacks, hand.pos = hand.pos + lacks;
+                    sol.elbow = sol.elbow + lacks, sol.wrist = target;
+                }
+            }
+            // (diagnostics, the bow aimed (measuring only; it poses nothing): its arm drawn, shoulder to wrist, against a person's of your stature; where his
+            // shoulder is from your eyes. The owner, 2026-12-16: "in normal view links arm holding the bow it way too long,
+            // too long to be even my arm")
+            if (side == 1 && g_passHeadValid && mods::camera_mouse::aiming_item(ld32(link + kCurProc)) &&
+                bow_in_hand(game_item(link))) {
+                static auto lastBowLog = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                if (std::chrono::steady_clock::now() - lastBowLog > std::chrono::seconds(5)) {
+                    lastBowLog = std::chrono::steady_clock::now();
+                    const float ws = world_scale();
+                    const float drawn = length(sol.wrist - upper.pos), own = chain.upper + chain.lower;
+                    const float yours = your_arm_metres(c) * ws;
+                    const Vec3 eyes = g_passHead.position, rel = upper.pos - eyes;
+                    const Vec3 fwd = rotate(g_passHead.orientation, Vec3{0, 0, -1});
+                    const Vec3 f{fwd.x, 0, fwd.z};
+                    const float ahead = length(f) > 1e-3f ? dot(rel, normalize(f)) : 0.0f;
+                    LOG("[vr] bow arm (%s): drawn shoulder to wrist %.0f units (%.2f m), his arm %.0f (stretched x%.2f); a "
+                        "person's of your stature %.0f (%.2f m); his shoulder from your eyes: %.0f down, %.0f ahead, %.0f "
+                        "across", c.trueSize ? "True size" : "normal", double(drawn), double(drawn / ws), double(own),
+                        double(own > 0 ? drawn / own : 0), double(yours), double(yours / ws), double(-rel.y), double(ahead),
+                        double(std::sqrt(std::max(0.0f, rel.x * rel.x + rel.z * rel.z - ahead * ahead))));
+                }
+            }
+            // the elbow stays a hinge, as at the step (pose_arm_natural): the upper arm also turns about its own axis so
+            // the drawn hinge lies along the new bend's normal, and the forearm turns with the upper arm first, then about
+            // the elbow (r2 * r1). Each bone's own shortest turn left the forearm up to 24 degrees off its hinge (mean 6;
+            // with this under 0.1, worst 2.5 near a straight arm: a scratch test of 2000 frames, the 2026-12-16 body
+            // IK audit)
+            Quat r1 = rotation_between(lower.pos - upper.pos, sol.elbow - upper.pos);
+            {
+                const Vec3 hinge = cross(lower.pos - upper.pos, hand.pos - lower.pos);
+                const Vec3 bendNormal = cross(sol.elbow - upper.pos, sol.wrist - sol.elbow);
+                // (bent more than 15 degrees, as at the step: a straight arm has no hinge to keep)
+                if (length(hinge) > 0.26f * chain.upper * chain.lower && length(bendNormal) > 1e-4f) {
+                    const Vec3 u = normalize(sol.elbow - upper.pos);
+                    Vec3 h = rotate(r1, normalize(hinge)), nrm = normalize(bendNormal);
+                    h = h - u * dot(h, u);
+                    nrm = nrm - u * dot(nrm, u);
+                    if (length(h) > 1e-3f && length(nrm) > 1e-3f) {
+                        h = normalize(h);
+                        nrm = normalize(nrm);
+                        const float angle = std::atan2(dot(cross(h, nrm), u), std::clamp(dot(h, nrm), -1.0f, 1.0f));
+                        r1 = normalize(axis_angle(u, angle) * r1);
+                    }
+                }
+            }
+            const Quat r2 = rotation_between(rotate(r1, hand.pos - lower.pos), sol.wrist - sol.elbow);
+            upper.rot = normalize(r1 * upper.rot);
+            lower.rot = normalize(r2 * r1 * lower.rot);
+            upper.scale.x *= frameStretch;
+            lower.scale.x *= frameStretch;
             lower.pos = sol.elbow;
             hand.pos = sol.wrist;
             hand.rot = normalize(slerp(normalize(turnRot * handBlend[set].rot),
@@ -10938,6 +12619,7 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             put_be_joint(w + 12 * ju, upper);
             put_be_joint(w + 12 * jl, lower);
             put_be_joint(w + 12 * jh, hand);
+            if (side == dominant_side(c)) domDrawn = hand, domDrawnOk = true;
             g_drawnHand[set] = {hand.rot, hand.pos, pass};
             g_drawnFore[set] = {lower.rot, lower.pos, pass};
             move.from = handBlend[set].pos;
@@ -10952,6 +12634,46 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             fore.valid = true;
             fore.serial = pass;
             changed = true;
+        }
+        // (proof, every 10 s: each hand with a live controller, how far it is drawn from the controller's place this frame;
+        // apart, those the arms leave to the game or are fading: ladders, ledges, vines, carrying overhead, tracking back)
+        if (g_input.valid && first_person_play()) {
+            static int n = 0, off = 0, game = 0;
+            static double most = 0;
+            static uint32_t offProc = 0;
+            static auto since = std::chrono::steady_clock::now();
+            for (int side = 0; side < 2; ++side) {
+                if (!g_input.hand[side].active) continue;
+                const FrameHand& f = g_frameHand[side];
+                const DrawnHand& dh = g_drawnHand[g_jointSet[side]];
+                if (!f.valid || f.serial != pass || g_armWeight[side] < 1.0f || dh.serial != pass) {
+                    ++game;
+                    continue;
+                }
+                const double gap = double(length(f.at - dh.pos));
+                ++n;
+                if (gap > 0.5) ++off, offProc = ld32(link + kCurProc);
+                most = std::max(most, gap);
+            }
+            if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) {
+                LOG("[vr] hands drawn at the controllers (10 s, %s): %d hand-frames, %d more than half a unit off (last in action "
+                    "0x%X), %.2f units at most; %d more left to the game or fading",
+                    !body_ik(c) ? "Body off" : c.trueSize ? "Real VRIK" : "Toon Link VRIK", n, off, unsigned(offProc), most, game);
+                n = off = game = 0, most = 0, offProc = 0, since = std::chrono::steady_clock::now();
+            }
+        }
+        g_bodyDrawDiag.corrected.fetch_add(1, std::memory_order_relaxed);
+        g_bodyDrawDiag.totalCorrected.fetch_add(1, std::memory_order_relaxed);
+        // (the body capture, version 3: his body as drawn this frame, and the view's head it was drawn for)
+        if (g_bodyCapture.f) {
+            std::lock_guard<std::mutex> dl(g_bodyCapture.drawnMutex);
+            const uint32_t dn = std::min<uint32_t>(n, 64);
+            for (uint32_t j = 0; j < dn; ++j) matrix_from_joint(be_joint(w + 12 * j), g_bodyCapture.drawn + 12 * j);
+            g_bodyCapture.drawnN = uint16_t(dn);
+            const Pose hp = g_passHead;
+            const float hv[7] = {hp.position.x, hp.position.y, hp.position.z, hp.orientation.x, hp.orientation.y,
+                                 hp.orientation.z, hp.orientation.w};
+            std::copy(hv, hv + 7, g_bodyCapture.drawnHead);
         }
         static uint64_t logged = 0;
         if (changed && ++logged % 900 == 1) {
@@ -11050,10 +12772,21 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             const bool everDrawn = hd.serial != ~0ull && finite(hd.pos) && std::isfinite(hd.rot.w);
             if (learnN[set] >= kLearnFrames && everDrawn && g_idleForeClear > 0) {
                 const Quat want = normalize(hd.rot * g_idleForeRot[set] * lockRot[set]);
-                const Vec3 wantPos = hd.pos + rotate(hd.rot, g_idleForePos[set] + rotate(g_idleForeRot[set], lockPos[set]));
+                // (True size with the body IK: the place against the hand scaled with him, as the bracelet is: at his own
+                // size the scaled band came out past the hand, in the sword and the shield, 2026-12-16)
+                const float placeScale = g_bodyTurn.valid && g_bodyTurn.serial == pass ? g_bodyTurn.scale : 1.0f;
+                const Vec3 wantPos = hd.pos + rotate(hd.rot, (g_idleForePos[set] + rotate(g_idleForeRot[set], lockPos[set])) * placeScale);
                 const Quat gameRot = b.rot;  // (diagnostics: the game's forearm copy this pass, overridden)
                 b.rot = want;
                 b.pos = wantPos;
+                // their own size (his scaled size in True size), never the forearm copy's: with the body IK's longer
+                // forearm (ArmStyle::maxStretch) the copy is stretched along it, and the band, near the wrist end of the
+                // bracelet, slid up and down the wrist with the stretch ("the power braclets keep sliding up and down my
+                // wrists", 2026-12-16)
+                {
+                    const float own = g_bodyTurn.valid && g_bodyTurn.serial == pass ? g_bodyTurn.scale : 1.0f;
+                    b.scale = Vec3{own, own, own};
+                }
                 put_be_joint(w + 12 * j, b);
                 written[set] = b.pos;
                 wrote[set] = true;
@@ -11231,6 +12964,7 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             std::lock_guard<std::mutex> lock(g_bowLineMutex);
             g_bowLine = {true, nock, dir, head, keptArrow};
         }
+        if (g_bowLaserPass != pass) bow_laser_drawn(head, dir);  // (else set with the bow, earlier in this pass: below)
         if (square) g_arrowRest = {true, rotate(conjugate(hb.rot), sqRest - hb.pos)};  // (arrow_glow_base: the same line)
         return true;
     }
@@ -11333,7 +13067,11 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
     // what is on no hand turns with his body (g_bodyTurn: the stick's turn since the step)
     const bool bodyTurning = g_bodyTurn.valid && g_bodyTurn.serial == pass;
     auto turned = [&](Joint jt) {
-        jt.pos = g_bodyTurn.pivot + rotate(g_bodyTurn.rot, jt.pos - g_bodyTurn.pivot);
+        if (std::fabs(g_bodyTurn.scale - 1.0f) > 1e-3f) {  // (True size with the body IK: on his rebuilt back, his width's size)
+            jt.pos = g_bodyTurn.scaleTo + (jt.pos - g_bodyTurn.scalePivot) * g_bodyTurn.scale;
+            jt.scale = jt.scale * g_bodyTurn.scale;
+        }
+        jt.pos = g_bodyTurn.pivot + rotate(g_bodyTurn.rot, jt.pos - g_bodyTurn.pivot) + g_bodyTurn.shift;
         jt.rot = normalize(g_bodyTurn.rot * jt.rot);
         return jt;
     };
@@ -11341,7 +13079,10 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
         for (uint32_t j = 0; j < n; ++j) {
             Joint jt = be_joint(w + 12 * j);
             if (const HandMove* h = finite(jt.pos) ? nearest(jt.pos) : nullptr) {
-                put_be_joint(w + 12 * j, moved_with(jt, *h));
+                Joint moved = moved_with(jt, *h);
+                // (True size with the body IK: his hands his scaled body's size)
+                if (bodyTurning && std::fabs(g_bodyTurn.scale - 1.0f) > 1e-3f) moved.scale = moved.scale * g_bodyTurn.scale;
+                put_be_joint(w + 12 * j, moved);
                 changed = true;
             } else if (bodyTurning && finite(jt.pos)) {
                 put_be_joint(w + 12 * j, turned(jt));
@@ -11358,6 +13099,24 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
     }
     if (!h) return false;
     for (uint32_t j = 0; j < n; ++j) put_be_joint(w + 12 * j, moved_with(be_joint(w + 12 * j), *h));
+    // (phase 7) the Skull Hammer's second grip against the sword hand as drawn this pass (g_hammerGrip): rigid, the hammer
+    // being placed from that hand
+    if (model == ld32(link + kEquipModel) && g_held.hammer && g_held.hammerKnown) {
+        const Joint root = be_joint(w);
+        const DrawnHand& dh = g_drawnHand[g_jointSet[dominant_side(c)]];
+        // (the hand of this pass or the one before: the hammer may be drawn before his body in a pass, and with this
+        // pass's only it was never learned, and no grip took hold in a play test, 2026-12-16)
+        if (finite(root.pos) && (dh.serial == pass || dh.serial + 1 == pass) && finite(dh.pos)) {
+            const float shaft = dot(g_held.headLocal - g_held.baseLocal, g_held.shaftLocal);
+            const Vec3 a = root.pos + rotate(root.rot, g_held.baseLocal + g_held.shaftLocal * kHammerHandleFrom);
+            const Vec3 b = root.pos + rotate(root.rot, g_held.baseLocal +
+                                                           g_held.shaftLocal * std::max(kHammerHandleFrom, shaft - kHammerHandleShortOfHead));
+            const Vec3 fa = rotate(conjugate(dh.rot), a - dh.pos), fb = rotate(conjugate(dh.rot), b - dh.pos);
+            if (finite(fa) && finite(fb)) g_hammerGrip = {true, fa, fb};
+        }
+    } else if (model == ld32(link + kEquipModel)) {
+        g_hammerGrip.valid = false;
+    }
     // the bow's arrow rest as drawn this pass (kBowRest through its root's whole matrix: a mirrored hold stays mirrored),
     // kept in the bow hand's frame for the arrow (drawn before or after the bow in a pass)
     if (model == ld32(link + kEquipModel) && bow_in_hand(ld16(link + 0x69B0))) {
@@ -11373,6 +13132,20 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
             const Vec3 sideAxis = normalize(Vec3{m[2], m[6], m[10]});  // (its +Z: the third column)
             if (length(inHand) < 40.0f && finite(axis) && finite(sideAxis))
                 g_bowRest = {true, inHand, rotate(conjugate(hb.rot), axis), rotate(conjugate(hb.rot), sideAxis)};
+        }
+        // (2026-12-17, the owner: turning with the stick, "its the laser coming off the arrow" that ghosts, the arrow itself
+        // fine, the hookshot's laser solid) the laser set here, as Link draws, where the hookshot's is: along the line the
+        // arrow is drawn on later in this pass (bow_arrow_square, the same hands and rest), not as the arrow draws, near the
+        // pass's end (draw priority 0x1BB, Link 0x66). Not what ghosted (a headset run the same day: every frame had its own
+        // laser, and it still did): that was the bow's own turn (held-item placement: g_lag there)
+        Vec3 sqRest, sqDir, sqNock;
+        if (g_bowOnBow && g_laserLast.visible && bow_arrow_square(pass, sqRest, sqDir, sqNock)) {
+            const Vec3 through = hb.pos + rotate(hb.rot, g_bowRest.inHand);
+            Vec3 tip = sqNock + sqDir * kArrowLength;
+            const float past = dot(tip - through, sqDir);
+            if (past < kHeadPastBow) tip = tip + sqDir * (kHeadPastBow - past);
+            g_bowLaserPass = pass;
+            bow_laser_drawn(tip, sqDir);
         }
     }
     // the hookshot's muzzle and barrel as drawn this pass (its model's root, moved with the hand: kHookMuzzleX on its +X)
@@ -11408,9 +13181,10 @@ static bool frame_correct_pose(uint32_t model, uint32_t n, uint32_t* w, float t)
 // sets itself
 constexpr uint32_t kFirstArmJoint = 5, kLastArmJoint = 12;
 static bool hides_from_view(uint32_t link, uint32_t model) {
-    // (True size: his body is not under your view: not drawn, nor are his arms (hide_arms); only his hands, free at the
-    // controllers: link_arms)
-    if (!(config().hideBody || config().trueSize) || g_thirdPerson.load() ||
+    // (2026-12-16, the owner: True size no longer hides his body by itself: vr.hideBody alone decides, in every mode.
+    // Until then True size hid it whatever the setting said. With the body IK it is drawn scaled up to you,
+    // frame_correct_pose)
+    if (!config().hideBody || g_thirdPerson.load() ||
         !(aspect::gameplay_camera() || redead_first_person()) || subject_zoom_view())
         return false;
     if (model == ld32(link + kBodyModel)) return true;
@@ -11440,10 +13214,11 @@ static bool hides_from_view(uint32_t link, uint32_t model) {
 // clavicle, upper arm and forearm drawn onto its hand's place, so the arm draws nothing and the hand (and what it
 // holds, placed from it before this) stays where it is. Only the drawn matrices, as for the body
 static bool hide_arms(uint32_t link, uint32_t model, uint32_t n, uint32_t* w) {
-    // (True size: hidden too, whatever vr.hideArms says: only the hands are drawn, free at the controllers. Drawing the
-    // arms from your shoulders was tried the same day and taken back after the headset: "the body and arms need to be
-    // hidden and need to not be connected to the hands, the hands must be able to move freely")
-    if (!(config().hideArms || config().trueSize) || g_thirdPerson.load() ||
+    // (True size hid the arms too, whatever vr.hideArms said, from 2026-11-20: "the body and arms need to be hidden and
+    // need to not be connected to the hands, the hands must be able to move freely". From 2026-12-16 the owner: True
+    // size no longer hides them by itself; vr.hideArms alone decides)
+    // (and True size without the body IK, his body hidden: as before, only the hands, free at the controllers)
+    if (!(config().hideArms || (config().trueSize && !body_ik(config()))) || g_thirdPerson.load() ||
         !(aspect::gameplay_camera() || redead_first_person()) || subject_zoom_view())
         return false;
     if (model != ld32(link + kBodyModel)) return false;
@@ -12747,6 +14522,7 @@ bool menu_pause_pass() {
     name_entry_pass();
     if (g_menuRequest.exchange(false) && running() && !g_menuOpen.load()) {
         g_menuOpen = true;
+        g_menuOpeningClick = true;
         overlay::open_vr_settings();
         LOG("[vr] menu: opened by the left stick's click (the game paused)");
     }
@@ -12754,22 +14530,39 @@ bool menu_pause_pass() {
     if (!running() || !overlay::is_open()) {
         g_menuOpen = false;
         overlay::set_vr_controller(nullptr);
-        LOG("[vr] menu: closed (the game runs again)");
+        LOG("[vr] menu: closed (the game runs again; held, not the game's until let go: %04X)", unsigned(g_menuHeldSwallow));
         return false;
     }
     const Config c = config();
     xr::InputState in;
     if (!session().sync_input(display_time(), c.leftHanded, in)) return true;
+    // the recentre gesture begun with the left click, which opened the menu: the right one pressed before it is let go
+    // closes the menu again, and both clicks stay VR's, so held on they recentre (docs/VR_MENU.md)
+    constexpr uint32_t kBothClicks = (1u << int(Action::MainStickClick)) | (1u << int(Action::OffStickClick));
+    const uint32_t leftClick = 1u << int(c.leftHanded ? Action::MainStickClick : Action::OffStickClick);
+    if (!(in.held & leftClick)) g_menuOpeningClick = false;
+    const bool recentring = g_menuOpeningClick && (in.held & kBothClicks) == kBothClicks;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         // the hands keep following the controllers (their poses); nothing of the game's input is used
         for (int h = 0; h < 2; ++h) g_input.hand[h] = in.hand[h];
         g_input.valid = in.valid;
+        g_menuHeldSwallow = in.held;  // (what is held now, pressed in the menu or before it: swallow_menu_held)
+        if (recentring) g_menuHeldSwallow &= ~kBothClicks;
+    }
+    if (recentring) {
+        g_menuClickHeld = true;  // (still down: no new press)
+        g_menuOpeningClick = false;
+        overlay::set_vr_controller(nullptr);
+        overlay::set_open(false);
+        g_menuOpen = false;
+        LOG("[vr] menu: closed, both stick clicks held (the recentre gesture)");
+        return false;
     }
     float pad[input_map::kPadCount];
     menu_pad(in, c.leftHanded, pad);
     overlay::set_vr_controller(pad);
-    const bool down = (in.held & (1u << int(c.leftHanded ? Action::MainStickClick : Action::OffStickClick))) != 0;
+    const bool down = (in.held & leftClick) != 0;
     const bool close = down && !g_menuClickHeld;
     g_menuClickHeld = down;
     if (close) {
@@ -13003,6 +14796,28 @@ bool keep_bow_hand(uint32_t link) {
     return running() && link && !g_thirdPerson.load() && aspect::gameplay_camera() &&
            bow_aim_proc(ld32(link + kCurProc));  // (the land's 0x94 and the boat's 0x8D: the game hides it in both)
 }
+void note_joint_before(uint32_t link, uint32_t joint) {
+    // (the game thread, inside his model's calc: one pass calls it joint by joint in order; when a joint repeats, a whole
+    // pass has been seen)
+    static uint32_t seenLink = 0, loggedLink = 0;
+    static uint64_t mask = 0;
+    if (!link || loggedLink == link) return;
+    if (seenLink != link) seenLink = link, mask = 0;
+    const uint64_t bit = joint < 64 ? (uint64_t(1) << joint) : 0;
+    if (mask & bit) {
+        loggedLink = link;
+        char list[256];
+        int at = 0;
+        for (uint32_t j = 0; j < 64 && at < int(sizeof(list)) - 4; ++j)
+            if (mask & (uint64_t(1) << j)) at += std::snprintf(list + at, sizeof(list) - size_t(at), "%u ", j);
+        LOG("[vr] body rig: the game's joint callback before his skeleton (jointBeforeCB) poses joints %s(spine 3/4, "
+            "neck 14: %s/%s/%s)", list, (mask >> 3) & 1 ? "yes" : "no", (mask >> 4) & 1 ? "yes" : "no",
+            (mask >> 14) & 1 ? "yes" : "no");
+        return;
+    }
+    mask |= bit;
+}
+
 bool aim_body_straight(uint32_t link) {
     return running() && link && !g_thirdPerson.load() && aspect::gameplay_camera() &&
            mods::camera_mouse::aiming_item(ld32(link + kCurProc));
@@ -13202,8 +15017,25 @@ void update_laser(const Config& c, const xr::Views* head) {
             const Vec3 to = at - v.from;
             // (a sight point at the hand or behind it is no aim: the miss line instead. With the boomerang held on the
             // boat the laser was not seen, though shown: 2026-11-06. kLaserMinMetres)
+            // (2026-12-17, the owner: turning with the right stick, the claw hook's and boomerang's laser "begins to ghost
+            // back and forth instead of staying solid like the hook shot does") along the hand's own aim, the way the game
+            // shoots (subject_angle), the sight giving only how far, as the hookshot's and the bow's. Drawn to the sight
+            // itself, a place in the world the game moves 30 times a second, its far end stood still for three frames while
+            // the view and its start turned (2.7 degrees a frame at most in that run: up to 5 degrees, a metre at 11 m) and
+            // then jumped
             if (finite(at) && dot(to, fwd) > kLaserMinMetres && length(to) < 300.0f) {
-                v.to = at;
+                v.to = v.from + fwd * dot(to, fwd);
+                // (proof, every 10 s: how far off the line the sight was, what the laser's end moved by before)
+                static double offSum = 0, offMax = 0;
+                static int offN = 0;
+                static auto offSince = nowSight;
+                const double off = std::acos(std::clamp(double(dot(normalize(to), fwd)), -1.0, 1.0)) * 180.0 / kPi;
+                ++offN, offSum += off, offMax = std::max(offMax, off);
+                if (nowSight - offSince > std::chrono::seconds(10)) {
+                    LOG("[vr] aiming laser (10 s): along the hand's aim; the game's sight %.1f degrees off it on average, %.1f at "
+                        "most (%d settings, item 0x%X)", offSum / offN, offMax, offN, unsigned(laserItem));
+                    offSum = offMax = 0, offN = 0, offSince = nowSight;
+                }
                 v.valid = sightDrawn ? ld8(l + kSightLock) != 0 : heldSightLock;
                 hit = true;
             }
@@ -13286,7 +15118,10 @@ void update_laser(const Config& c, const xr::Views* head) {
         set_laser(pushVel);  // (the blade's push debug: the aiming laser is not in use)
         return;
     }
-    if (!hookDrawn) set_laser(v);
+    // (likewise the bow's, set from its arrow as it draws later in the pass: both published, the headset's frame took now
+    // one, now the other, and turning with the stick the laser ghosted between them, 2026-12-17)
+    const bool arrowDrawn = v.visible && bow && std::chrono::steady_clock::now() - g_bowLaserAt < std::chrono::milliseconds(100);
+    if (!hookDrawn && !arrowDrawn) set_laser(v);
 }
 // each pass, the hookshot drawn: the laser from its muzzle along its barrel, both as drawn (kHookMuzzleX), to the depth
 // of the game's sight (its dot there; 15 m when nothing is aimed at). The game's aim follows the same barrel
@@ -13348,6 +15183,54 @@ void hook_laser_drawn(Vec3 muzzleGame, Vec3 barrelGame) {
     v.from = from;
     v.to = from + dir * len;
     v.valid = valid;
+    set_laser(v);
+}
+
+// (an audit, 2026-12-16) The bow's laser from the arrow as drawn this pass: update_laser set it at the pass's start from
+// g_bowLine, which the arrow's own draw writes later in the pass, so the laser was the pass before's arrow, one pass of
+// the hands' and Link's movement behind (about 6 cm aiming and moving), as the hookshot's was (hook_laser_drawn).
+// Its length as update_laser found it: to the game's sight along the new line when it has one, else the miss line
+void bow_laser_drawn(Vec3 headGame, Vec3 dirGame) {
+    LaserView v = g_laserLast;
+    const uint32_t l = g_link.link;
+    if (!v.visible || !l || !g_link.valid || !bow_in_hand(ld16(l + 0x69B0))) return;
+    const Vec3 along = normalize(dirGame);
+    const Vec3 from = to_xr_point(g_map, headGame - along * kArrowMiddle);
+    const Vec3 dir = normalize(rotate(conjugate(game_rotation(g_map)), along));
+    if (!finite(from) || !finite(dir)) return;
+    float len = length(v.to - v.from);
+    if (g_laserAim.hit) {
+        const float at = dot(to_xr_point(g_map, g_laserAim.sightGame) - from, dir);
+        if (std::isfinite(at) && at > kLaserMinMetres && at < 300.0f) len = at;
+    }
+    if (!(std::isfinite(len) && len > 0)) return;
+    v.from = from;
+    v.to = from + dir * len;
+    g_bowLaserAt = std::chrono::steady_clock::now();
+    // (proof, every 90 frames shown: how far the line moved against the bow hand's controller from one frame to the next,
+    // apart while the stick turns the view: solid is the same for both)
+    if (g_input.valid && g_input.hand[1].active) {
+        static Vec3 lastRel{};
+        static float lastTurn = 0;
+        static auto lastAt = std::chrono::steady_clock::time_point{};
+        static int n[2] = {};
+        static double sum[2] = {}, most[2] = {};
+        const Vec3 rel = rotate(conjugate(g_input.hand[1].aim.orientation), dir);
+        const float turn = g_head.turn_total();
+        if (g_bowLaserAt - lastAt < std::chrono::milliseconds(50)) {
+            const int k = std::fabs(turn - lastTurn) > 1e-4f;
+            const double a = 2.0 * std::asin(std::clamp(double(length(rel - lastRel)) * 0.5, 0.0, 1.0)) * 180.0 / kPi;
+            ++n[k], sum[k] += a, most[k] = std::max(most[k], a);
+            if (n[0] + n[1] >= 90) {
+                LOG("[vr] bow laser (90 frames): its line moved against the bow hand by %.2f degrees a frame on average, %.2f "
+                    "at most over %d frames turning; %.2f, %.2f over %d not turning; set with %s", n[1] ? sum[1] / n[1] : 0.0,
+                    most[1], n[1], n[0] ? sum[0] / n[0] : 0.0, most[0], n[0],
+                    g_bowLaserPass == g_passSerial.load() ? "the bow" : "the arrow");
+                n[0] = n[1] = 0, sum[0] = sum[1] = most[0] = most[1] = 0;
+            }
+        }
+        lastRel = rel, lastTurn = turn, lastAt = g_bowLaserAt;
+    }
     set_laser(v);
 }
 
@@ -13689,9 +15572,12 @@ void god_hands_line_checks(Cpu* cpu, uint32_t link) {
         since = std::chrono::steady_clock::now();
     }
 }
-// Link's eye point now (before his logic: his position, the eye point of the last step)
+// Link's eye point now (before his logic: his position, the eye point of the last step). After this step's turn about
+// his eyes (room_scale_move) his position has moved and the eye offset is turned with him only in link_executed: the
+// turn's move is taken back out, so the eye point is where the view is (an audit, 2026-12-16: the walk's and the back
+// slide's wall checks and the view's wall lean started from a point off by the turn's move, 22 to 39 units)
 Vec3 eyes_now(uint32_t link) {
-    return ld_vec(link + kPos) + g_link.eyeOffset + Vec3{0, g_link.eyeHeight, 0};
+    return ld_vec(link + kPos) - g_head.turned_about_eyes_move() + g_link.eyeOffset + Vec3{0, g_link.eyeHeight, 0};
 }
 // How far the view may lean from the tracking origin (metres) until the next step: the head's lean now from the origin,
 // checked from his eyes, plus the margin; no wall in the way: no limit but vr.maxHeadOffset (g_mutex held)
@@ -13721,7 +15607,15 @@ void room_scale_move(uint32_t link, Cpu* cpu) {  // g_mutex held
         ~WallLean() { if (g_link.offsetSeeded) wall_lean_update(link, cpu, v, scale); }
     } wallLean{link, cpu, v, scale};
     const uint32_t proc = ld32(link + kCurProc);
-    if (proc != 4 && proc != 5 && proc != 6) return;
+    // (body IK, docs/VR_BODY_IK.md "Whose body") Wherever his body is yours (body_yours_proc) he walks with you, as
+    // standing: the walk ran only in actions 4..6, so with an item out your head went up to 0.76 m from where he stood
+    // (the recorded bow session) and the game had him there while you were elsewhere. His animation walking his legs
+    // (g_animWalks): as action 6. The same walls (free_distance) and the same measure of what the game let him take (the
+    // walk's standing flag). Only with the body IK on: nothing changes with it off
+    const bool yours = body_ik(c) && body_yours_proc(proc, link);
+    const bool itemStand = yours && !g_animWalks;
+    const bool itemMove = yours && g_animWalks;
+    if (proc != 4 && proc != 5 && proc != 6 && !itemStand && !itemMove) return;
     // Standing, the body faces the head every step (the frame update keeps g_body.yaw on the head's yaw) and link_executing
     // has just turned him to it. Turned about his feet, his eyes (about 18 units in front of them) swung round with
     // every turn, and the view's eye point was held through the turn and glided after it: in a full turn of the head
@@ -13731,7 +15625,11 @@ void room_scale_move(uint32_t link, Cpu* cpu) {  // g_mutex held
     // made in every first-person mode (seated too); only the walk below needs vr.roomScale
     if (body_follows_head(link) && g_link.offsetSeeded && finite(g_link.eyeOffset)) {
         const float before = g_link.heading, after = link_facing(g_map.heading, g_body.yaw);
-        const Vec3 e = g_link.eyeOffset;
+        // his own eyes from his centre (link_executed's eyesNow at his facing), not g_link.eyeOffset: while the view is
+        // held or gliding after a turn of the game's that is the view's held point, and turning that about him moved him
+        // by its arc (an audit, 2026-12-16)
+        const Vec3 e = heading_right(before) * g_link.eyeOffsetHeld.value.x +
+                       heading_dir(before) * (g_link.eyeOffsetHeld.value.z + c.eyeForward * world_scale());
         const Vec3 turned = heading_right(after) * dot(e, heading_right(before)) + heading_dir(after) * dot(e, heading_dir(before));
         const Vec3 about = Vec3{e.x - turned.x, 0, e.z - turned.z};
         const Vec3 pos = ld_vec(link + kPos);
@@ -13766,7 +15664,7 @@ void room_scale_move(uint32_t link, Cpu* cpu) {  // g_mutex held
         }
     }
     set_link_xz(link, pos.x + game.x, pos.z + game.z);
-    g_head.walk(move, game, Vec3{pos.x + game.x, pos.y, pos.z + game.z}, proc == 4 || proc == 5);
+    g_head.walk(move, game, Vec3{pos.x + game.x, pos.y, pos.z + game.z}, proc == 4 || proc == 5 || itemStand);
     if (g_link.eyeHold) g_link.eyeHoldPoint = g_link.eyeHoldPoint + game;  // (held in the world: moved with him)
 }
 // walking backwards (filter_pad_controllers, g_backStep): Link stands, facing where your body faces (set just before),
@@ -13813,6 +15711,7 @@ void back_slide(uint32_t link, Cpu* cpu) {  // g_mutex held
     }
     set_link_xz(link, pos.x + game.x, pos.z + game.z);
     if (g_link.eyeHold) g_link.eyeHoldPoint = g_link.eyeHoldPoint + game;  // (held in the world: moved with him)
+    g_head.moved_after_walk(game);  // (the room-scale walk's measure of what he took: the walk alone)
     // (proof, per 10 s: the steps walked backwards standing and carrying, and how far, in game units a step)
     {
         static uint64_t standing = 0, carrying = 0;

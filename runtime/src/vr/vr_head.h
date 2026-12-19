@@ -46,6 +46,7 @@ struct RoomScale {
     // turn (link_executed), and `facing` is the facing he was given (a turn of the game's own on top is still held)
     bool aboutEyes = false;
     float facing = 0;
+    Vec3 aboutMove;  // (game units) how far that turn moved his position: his eye point did not move
 };
 
 // (diagnostics, the tracking summary) standing walks, those not all taken, how far (game units), views held at his back
@@ -88,6 +89,14 @@ public:
         calibratedLink_ = link;
     }
 
+    // (True size) your standing height's reference raised by `dy` metres, as a recentre would put it, nothing else: your
+    // head held above where you recentred (recentred seated or slouched, then standing straight). The view and the hands
+    // come down with it, so your eyes are at your standing eye height again and his body under them
+    void raise_standing_reference(float dy) {
+        room_.base.y += dy;
+        map_.origin.y += dy;
+    }
+
     // ---- turns: the only writers of the heading besides the recentre
     // a stick turn (smooth, a frame's share; snap): Link's body turns with it (turn_total)
     void turn(float radians) {
@@ -128,6 +137,7 @@ public:
     // before Link's logic (room_scale_move): nothing turned about his eyes yet, no wall known
     void begin_move() {
         room_.aboutEyes = false;
+        room_.aboutMove = {};
         wallLean_ = 1e9f;
     }
     // turned with the head about his eyes: his position moved by `about` (game units), his facing `facing`
@@ -135,7 +145,12 @@ public:
         room_.pendingGame = room_.pendingGame + about;
         room_.aboutEyes = true;
         room_.facing = facing;
+        room_.aboutMove = room_.aboutMove + about;
     }
+    // (link_arms, between that turn and link_executed) how far this step's turn about his eyes has moved his position;
+    // his eye point is where it was before it: his position less this, plus the eye offset as it was (link_executed
+    // turns the offset with him afterwards). Zero when he was not turned so this step
+    Vec3 turned_about_eyes_move() const { return room_.aboutEyes ? room_.aboutMove : Vec3{}; }
     // (link_executed) whether he was turned about his eyes this step, and the facing he was given; cleared
     bool take_turned_about_eyes(float& facing) {
         const bool was = room_.aboutEyes;
@@ -143,6 +158,11 @@ public:
         facing = room_.facing;
         return was;
     }
+    // (back_slide, after the walk in the same step) Link moved again by `game` units: the walk's end point moves with
+    // him, so taken() measures the walk alone (an audit, 2026-12-16: with the slide counted, a walk against it read as
+    // not taken, the origin kept it and the next step walked the same lean again: Link and the view crept while you
+    // walked backwards with room scale)
+    void moved_after_walk(Vec3 game) { room_.walkFrom = room_.walkFrom + game; }
     // the head's walk this step: `xr` metres in the play space, `game` units to his position (from `from` after it)
     void walk(Vec3 xr, Vec3 game, Vec3 from, bool standing) {
         room_.walkGame = game;
@@ -173,11 +193,18 @@ public:
         return h;
     }
     // The same head at a logic step, for what is aimed at it during his logic (the arms: link_arms): the origin as it
-    // is now with this step's room-scale walk (origin_now), Link's eyes at the step's position; nothing is changed
-    Pose step_head(const Pose& head, Vec3 eyes, float heightOffset, float maxHeadOffset, float scale) const {
+    // is now with this step's room-scale walk (origin_now), Link's eyes at the step's position; nothing is changed.
+    // With the view's own limits (first_person): the walls' lean, leaning back at most leanBack behind his eyes along
+    // `facing`, never below `floor`. (Until 2026-12-16 none of them: leaning into a wall the view stopped there and the
+    // hands, the sword's hit capsules and the shield went on with your head, up to vr.maxHeadOffset: an audit)
+    Pose step_head(const Pose& head, Vec3 eyes, float heightOffset, float maxHeadOffset, float scale, float facing = 0,
+                   float leanBack = 0, float floor = -INFINITY) const {
         WorldMapping m = map_;
         m.origin = origin_now();
-        return gameplay_head(m, eyes, head, heightOffset, maxHeadOffset, scale);
+        Pose h = gameplay_head(m, eyes, head, heightOffset, std::min(maxHeadOffset, wallLean_), scale);
+        if (leanBack > 0) hold_lean_back(h.position, eyes, facing, leanBack);
+        hold_above_floor(h.position, floor);
+        return h;
     }
     // Third person, events, cutscenes, the title and file select: the game's camera at `eye` (looking along center - eye,
     // up), turned by the head relative to where it looked when this camera began (begin_game_camera); its position the

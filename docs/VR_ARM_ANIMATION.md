@@ -58,7 +58,11 @@ Off: `vr.unitsPerMetre` as before.
   item still keeps the game's hold.
 - **Tracking.** Each arm blends in and out over 0.15 s when its controller's tracking starts or stops; without a valid
   pose the arm keeps the animation (no jump to the origin). Turning, walking and recentring change only the target, so
-  the arm follows smoothly.
+  the arm follows smoothly. The fade-out blends from where the arm was last posed, kept in Link's own frame, so an arm
+  that stops while he turns turns with him. Until
+  2026-12-16 the fade-out skipped the pose at once and the arm jumped to the animation in one step. Hanging from a ledge
+  or a vine wall and carrying overhead still take the animation at once: the game reads his hands right after the arms
+  are posed (the shimmy, the carried actor).
 
 Left-handed mode changes the sword hand; Link's left arm always follows the left controller and his right arm the
 right one. The sword is drawn and swept at the sword-hand controller (`vr.trackedSword`).
@@ -102,7 +106,9 @@ Now, each pass:
   drawn arm is at (`g_frameHand`);
 - when Link's body is drawn (`interp.cpp`, the viewCalc hook), each tracked arm as drawn is re-solved (`solve_arm`) from
   its own shoulder, bone lengths and elbow plane to its wrist moved by that much, and the hand turned by the controller's
-  turn (`frame_correct`);
+  turn (`frame_correct`). The elbow stays a hinge as at the step: the upper arm turns about its own axis to keep the
+  drawn hinge on the new bend, and the forearm turns with the upper arm, then about the elbow (until 2026-12-16 each bone
+  took its own shortest turn, up to 24 degrees off the hinge in a scratch test);
 - his hands model and the models he holds (the sword, hilt, shield, the held item) move rigidly with the hand they are
   on.
 - the Power Bracelets (two joints the game copies from his forearms each step) move with the forearms (reported in the
@@ -126,6 +132,16 @@ measured. Now two things keep it straight (asked for in the headset):
 The "straight" line is each hand joint's forearm direction in the idle pose (`g_wristStraight`). Measured after: 0
 degrees. Swing detection still reads the controller; the hit capsules follow the drawn blade. At 0 the hand turns to
 the controller's sword as before.
+
+**The elbow changed (2026-12-16).** Taking the straight-wrist elbow outright put the elbow up and in towards his body:
+in a body capture with the sword out, the right elbow was on its natural side (down, out, back) in 388 of 1920 steps,
+the left in all of them ("elbows all twisted around and don't look natural like a real elbow"). Now the elbow starts
+from the natural one, the wrist may bend up to 45 degrees to hold the sword (30 at first; at 30 the natural elbow held
+the sword in only a quarter of a capture's steps, 52 degrees needed at the median), and only past that the elbow moves
+towards the straight-wrist one, as little as it must (the least share of the way that holds the sword within the
+limit, found by halving and eased over 0.08 s; nine fixed candidates at first made it jump), and never to a place up
+and inwards or into his body. The sword itself is unchanged: it
+follows the controller (`g_swordRot`), the hand is on its grip.
 
 ## Detached Arms (`vr.detachedArms`, off)
 
@@ -159,6 +175,27 @@ snaps. A settings file from before it has no key, so it stays off.
 
 **Not checked:** all of it in the headset (reaching overhead, out, across and behind; the sword and shield held far
 out; the item wheel; climbing, ladders and ledges with it on), and how far the shoulder's skin stretch shows.
+
+## The hands are always at the controllers (2026-12-17)
+
+The owner's rule: "in all cases hand must always be where the hands in the vr controllers are, thats the only real data
+point we have and the players height ... everything else must be based off of it". In first-person play, with Body off, Toon
+Link VRIK and Real VRIK alike, each hand is drawn at its controller's own place every frame (`FrameHand::at`), and the arm
+follows it:
+- **Too short, it is drawn longer**, to the controller, at most 4 times its length (`kHandStretchMax`); what is still
+  missing, the whole arm moves. With Body off the hidden arm moves by all of it. Real VRIK's arm is your own length up to
+  there, then straight; Toon Link's is stretched from his own bones' length each frame.
+- **Whichever way Link faces**, and in spin attacks. Until then the arms took the game's animation past 100 degrees from
+  the view. Facing away in a jump, a roll or a knockback his arms can cross behind his back to reach your controllers.
+- **Its turn is the controller's** where it is held rigidly to it, with no wrist limit.
+
+Before: Body off, the hidden body kept behind the eyes (viewShift) took his shoulders up to 45 units back and the hands stopped
+at the arm's end, up to 20 units off the controllers in a recorded recoil and 32 standing; Real VRIK's bow hand 7 to 8 short.
+
+**Still the game's:** ledges and vine walls (the game moves him by his hands), ladders (the owner, 2026-12-16), carrying
+something overhead (it sits on his hands), and a controller without tracking. The off hand on the Skull Hammer's handle
+stays on it while its grip is held. Fades back to the controllers take 0.15 s. The log, every 10 s: `[vr] hands drawn at the
+controllers`, the hands more than half a unit off, and apart from them those left to the game.
 
 ## Tests
 
@@ -206,6 +243,32 @@ wrist, `vr.swordWristStraight`). The forearm's line follows the elbow, and the e
 (`natural_pole_body`), so every turn of the body twisted the left hand. A hand held rigidly to its controller skips that
 step now; the wrist's limit still keeps it within 80 degrees of the forearm.
 
+## The roll shared between forearm and wrist (2026-12-16)
+
+A hand held rigidly to its controller (2026-11-14, the bow's "wrist section rotating") gave the forearm the whole of
+the hand's roll about the arm, so the wrist cuff stayed on the fist. Link has no twist bones: the forearm joint's turn
+wrung the skin at the elbow round instead, by 103 degrees in a typical step and up to 180 (a body capture; "elbows all
+twisted around"). Now the forearm takes half of the roll, at most 70 degrees either way (`kForearmTwistShare`,
+`kForearmTwistMax`, `vr_arm.h`), and the wrist the rest, as a real forearm turns about 80 degrees each way and the
+wrist shows what is left. The same for a hand rolled from level or by the controller's roll (the shield hand). The
+hand itself is turned as before. A roll of 90 degrees: forearm 45, wrist 45; of 180: forearm 70, wrist 110.
+
+Past that the elbow takes the rest (2026-12-16): the wrist's own share is at most 60 degrees, and what is left turns
+the upper arm about itself, the elbow swinging round the shoulder-to-hand line (at most 60 degrees) while the hand
+stays where it is, as a real shoulder does (MANIKIN limits a limb's twist the same way). Tested: rolls of 120 and 140
+degrees leave the wrist at 60 with the hand exactly on the controller. Not near a half turn (from 165 degrees), where
+the roll's direction is unsure and the elbow could flip sides: there the wrist takes it as before. Since the same day
+the arm keeps its roll from step to step (`ArmStyle::twistMemory`, per arm, afresh after a step it was not posed), so
+a roll past a half turn goes on the same way, and the forearm's share and the elbow's swing with it: sweeping a roll
+through the half turn, the elbow's biggest move per 5 degrees fell from 4.1 to 0.6 units.
+
+## The tracking fades keep the bones (2026-12-16)
+
+The arm's 0.15 s fades blended each joint's place along a straight line between the animation and the controller's
+pose, so mid-fade, when the two pointed different ways, the arm was cut short: by up to 14.6 of its 17 units (a body
+capture). The fades now blend each joint's turn and place the forearm and hand along their bones from the blended upper
+arm (`blend_arm`), fade-in and fade-out alike.
+
 ## Vine walls: the game's arms too (2026-12-05)
 
 A player's report and logs: in first person Link climbed the Earth Temple's vines up and down but not left or right;
@@ -216,3 +279,11 @@ at the controllers. While he climbs a vine wall (CLIMB_UP_START 0x3D .. CLIMB_MO
 game's pose, his hands on the vines (`hanging` in `link_arms` includes them). Logged: `[vr] left arm stops: Link climbs
 a vine wall`. That the side move reads the hand joints as procHangMove does is inferred from the identical symptom, not
 read from its code; the next log shows it (the side move moving him, or not).
+
+## Ladders: the game's climb (2026-12-16)
+
+Asked for by the owner: "ladders for now his hands should stay on the ladder and move as he climbs". On a ladder
+(LADDER_UP_START 0x38 .. LADDER_MOVE 0x3C) the arms take the game's climb as on a ledge or a vine wall (`hanging` in
+`link_arms`), his hands on the rungs, hand over hand as he climbs, at once rather than over a fade (whether the game
+reads his hands there is not known). With or without the body IK. Logged: `[vr] left arm stops: Link climbs a ladder`.
+Before, the arms stayed on the controllers on ladders.

@@ -153,10 +153,22 @@ struct Config {
     // own eye height above Link's feet, in his world at its scale (vr.unitsPerMetre), instead of from his eyes, about
     // 1 m up. A grown player stands taller than Link; his body and arms are not drawn, only his hands, free at the
     // controllers.
-    // Your eye height is the headset's above the floor (a floor-level STAGE space, standing) or else vr.playerHeight.
+    // Your eye height is your measured stature's (vr.bodyStature) eye height, kept: not the headset's height at a
+    // recentre, which sitting or a wrong floor changed (a seated player was made 230 cm tall, 2026-12-16).
     // Postures (crawling, swimming, climbing) still put the view at his eyes. docs/VR_FIRST_PERSON_CAMERA.md, "True size"
-    bool trueSize = false;
-    float playerHeight = 1.70f;         // metres: your height, for True size without floor tracking or when seated
+    // (2026-12-16) on with Body off too: your view at a height's eyes (True Height or the height set), only your hands
+    // drawn; off only with Toon Link VRIK (his own eyes). On by default: Body off is the default
+    bool trueSize = true;
+    float playerHeight = 1.70f;         // metres: no longer used by True size (vr.bodyStature, measured, replaced it)
+    // metres: your stature, measured in the game from your arms held straight out to the sides (body::ArmsOutMeasure),
+    // or from your standing eye height when the floor agrees with it; 0 before the first measurement (an average adult's,
+    // body::kAverageStature, is used). Kept between sessions; only a new measurement changes it
+    float bodyStature = 0.0f;
+    // (2026-12-16, the owner) Real VRIK (vr.trueSize: a person's proportions, the view at that body's eyes) is the same in
+    // every way but its height: True Height on, your actual height (vr.bodyStature, measured); off, vr.bodyHeight, set
+    // with its slider (Link's own height, 1.22 m, to begin with). Toon Link VRIK (vr.trueSize off) is Link's own body
+    bool trueHeight = false;  // (Manual at Link's own height to begin with, the owner: "starting at links height")
+    float bodyHeight = 1.22f;
     float unitsPerMetre = 100;          // game units per real metre (Link is about 1.2 m tall); see matchLinkBody
     // the world scaled to Link's body: game units per metre = Link's arm over yours (vr.realArmLength), so your hands
     // are drawn where they are and his arms reach as far as yours; off: vr.unitsPerMetre
@@ -289,6 +301,11 @@ struct Config {
     // first person: Link's arms not drawn, his hands are (and what they hold): each arm folded into its hand (docs/
     // VR_FIRST_PERSON_CAMERA.md, "Hiding the arms"); with hideBody or on its own. On by default (2026-11-04)
     bool hideArms = true;
+    // (body IK, docs/VR_BODY_IK.md; experimental, off by default until tried in the headset, 2026-12-16) first person,
+    // standing: his drawn legs face the way your body does (turning only past 30 degrees of your view), his chest turns
+    // towards your head and hands and his head faces where you look. Only the drawing: his facing in the game (where he
+    // swings, what A talks to) is unchanged
+    bool bodyIk = false;
     // (docs/VR_HANDS_LAYER_PLAN.md; asked for, 2026-11-13) with Link's hands in their own layer: the game's shadows drawn
     // on him (his body, hands and what they hold). Off: none are, his own shadow on the ground stays. Off by default in
     // every build (user, 2026-11-13) until the background's shadows on him with it on are fixed (headset runs)
@@ -598,13 +615,41 @@ struct Config {
 // The settings show it; the game uses the arm it measures (the same in every scene so far).
 constexpr float kLinkArmUnits = 35.3f;
 
-// True size (vr.trueSize): your eye height in metres. The headset's height above the floor at the recentre, when the
-// tracking space is floor level (STAGE) and you play standing, and it is a plausible standing eye height; else your
-// height (vr.playerHeight) times the eyes' share of a standing height (about 93 %)
-constexpr float kEyeShareOfHeight = 0.933f;
-inline float true_size_eye_metres(bool stageSpace, Posture posture, float headAboveFloor, float playerHeight) {
-    if (stageSpace && posture == Posture::Standing && headAboveFloor > 0.9f && headAboveFloor < 2.2f) return headAboveFloor;
-    return std::clamp(playerHeight, 1.0f, 2.3f) * kEyeShareOfHeight;
+// True size (vr.trueSize): your stature in metres, measured (vr.bodyStature) or, before the first measurement, an average
+// adult's (ANSUR II's sample mean); and your standing eye height from it, the eyes' share of the stature (ANSUR II: 0.935
+// men, 0.933 women). Never the headset's height at a recentre: seated, or over a wrong floor, that is not your standing
+// eye height (docs/VR_BODY_IK.md "Your size")
+// (the average: ANSUR II's sample, 4082 men at 1.756 m and 1986 women at 1.629 m)
+constexpr float kEyeShareOfHeight = 0.935f, kAverageStatureMetres = 1.71f;
+inline float true_size_stature(float measured) {
+    return measured >= 1.3f && measured <= 2.3f ? measured : kAverageStatureMetres;
+}
+inline float true_size_eye_metres(float measuredStature) { return true_size_stature(measuredStature) * kEyeShareOfHeight; }
+// Real VRIK's height in metres, the one value its size, proportions, arms and eye height come from: your actual
+// height with True Height (measured, an average adult's before that), else the height set (vr.bodyHeight)
+constexpr float kBodyHeightMin = 0.8f, kBodyHeightMax = 2.3f;
+// a person's shoulder to wrist over their stature (body::kHumanShoulderToWrist, the same: checked where both are seen):
+// Real VRIK's arms are yours, this share of your measured stature, at any height set
+constexpr float kShoulderToWristShare = 0.305f;
+inline float body_vrik_stature(const Config& c) {
+    return c.trueHeight ? true_size_stature(c.bodyStature) : std::clamp(c.bodyHeight, kBodyHeightMin, kBodyHeightMax);
+}
+inline float body_vrik_eye_metres(const Config& c) { return body_vrik_stature(c) * kEyeShareOfHeight; }
+// (2026-12-16, the owner) The Body choice, one dropdown for what were four switches: Body off (his body and arms hidden,
+// only your hands, free at the controllers: vr.hideBody, vr.hideArms; the view at your height's eyes, vr.trueSize, as
+// True size without his body always was), Toon Link VRIK (his own body drawn, the body IK on: vr.bodyIk; the view at his
+// eyes) and Real VRIK (a person's proportions, the view at its eyes: vr.trueSize). The height (True Height or Manual) is
+// Body off's and Real VRIK's. Read from the four (another mix, from an older settings file, shows as the nearest);
+// choosing writes all four
+enum class BodyMode { Off, ToonLink, Real };
+inline BodyMode body_mode(const Config& c) {
+    if (c.hideBody) return BodyMode::Off;
+    return c.trueSize ? BodyMode::Real : BodyMode::ToonLink;
+}
+inline void set_body_mode(Config& c, BodyMode m) {
+    c.hideBody = c.hideArms = m == BodyMode::Off;
+    c.bodyIk = m != BodyMode::Off;
+    c.trueSize = m != BodyMode::ToonLink;
 }
 inline float matched_world_scale(float realArmLength) {
     return realArmLength > 0 ? std::clamp(kLinkArmUnits / realArmLength, 40.0f, 250.0f) : 100.0f;
@@ -630,6 +675,8 @@ inline const FloatKey kFloats[] = {
     {"vr.heightOffset", &Config::heightOffset, -1.0f, 1.0f},
     {"vr.unitsPerMetre", &Config::unitsPerMetre, 40.0f, 250.0f},
     {"vr.playerHeight", &Config::playerHeight, 1.0f, 2.3f},
+    {"vr.bodyStature", &Config::bodyStature, 0.0f, 2.3f},
+    {"vr.bodyHeight", &Config::bodyHeight, 0.8f, 2.3f},
     {"vr.snapDegrees", &Config::snapDegrees, 10.0f, 90.0f},
     {"vr.smoothDegreesPerSecond", &Config::smoothDegreesPerSecond, 20.0f, 360.0f},
     {"vr.moveSpeed", &Config::moveSpeed, 0.2f, 1.0f},
@@ -763,7 +810,7 @@ inline const BoolKey kBools[] = {
     {"vr.enabled", &Config::enabled}, {"vr.leftHanded", &Config::leftHanded},
     {"vr.desktopViewFill", &Config::desktopViewFill},
     {"vr.cutsceneFollow", &Config::cutsceneFollow}, {"vr.showBody", &Config::showBody},
-    {"vr.hideBody", &Config::hideBody}, {"vr.trueSize", &Config::trueSize},
+    {"vr.hideBody", &Config::hideBody}, {"vr.bodyIk", &Config::bodyIk}, {"vr.trueSize", &Config::trueSize}, {"vr.trueHeight", &Config::trueHeight},
     {"vr.hideArms", &Config::hideArms}, {"vr.shieldFreeRotation", &Config::shieldFreeRotation},
     {"vr.shadowsOnLink", &Config::shadowsOnLink},
     {"vr.turnSmoothing", &Config::turnSmoothing}, {"vr.handsLayer", &Config::handsLayer},

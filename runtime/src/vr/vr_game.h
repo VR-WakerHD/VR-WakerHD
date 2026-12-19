@@ -99,6 +99,9 @@ void subject_angle(uint32_t camera, uint32_t pitchAddr, uint32_t yawAddr);
 // aimed by pointing). The game bends it by mBodyAngle, the aim the arrows and hooks fly along; the hook leaves that
 // value as it is and only poses the spine without it (docs/VR_AIMING.md, "The body")
 bool aim_body_straight(uint32_t link);
+// daPy_lk_c::jointBeforeCB, every joint it is called for (body IK, docs/VR_BODY_IK.md): which of Link's joints the
+// game lets be posed in local space before his skeleton is built; logged once per Link (diagnostics only)
+void note_joint_before(uint32_t link, uint32_t joint);
 // daPy_sightPacket_c::draw (02414834): the size the game's own aiming sight (the red mark where the bow, hookshot or
 // grappling hook will hit) is drawn at in VR first person (1/16), 1 otherwise (asked for in the headset: too big)
 float sight_scale();

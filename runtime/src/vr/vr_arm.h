@@ -67,6 +67,28 @@ inline bool plausible_arm(const ArmJoints& a, float minBone, float maxBone) {
            l >= minBone && l <= maxBone;
 }
 
+// An arm between two poses (the tracking fades: 0 `from`, 1 `to`): each joint's turn blended, and the forearm and hand
+// placed from the blended upper arm along their bones, so every bone keeps its length. Blending each joint's place in a
+// straight line cut the arm short mid-fade whenever the two poses pointed different ways: by up to 14.6 of its 17 units
+// (a body capture, 2026-12-16). The upper arm's own place is blended in a line (the detached arms' shift fades so)
+inline ArmJoints blend_arm(const ArmJoints& from, const ArmJoints& to, float w) {
+    auto bone = [](const Joint& parent, const Joint& child) {
+        return rotate(conjugate(parent.rot), child.pos - parent.pos);
+    };
+    ArmJoints out = to;
+    out.upper.rot = normalize(slerp(from.upper.rot, to.upper.rot, w));
+    out.upper.pos = lerp(from.upper.pos, to.upper.pos, w);
+    out.lower.rot = normalize(slerp(from.lower.rot, to.lower.rot, w));
+    out.lower.pos = out.upper.pos + rotate(out.upper.rot, lerp(bone(from.upper, from.lower), bone(to.upper, to.lower), w));
+    out.hand.rot = normalize(slerp(from.hand.rot, to.hand.rot, w));
+    out.hand.pos = out.lower.pos + rotate(out.lower.rot, lerp(bone(from.lower, from.hand), bone(to.lower, to.hand), w));
+    // (and each joint's scale: a stretched arm, ArmStyle::maxStretch, fades back to its own length with it)
+    out.upper.scale = lerp(from.upper.scale, to.upper.scale, w);
+    out.lower.scale = lerp(from.lower.scale, to.lower.scale, w);
+    out.hand.scale = lerp(from.hand.scale, to.hand.scale, w);
+    return out;
+}
+
 // The arm posed so the wrist goes to `wristTarget` (clamped to the arm's reach) and the hand's pointing axis
 // along `pointTarget` (a direction; zero length: the hand only follows the forearm). weight 0..1.
 inline ArmJoints pose_arm(const ArmJoints& anim, Vec3 wristTarget, Vec3 pointTarget, float weight) {
@@ -107,11 +129,31 @@ inline ArmJoints pose_arm(const ArmJoints& anim, Vec3 wristTarget, Vec3 pointTar
 }
 
 // ---- natural arm motion (docs/VR_ARM_ANIMATION.md)
+// the forearm's share of the hand's roll about the arm, and the most it turns (a forearm turns about 80 degrees each way
+// from its rest; the rest of the roll shows at the wrist)
+constexpr float kStretchStart = 0.95f;  // ArmStyle::maxStretch: of the arm's length (the elbow stays bent about 36 degrees)
+constexpr float kForearmTwistShare = 0.5f;
+constexpr float kForearmTwistMax = 70.0f * kPi / 180.0f;
+// the wrist's own share at most, and the elbow's swing for the rest (at most kTwistSwivelMax; not from
+// kTwistSwivelUntil on, near a half turn)
+constexpr float kWristTwistMax = 60.0f * kPi / 180.0f;
+constexpr float kTwistSwivelMax = 60.0f * kPi / 180.0f;
+constexpr float kTwistSwivelUntil = 165.0f * kPi / 180.0f;
+
 struct ArmStyle {
     Vec3 pole;                  // the natural elbow direction (body frame turned into the world: down, out, back)
     float poleBlend = 0.65f;    // 0 the animation's elbow side .. 1 the natural direction
     float shrug = 0.25f;        // share of the shoulder-to-target turn the clavicle follows on a full reach
     float shrugMax = 0.35f;     // radians the clavicle may turn at most (about 20 degrees)
+    // (body IK in normal play, docs/VR_BODY_IK.md "Arms that reach") how much longer the arm's two bones may be drawn so
+    // the hand reaches the target: 1 never (the target clamped to the arm's reach). Past kStretchStart of the arm's
+    // length the bones grow with the target's distance, so the elbow keeps a little bend
+    float maxStretch = 1.0f;
+    float stretchStart = kStretchStart;  // of the arm's length: where the stretch begins (a straight bow arm: nearly 1)
+    // the roll about the arm from the step before (radians; NaN: none yet), kept by the caller per arm: the roll goes on
+    // from it past a half turn instead of flipping to the other side, so the forearm's share and the elbow's swing
+    // turn on smoothly (MANIKIN keeps a limb's twist continuous the same way). Null: no memory (each step on its own)
+    float* twistMemory = nullptr;
     float wristLimit = 1.4f;    // radians the hand may bend away from the forearm (about 80 degrees)
     float twist = 0;            // radians the hand turns about its pointing axis (the controller's roll)
     float twistLimit = 1.75f;   // radians of twist at most either way (about 100 degrees)
@@ -233,7 +275,13 @@ inline ArmJoints pose_arm_natural(const ArmJoints& anim, const Joint* clavicle, 
     {
         // the same steps as pose_arm, with the chosen pole
         const Vec3 S = a.upper.pos, E = a.lower.pos, W = a.hand.pos;
-        const ArmSolution s = solve_arm(S, wristTarget, pole, ArmChain{length(E - S), length(W - E)});
+        float stretch = 1.0f;
+        if (style.maxStretch > 1.0f) {
+            const float reach = style.stretchStart * (length(E - S) + length(W - E));
+            const float d = length(wristTarget - S);
+            if (reach > 1e-3f && d > reach) stretch = std::min(d / reach, style.maxStretch);
+        }
+        const ArmSolution s = solve_arm(S, wristTarget, pole, ArmChain{length(E - S) * stretch, length(W - E) * stretch});
         Quat r1 = rotation_between(E - S, s.elbow - S);
         // The elbow is a hinge. The shortest turn of the upper arm keeps the animation's twist, so when the new bend
         // plane differs from the animation's the forearm would turn about another axis than its hinge and the elbow
@@ -267,6 +315,9 @@ inline ArmJoints pose_arm_natural(const ArmJoints& anim, const Joint* clavicle, 
         const Quat r2 = rotation_between(rotate(r1, W - E), s.wrist - s.elbow);
         out.lower.rot = normalize(r2 * r1 * a.lower.rot);
         out.lower.pos = s.elbow;
+        // (stretched: each bone drawn longer along its own +X, the axis Link's limb bones lie along, so the skin goes with it)
+        out.upper.scale.x *= stretch;
+        out.lower.scale.x *= stretch;
         Quat hand = normalize(r2 * r1 * a.hand.rot);
         const Vec3 local = rotate(conjugate(a.hand.rot), normalize(W - E));  // the hand's pointing axis
         const Vec3 forearm = normalize(s.wrist - s.elbow);
@@ -276,6 +327,32 @@ inline ArmJoints pose_arm_natural(const ArmJoints& anim, const Joint* clavicle, 
         }
         const float twist = std::clamp(style.twist, -style.twistLimit, style.twistLimit);
         const Vec3 f = normalize(rotate(hand, local));
+        // the hand's roll about the arm shared with the forearm, as a real forearm turns (the radius about the ulna) and
+        // the wrist does the rest (VRArmIK splits it over its forearm twist bones; Link has none): kForearmTwistShare of
+        // it, at most kForearmTwistMax either way. The hand itself stays turned as set
+        // what the wrist cannot take (beyond kWristTwistMax of the roll after the forearm's share) the elbow takes: the
+        // upper arm turns about itself, the elbow swinging round the shoulder-to-hand line, the hand staying where it is
+        // (as a real shoulder does; MANIKIN limits a limb's twist the same way, turning it about that line). Not near a
+        // half turn, where the roll's sign is unsure
+        float swivel = 0.0f;
+        auto forearm_twist = [&](float angle) {
+            // (continuous from the step before: a roll past a half turn read as the other side's, and the forearm and the
+            // elbow flipped, the elbow by up to 90 degrees in a step: a capture, 2026-12-16)
+            bool continuous = false;
+            if (style.twistMemory) {
+                float& was = *style.twistMemory;
+                if (std::isfinite(was)) angle = was + std::remainder(angle - was, 2.0f * kPi);
+                if (std::fabs(angle) > 1.5f * kPi) angle = std::remainder(angle, 2.0f * kPi);  // (past 270: afresh)
+                was = angle;
+                continuous = true;
+            }
+            const float share = std::clamp(angle * kForearmTwistShare, -kForearmTwistMax, kForearmTwistMax);
+            if (std::isfinite(share) && share != 0 && finite(forearm))
+                out.lower.rot = normalize(axis_angle(forearm, share) * out.lower.rot);
+            const float wrist = angle - share;
+            if (std::isfinite(wrist) && (continuous || std::fabs(angle) < kTwistSwivelUntil))
+                swivel = wrist - std::clamp(wrist, -kWristTwistMax, kWristTwistMax);
+        };
         if (style.rigid) {
             // the controller's orientation through the fixed offset, then within the wrist's limit of the forearm
             Quat h = normalize(style.ctrl * style.ctrlToHand);
@@ -288,14 +365,11 @@ inline ArmJoints pose_arm_natural(const ArmJoints& anim, const Joint* clavicle, 
                 // the forearm takes the hand's turn about the forearm's own axis (the twist part of the change from the
                 // animated hand to the controller's): it had kept the animation's roll, which turns as he moves, and its
                 // wrist cuff twisted round the still fist. The wrist's position stays (a turn about its own axis)
+                // (2026-12-16) only a share of it, the wrist the rest (forearm_twist): the whole turn on his forearm, up
+                // to 180 degrees, wrung the skin at his elbow round (no twist bones): "elbows all twisted around"
                 const Quat delta = normalize(h * conjugate(hand));
                 const float along = delta.x * forearm.x + delta.y * forearm.y + delta.z * forearm.z;
-                Quat tw{forearm.x * along, forearm.y * along, forearm.z * along, delta.w};
-                const float len = std::sqrt(tw.x * tw.x + tw.y * tw.y + tw.z * tw.z + tw.w * tw.w);
-                if (len > 1e-4f && finite(forearm)) {
-                    tw = Quat{tw.x / len, tw.y / len, tw.z / len, tw.w / len};
-                    out.lower.rot = normalize(tw * out.lower.rot);
-                }
+                if (finite(forearm)) forearm_twist(std::remainder(2.0f * std::atan2(along, delta.w), 2.0f * kPi));
                 hand = h;
             }
         } else if (length(style.levelUp) > 0.5f && finite(f)) {
@@ -304,25 +378,25 @@ inline ArmJoints pose_arm_natural(const ArmJoints& anim, const Joint* clavicle, 
             if (length(up) > 1e-3f) {
                 const float now = roll_from_level(f, rotate(hand, normalize(up)));
                 const float turn = std::remainder(twist - now, 2.0f * kPi);
-                if (std::isfinite(turn) && turn != 0) hand = normalize(axis_angle(f, turn) * hand);
+                if (std::isfinite(turn) && turn != 0) {
+                    hand = normalize(axis_angle(f, turn) * hand);
+                    forearm_twist(turn);
+                }
             }
         } else if (twist != 0) {
             hand = normalize(axis_angle(f, twist) * hand);
+            forearm_twist(twist);
         }
         out.hand.rot = hand;
         out.hand.pos = s.wrist;
+        if (swivel != 0.0f && length(s.wrist - S) > 1e-3f) {
+            const Quat q = axis_angle(normalize(s.wrist - S), std::clamp(swivel, -kTwistSwivelMax, kTwistSwivelMax));
+            out.lower.pos = S + rotate(q, out.lower.pos - S);
+            out.upper.rot = normalize(q * out.upper.rot);
+            out.lower.rot = normalize(q * out.lower.rot);
+        }
     }
-    if (weight < 1.0f) {
-        auto blend = [weight](const Joint& from, const Joint& to) {
-            Joint j = to;
-            j.rot = slerp(from.rot, to.rot, weight);
-            j.pos = lerp(from.pos, to.pos, weight);
-            return j;
-        };
-        out.upper = blend(anim.upper, out.upper);
-        out.lower = blend(anim.lower, out.lower);
-        out.hand = blend(anim.hand, out.hand);
-    }
+    if (weight < 1.0f) out = blend_arm(anim, out, weight);
     return out;
 }
 

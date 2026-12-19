@@ -124,8 +124,11 @@ The gameplay camera (your head at Link's eyes) has no zoom setting.
 | `vr.heightOffset` | 0 | -1 .. 1 | m | added to your calibrated eye height (seated play: raise it) |
 | `vr.unitsPerMetre` | 100 | 40 .. 250 | game units / m | world scale when `vr.matchLinkBody` is off (the launcher's and Settings > VR's World scale slider: moving it sets this and turns the match off) |
 | `vr.matchLinkBody` | 0 | 0 / 1 | | world scale = Link's arm / `vr.realArmLength` (docs/VR_ARM_ANIMATION.md); not with `vr.trueSize` |
-| `vr.trueSize` | 0 | 0 / 1 | | True size: first person from your own eye height above Link's feet, in his world at `vr.unitsPerMetre`; only his hands drawn, arms detached (docs/VR_FIRST_PERSON_CAMERA.md, "True size") |
-| `vr.playerHeight` | 1.70 | 1.0 .. 2.3 | m | your height, for True size when the headset has no floor-level space or you play seated (eyes at 93 % of it) |
+| `vr.trueSize` | 1 | 0 / 1 | | with `vr.hideBody`, `vr.hideArms` and `vr.bodyIk`, set by the one Body dropdown (launcher Camera, F1 > VR): Body off (body and arms hidden, only your hands, the view at the Height's eyes; the default), Toon Link VRIK (his own body, the body IK, the view at his eyes), Real VRIK (`vr.trueSize` 1: a person's proportions, the view at its eyes, in his world at `vr.unitsPerMetre`; the same at every height) (docs/VR_BODY_IK.md "Your size") |
+| `vr.trueHeight` | 0 | 0 / 1 | | Height (Body off, Real VRIK): 1 True Height, your actual height (`vr.bodyStature`, measured); 0 Manual, `vr.bodyHeight` |
+| `vr.bodyHeight` | 1.22 | 0.8 .. 2.3 | m | the Manual height (1.22 m: Link's own) |
+| `vr.playerHeight` | 1.70 | 1.0 .. 2.3 | m | no longer used by True size (its size is `vr.bodyStature`, measured) |
+| `vr.bodyStature` | 0 | 0 .. 2.3 | m | True Height: your actual height, measured in the game (arms held straight out; again any time); 0 until then (an average adult's, 1.71 m) |
 | `vr.maxHeadOffset` | 1.0 | 0.05 .. 2 | m | how far you may lean or walk from Link before the view stops (walls stop it sooner) |
 | `vr.eyeForward` | 0 | -0.3 .. 0.3 | m | first person: the view in front of (+) or behind (-) Link's eyes (the game's eye point) |
 | `vr.roomScale` | 1 | 0, 1 | | first person: leaning or walking in your play space moves Link with you, his body under the view (while he stands or walks on the ground) |

@@ -680,6 +680,7 @@ private:
                         p.showing_ = false;
                     } else if (sc.state == XR_SESSION_STATE_EXITING || sc.state == XR_SESSION_STATE_LOSS_PENDING) {
                         p.set_status("Not shown in the headset: the runtime closed the session");
+                        std::fprintf(stderr, "launcher headset: the runtime closed the session\n");
                         return false;
                     }
                 } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {

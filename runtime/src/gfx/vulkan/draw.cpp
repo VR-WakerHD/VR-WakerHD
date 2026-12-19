@@ -1606,6 +1606,12 @@ struct Pipeline {
   std::map<std::array<uint32_t, 6>, std::shared_ptr<vk::multiview::Pipeline>> mvTwins;
   // (docs/VR_DLSS.md, stage D2b 2c; a DLSS feature chosen) its motion twin, while one is wanted
   std::shared_ptr<vk::motion::Pipeline> motionTwin;
+  // what that twin is made from (its Base without the set layouts: the pipeline's own, `sets`), kept until it is ordered
+  struct MotionSource {
+    std::shared_ptr<const vk::multiview::Base> base;
+    vk::motion::Stage stages[2];
+  };
+  std::shared_ptr<const MotionSource> motionSource;
   // pass subset (pass_reuse.h, draw()): this pipeline's masked variant last used, by the slots it takes
   // over and their formats, so a subset draw doesn't build and look up a second 208-byte key each time;
   // declinedFrame: the frame the background lane last had no room for it (asked again next frame)
@@ -1637,6 +1643,25 @@ struct PipelineKey {
 };
 static_assert(std::has_unique_object_representations_v<PipelineKey>,
               "pipeline keys are compared and hashed as bytes");
+// (2026-12-19, a Quest 3 player's log: frame synthesis on but held at Capped 30, so the motion pass paused all session,
+// and 6,400 motion twins handled for 699 pipelines) a pipeline's motion twin, ordered the first time it is wanted while
+// the motion pass is in use (motion_pass::active), not whenever a pipeline is derived: a paused pass orders none, and a
+// draw left out because the demand queue was full (derived again every frame) orders none either, where each try had
+// ordered one more, dropped unused and never freed. The pass coming into use in the middle of a session (the frame rate
+// raised from 30 to 45 at 90 Hz) orders each pipeline's twin at its next draw; until it is ready the draw has no motion,
+// as a new pipeline's always did. Any drawing thread: its own lock (taken after pipeline_mutex where both are held)
+std::shared_ptr<vk::motion::Pipeline> motion_twin_of(Pipeline& p) {
+  static std::mutex m;
+  std::lock_guard lock(m);
+  if (!p.motionTwin && p.motionSource) {
+    auto base = std::make_shared<vk::multiview::Base>(*p.motionSource->base);
+    base->sets[0] = p.sets[0];
+    base->sets[1] = p.sets[1];
+    p.motionTwin = vk::motion::build(std::move(base), p.motionSource->stages[0], p.motionSource->stages[1]);
+    p.motionSource.reset();
+  }
+  return p.motionTwin;
+}
 struct PipelineKeyHash {
   size_t operator()(const PipelineKey& key) const {
     const auto* p = reinterpret_cast<const uint8_t*>(&key);
@@ -2620,16 +2645,19 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     base->descriptors = descriptorBindings;
     p.mvBase = std::move(base);
   }
-  // (docs/VR_DLSS.md, stage D2b 2c; WWHD_VK_MOTION_PIPELINES=1 with a DLSS feature chosen) its motion twin built now,
-  // on the motion builder's thread, and counted there; not drawn with yet
-  // (WWHD_VK_MOTION_PIPELINES=1, or whenever the motion pass runs: DLSS chosen and offered)
+  // (docs/VR_DLSS.md, stage D2b 2c; WWHD_VK_MOTION_PIPELINES=1, or whenever the motion pass may run) what its motion
+  // twin is made from; the twin itself only once the pipeline is stored and the pass is in use (motion_twin_of)
   static const bool motionPipelines = (switches::env_on("WWHD_VK_MOTION_PIPELINES") || motion_pass::on()) && motion_on();
   if (motionPipelines && vs->retainedSource && ps->retainedSource) [[unlikely]] {
-    auto base = std::make_shared<vk::multiview::Base>(pipelineState);
-    base->descriptors = descriptorBindings;
-    base->sets[0] = p.sets[0];
-    base->sets[1] = p.sets[1];
-    vk::motion::Stage stages[2];
+    auto source = std::make_shared<Pipeline::MotionSource>();
+    if (p.mvBase) {
+      source->base = p.mvBase;
+    } else {
+      auto base = std::make_shared<vk::multiview::Base>(pipelineState);
+      base->descriptors = descriptorBindings;
+      source->base = std::move(base);
+    }
+    auto& stages = source->stages;
     stages[0].variant.vertex = true;
     for (uint32_t i = 0; i < 16; ++i)
       if (const int b = vs->mapping.uniformBuffersBindingPoint[i]; b >= 0) {
@@ -2642,8 +2670,15 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     }
     stages[0].glsl = vs->retainedSource;
     stages[1].glsl = ps->retainedSource;
-    p.motionTwin = vk::motion::build(std::move(base), std::move(stages[0]), std::move(stages[1]));
+    p.motionSource = std::move(source);
   }
+  // a pipeline kept from here on: its motion twin ordered with it while the motion pass is in use, so both are made at
+  // the same time (as before); not for one left out of the map (a full queue)
+  auto stored = [&](Pipeline& value) -> Pipeline& {
+    static const bool always = switches::env_on("WWHD_VK_MOTION_PIPELINES");
+    if (motionPipelines && (always || motion_pass::active())) [[unlikely]] motion_twin_of(value);
+    return remember(value);
+  };
   WarmPipeline warmed;
   // debug: WWHD_VK_RECIPE_KEY_DUMP=file appends the portable key (hex) of every pipeline derived for the setup's
   // preparation ("D") and of every pipeline the game asks for that the recipe database does not have ("M")
@@ -2692,7 +2727,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
       const auto now = stutter::now();
       stutter::trace().add("startup_pipeline_hit", R.frame, PipelineKeyHash{}(key), now, now, 0);
     }
-    return remember(pipelines.emplace(key, std::move(p)).first->second);
+    return stored(pipelines.emplace(key, std::move(p)).first->second);
   }
   if (!variant.background) pipeline_groups::note_created();
   // the setup's model sweep, record only (WWHD_DSWEEP_RECORD_ONLY=1): the recipe is recorded as when the pipeline is
@@ -2759,7 +2794,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
       }
       ++g_backgroundAdmitted;
       p.pendingCompile = std::move(pending);
-      return remember(pipelines.emplace(key, std::move(p)).first->second);
+      return stored(pipelines.emplace(key, std::move(p)).first->second);
     }
     pending->ticket = begin_pipeline_async(*pending->recipe->state, R.frame,
         PipelineKeyHash{}(key), "guest_pipeline", prepare);
@@ -2800,7 +2835,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
       if (skip_pending_draws()) p.watch = pending;  // (before the move; only while draws may be left out)
       p.pendingCompile = std::move(pending);
     }
-    return remember(pipelines.emplace(key, std::move(p)).first->second);
+    return stored(pipelines.emplace(key, std::move(p)).first->second);
   } else {
     ++g_pipelineSyncCompiles;
     result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, pipelineState.get(), nullptr, &p.pipeline);
@@ -2818,7 +2853,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   if (recoverable_pipeline_failure(result)) {
     p.pipeline = VK_NULL_HANDLE;
     capture_pipeline_failure(result,vs,ps,recipeSpirv[0],recipeSpirv[1]);
-    return remember(pipelines.emplace(key,p).first->second);
+    return stored(pipelines.emplace(key,p).first->second);
   }
   vk_check(result, "graphics pipeline");
   if (recordRecipe) {
@@ -2832,7 +2867,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   }
   R.pipelineCacheDirty = true;
   R.pipelineCacheChangedFrame = R.frame;
-  return remember(pipelines.emplace(key, p).first->second);
+  return stored(pipelines.emplace(key, p).first->second);
 }
 struct SamplerMemo {
   VkDevice device = VK_NULL_HANDLE;
@@ -10431,7 +10466,7 @@ static void motion_packet(const uint32_t* r, const StereoShaders& rec, int eye, 
       backgroundDepth = std::atomic_ref<float>(depth->layerOwner->clearedDepth).load(std::memory_order_relaxed);
     if (!motion::background_depth_ok(backgroundDepth)) return;
   }
-  const auto twin = rec.pipeline->motionTwin;
+  const auto twin = motion_twin_of(*rec.pipeline);
   if (!twin || twin->state.load(std::memory_order_acquire) != vk::motion::Pipeline::Ready) return;
   const StageReplay& vsRec = rec.stages[0];
   if (!vsRec.valid || !vsRec.writeCount || rec.vertexBindCount > 16) return;
@@ -12510,7 +12545,7 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
       MotionShare share;  // (eye 0's uploads, reused by eye 1's packet)
 #ifdef WWHD_MOBILE_GPU_PATHS
       // (mobile GPUs) a multiview draw against both eyes' layers of one depth: one packet for both eyes (motion_both)
-      const auto twin = shadersOut->pipeline ? shadersOut->pipeline->motionTwin : nullptr;
+      const auto twin = shadersOut->pipeline ? motion_twin_of(*shadersOut->pipeline) : nullptr;
       if (mv.on && mv.depthTwin && mv.depthTwin->layerOwner == depth && twin && motion_both_eyes_on()) {
         MotionBuilt built[2];
         motion_packet(r, *shadersOut, 0, depth, depthSlice, instances, baseVertex, &share, &built[0]);
