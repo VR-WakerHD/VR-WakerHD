@@ -1,5 +1,6 @@
 # VR mode (runtime/src/vr/, docs/VR_ARCHITECTURE.md). The camera, Link's execute and the pad use hooks that
 # exist for other reasons (camera_draw 024FFC40 in hooks.txt, daPy_Execute 0240EBB0 in hooks_mods.txt).
+0240EE28  # daPy_Delete: VR forgets Link before the game frees him (a stage change), so no pad read follows his old memory
 023DBBE4  # daPy_Draw: VR first person (Link's head hidden, the sword drawn at the tracked hand)
 024F8018  # dCam_getControledAngleY: VR movement is relative to the head's heading
 02403150  # daPy_lk_c::jointCB1: VR arms posed towards the controllers after Link's model calc

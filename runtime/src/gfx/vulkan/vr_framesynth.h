@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "backend.h"
+#include "motion_static.h"
 
 namespace gfxvk::vr_framesynth {
 
@@ -27,6 +28,9 @@ bool last_depth(int eye, Surface*& depth, uint32_t& slice, float& projA, float& 
 // (frame generation) the tangents of the field of view the eye's picture was drawn with, from the game's projection (left,
 // right negative/positive, up positive, down negative); false: not known this frame
 bool last_tangents(int eye, float& left, float& right, float& up, float& down);
+// the camera's move from the last recorded frame to this one (the current view's space to the previous one's), where record
+// will give the pixels without a motion of their own that move; false: it will not (motion_pass.cpp then draws everything)
+bool camera_move(motion::Move& out);
 // the session's swapchain images acquired by record, released (vr_vulkan.cpp frame_end, before xrEndFrame)
 void release_images();
 // the swapchain images' views, before the session's images go

@@ -169,6 +169,14 @@ Resolution: Super Resolution is the compositor's, about 0.7 ms of the GPU at eve
 "too little to measure". Quest Super Resolution stays a choice; without the shader pass Auto still takes it. The
 picture is drawn at the swapchain's size (the native-picture copy is only for Super Resolution).
 
+### Textures for the enlarged picture (`vr.sharpTextures`, on by default on a Quest 3 or 3S, 2026-12-24)
+
+The GPU picks a texture's level for the pixels drawn, then the picture is enlarged: at 70 % the textures are half a level
+too soft, at 50 % a whole one. With this on (a Quest 3 or 3S only) the game's textures get that much LOD bias
+(`vr_picture_detail.h`), in the sampler made once: no work per draw. Not on alpha-tested draws (Dragon Roost's fire stream,
+docs/VR_SCREEN_EFFECTS.md) or hand-drawn mips. Read at the start. Can shimmer more. GPU cost not
+measured: 0.3 to 0.5 ms a picture estimated, 1.3 at most at 70 % and 2 at 50 %. Not tried in a headset.
+
 ### Edge smoothing (FXAA) in the CAS pass (2026-11-12, `vr.casFxaa`)
 
 The Quest draws without anti-aliasing (no multisampling; the game's FXAA option only works on the desktop picture,

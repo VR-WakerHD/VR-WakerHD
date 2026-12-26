@@ -12,6 +12,7 @@ bool last_depth(int, Surface*&, uint32_t&, float&, float&, bool&) { return false
 bool last_tangents(int, float&, float&, float&, float&) { return false; }
 void note_camera(int, const uint32_t*, const unsigned char*, size_t) {}
 void record(VkCommandBuffer) {}
+bool camera_move(motion::Move&) { return false; }
 void release_images() {}
 void forget_views() {}
 const char* status() { return "off"; }
@@ -25,13 +26,17 @@ bool held() { return false; }
 #include "pass.h"
 #include "pipeline_trace.h"
 #include "shaders.h"
+#include "stereo.h"
 #include "runtime.h"
 #include "gfx/stereo_projection.h"
 #include "vr/vr.h"
 #include "vr/vr_framesynth.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -56,15 +61,28 @@ layout(location=0) in vec2 uv;
 void main() { gl_FragDepth=textureLod(src,uv,0.0).r; }
 )glsl";
 // the motion pass's (previous - current) * 0.5 in the game's clip space to current - previous in Vulkan NDC
-// (vr::framesynth::motion_scale); z (the depth's change) is not known: 0
+// (vr::framesynth::motion_scale); z (the depth's change) is not known: 0. A pixel at exactly zero has no motion of its own
+// (nothing the motion pass draws covered it, or a draw without a previous frame): the camera's, from the scene depth
+// (vr::framesynth::camera_fill, the same sum as camera_fill_motion). With a still camera that is zero too
 const char* kMotionFragment = R"glsl(#version 450
 layout(set=0,binding=0) uniform sampler2D src;
-layout(push_constant) uniform Params { vec2 scale; } pc;
+layout(set=0,binding=1) uniform sampler2D scene;
+layout(push_constant) uniform Params { vec4 row[3]; vec4 tangents; vec2 scale; float invNear; float invSpan; } pc;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 result;
 void main() {
  vec2 m=textureLod(src,uv,0.0).rg*pc.scale;
- result=vec4(any(isnan(m))||any(isinf(m))?vec2(0.0):m,0.0,0.0);
+ if(any(isnan(m))||any(isinf(m))) m=vec2(0.0);
+ if(m==vec2(0.0)&&pc.invNear>0.0) {
+  vec2 t=mix(pc.tangents.xz,pc.tangents.yw,uv);
+  vec4 q=vec4(t,-1.0,pc.invNear+textureLod(scene,uv,0.0).r*pc.invSpan);
+  vec3 p=vec3(dot(pc.row[0],q),dot(pc.row[1],q),dot(pc.row[2],q));
+  if(-p.z>1e-4) {
+   vec2 b=p.xy/-p.z;
+   m=vec2(t.x-b.x,b.y-t.y)*2.0/vec2(pc.tangents.y-pc.tangents.x,pc.tangents.z-pc.tangents.w);
+  }
+ }
+ result=vec4(m,0.0,0.0);
 }
 )glsl";
 
@@ -122,12 +140,15 @@ VkShaderModule module(const char* source, bool vertex) {
 
 bool ensure_layout() {
     if (g_layout) return true;
-    VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // 0: the pass's source; 1: the scene depth (the motion pass only: camera_fill)
+    const VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 1;
-    dl.pBindings = &b;
+    dl.bindingCount = 2;
+    dl.pBindings = b;
     if (vkCreateDescriptorSetLayout(R.device, &dl, nullptr, &g_setLayout) != VK_SUCCESS) return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(vr::framesynth::CameraFill)};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1;
     pl.pSetLayouts = &g_setLayout;
@@ -253,12 +274,13 @@ VkImageView source_view(int eye, int role, Surface* s, uint32_t slice) {
     return d.view;
 }
 
-// one full-screen pass of `kind` sampling `source` into the acquired swapchain image `target`
-bool draw_pass(VkCommandBuffer cmd, int kind, VkImageView source, VkImage target, VkFormat format, uint32_t width,
-               uint32_t height, const float* push) {
+// one full-screen pass of `kind` sampling `source` into the acquired swapchain image `target`; the motion pass (kind 1)
+// also samples the scene depth and takes `fill`
+bool draw_pass(VkCommandBuffer cmd, int kind, VkImageView source, VkImageView scene, VkImage target, VkFormat format,
+               uint32_t width, uint32_t height, const vr::framesynth::CameraFill& fill) {
     VkPipeline p = pipeline(kind, format);
     VkImageView view = p ? target_view(target, format, kind == 0) : VK_NULL_HANDLE;
-    if (!view || !source) return false;
+    if (!view || !source || !scene) return false;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = R.descriptorPool;
@@ -267,12 +289,16 @@ bool draw_pass(VkCommandBuffer cmd, int kind, VkImageView source, VkImage target
     if (vkAllocateDescriptorSets(R.device, &ai, &set) != VK_SUCCESS) return false;
     VkDescriptorImageInfo info{g_sampler, source, kind ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    vkUpdateDescriptorSets(R.device, 1, &write, 0, nullptr);
+    const VkDescriptorImageInfo depthInfo{g_sampler, scene, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (uint32_t i = 0; i < 2; ++i) {
+        write[i].dstSet = set;
+        write[i].dstBinding = i;
+        write[i].descriptorCount = 1;
+        write[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write[i].pImageInfo = i ? &depthInfo : &info;
+    }
+    vkUpdateDescriptorSets(R.device, 2, write, 0, nullptr);
     // acquired images are in COLOR_ATTACHMENT_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL (OpenXR) and must be again at
     // release: only this pass's writes need ordering
     const VkImageLayout layout = kind ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -318,13 +344,40 @@ bool draw_pass(VkCommandBuffer cmd, int kind, VkImageView source, VkImage target
     record::vkCmdSetScissor(cmd, 0, 1, &scissor);
     record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     record::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
-    float params[4] = {push ? push[0] : 0, push ? push[1] : 0, 0, 0};
-    record::vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, params);
+    record::vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fill, &fill);
     record::vkCmdDraw(cmd, 3, 1, 0, 0);
     end_pass(cmd);
     pass_state().rendering = false;
     pass_state().tracked = false;
     return true;
+}
+
+// (vr::framesynth::camera_fill) the last recorded frame's camera; render thread
+struct LastCamera { bool valid = false; uint64_t frame = 0; vr::Pose pose; } g_lastCamera;
+bool camera_fill_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("WWHD_VR_SYNTH_CAMERA_FILL");
+        const bool v = !(e && *e == '0');
+        LOG("[vr frame synthesis] what has no motion of its own (the sky, the sea, batched draws) follows the camera: %s",
+            v ? "on (WWHD_VR_SYNTH_CAMERA_FILL=0: held to the head, as before)" : "off (WWHD_VR_SYNTH_CAMERA_FILL=0)");
+        return v;
+    }();
+    return on;
+}
+// (log only) every 10 s: the frames whose missing motion was filled, and how far the camera turned in one
+void note_fill(bool filled, float turned) {
+    static uint64_t frames = 0, without = 0;
+    static double sum = 0, most = 0;
+    static auto since = std::chrono::steady_clock::now();
+    ++frames;
+    without += !filled;
+    const double degrees = double(turned) * 57.29578;
+    sum += degrees, most = std::max(most, degrees);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds(10)) return;
+    LOG("[vr frame synthesis] camera motion filled in (10 s): %llu of %llu frames; the camera turned %.2f degrees a frame on "
+        "average, %.2f at most", (unsigned long long)(frames - without), (unsigned long long)frames, sum / double(frames), most);
+    frames = without = 0, sum = most = 0, since = now;
 }
 
 bool sampleable_depth(const Surface* s) {
@@ -385,6 +438,25 @@ void note_camera(int eye, const uint32_t* regs, const unsigned char* block, size
     if (pass.depth && n.planes) g_notedThisFrame[eye].store(true, std::memory_order_relaxed);
 }
 
+bool frame_camera(vr::xr::Views& cur) {
+    float pieceW = 0, pieceH = 0;
+    return vr::views(vr::render_views(), cur) && cur.valid && cur.hasGame && !vr::eyepiece(pieceW, pieceH);
+}
+bool camera_move(motion::Move& out) {
+    if (!active() || !camera_fill_on() || held() || !vr::session().has_synthesis_swapchains()) return false;
+    vr::xr::Views cur;
+    if (!frame_camera(cur) || !g_lastCamera.valid || g_lastCamera.frame + 1 != R.frame) return false;
+    // (the same sum as the fill's, without the eye's place: a unit's planes and field of view stand in)
+    vr::framesynth::CameraFill f;
+    if (!vr::framesynth::camera_fill(cur.game, g_lastCamera.pose, 0, cur.eye[0].fov, 1, 2, f)) return false;
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) out.r[row * 3 + col] = f.row[row][col];
+        out.t[row] = f.row[row][3];
+    }
+    out.farOff = 0;
+    return true;
+}
+
 void record(VkCommandBuffer cmd) {
     Noted noted[2];
     {
@@ -429,7 +501,12 @@ void record(VkCommandBuffer cmd) {
         frame.farZ = np.farZ / scale;  // (infinity stays infinite)
     }
     end_encoder();
-    int written = 0, motions = 0;
+    // this frame's camera and the last recorded frame's (the motion pass's previous frame). Not through the telescope: the
+    // scene is drawn with its own field of view then, not the eyes'
+    vr::xr::Views cur;
+    const bool haveCamera = frame_camera(cur);
+    const bool cameras = camera_fill_on() && haveCamera && g_lastCamera.valid && g_lastCamera.frame + 1 == R.frame;
+    int written = 0, motions = 0, fills = 0;
     for (int eye = 0; eye < 2; ++eye) {
         // the eye's scene depth: the motion pass's (its motion was tested against it), else the depth target most of
         // its camera draws drew into; a multiview eye 1 has no draws of its own: eye 0's target's layer twin
@@ -460,8 +537,8 @@ void record(VkCommandBuffer cmd) {
         g_acquired[eye][0] = true;
         transition_image(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_ACCESS_SHADER_READ_BIT);
-        frame.depth[eye] = draw_pass(cmd, 0, source_view(eye, 0, depth, slice), depthImage, VkFormat(ds.format), ds.width,
-                                     ds.height, nullptr);
+        const VkImageView scene = source_view(eye, 0, depth, slice);
+        frame.depth[eye] = draw_pass(cmd, 0, scene, scene, depthImage, VkFormat(ds.format), ds.width, ds.height, {});
         written += frame.depth[eye];
         // motion into the runtime's motion vector image (frame synthesis only, where the motion pass made it)
         if (motion && frame.depth[eye]) {
@@ -470,16 +547,22 @@ void record(VkCommandBuffer cmd) {
             VkImage motionImage = xs.acquire(motionIndex);
             if (motionImage) {
                 g_acquired[eye][1] = true;
-                float push[2];
-                vr::framesynth::motion_scale(mr.flipsY, push[0], push[1]);
+                // (the camera's motion where the motion pass has none; none across a cut, or without both frames' cameras)
+                vr::framesynth::CameraFill fill;
+                if (cameras && !mr.reset)
+                    fills += vr::framesynth::camera_fill(cur.game, g_lastCamera.pose, stereo::frame.eyeOffset[eye],
+                                                         cur.eye[eye].fov, np.nearZ, np.farZ, fill);
+                vr::framesynth::motion_scale(mr.flipsY, fill.scale[0], fill.scale[1]);
                 transition_image(mr.motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                  VK_ACCESS_SHADER_READ_BIT);
-                frame.motion[eye] = draw_pass(cmd, 1, source_view(eye, 1, mr.motion, 0), motionImage, VkFormat(ms.format),
-                                              ms.width, ms.height, push);
+                frame.motion[eye] = draw_pass(cmd, 1, source_view(eye, 1, mr.motion, 0), scene, motionImage,
+                                              VkFormat(ms.format), ms.width, ms.height, fill);
                 motions += frame.motion[eye];
             }
         }
     }
+    if (synthesis && motions) note_fill(fills == motions, cameras ? vr::angle_between(cur.game.orientation, g_lastCamera.pose.orientation) : 0.0f);
+    g_lastCamera = {haveCamera, R.frame, cur.game};
     xs.set_synthesis_frame(frame);
     g_carrying.store(synthesis && motions == 2, std::memory_order_relaxed);
     // the status (logged when it changes)

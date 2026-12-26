@@ -220,6 +220,29 @@ If the GLSL is not the expected code the early return is left out and stderr say
 off. Applies at once. **Not yet seen in a headset:** the soft shading under Link and in corners gone, the sun's shadows
 kept, nothing black.
 
+## Switched-off effects' passes (2026-12-19)
+
+A Quest 3 player's log (431c87cd, eye pictures 1260x1320): with the shadow map, the bloom and AO off, the sun shadow mask
+and its blur (945x990 and 237x248) still took 5.0-5.6 ms of the GPU a frame, and the bloom extract (630x660, one draw)
+3.4-3.9 ms, in every scene. `gfx/effect_early_out.h`, applied in `shaders.cpp`, uniforms set in `draw.cpp`:
+
+- **Bloom off:** the extract's last step multiplies all it writes by the intensity, which is 0 then, so its shader returns
+  black at once. It is now known by its code, not only by the address the game loaded it at.
+- **Shadow map off:** the mask writes `(1, shadow, B, 1)`. B is a term of the surface's angle to the sun that 32 of the 98
+  lit materials in a local shader cache add to their light also where no shadow falls, so the pass cannot be a plain
+  clear. The shader returns `(1, 1, B, 1)` once B is known, before the cascades' matrices and shadow map reads.
+- The same picture by the shaders' own arithmetic. On code other than expected the return is left out and stderr says so.
+- **Smaller buffers (standalone headsets):** with the shadow map and AO both off, the light buffer's full-size level and its
+  blur run at half size (`TargetSize::HalfShade`, `draw.cpp target_claim`). None of the 98 materials reads B from that
+  level; they read the second one, made from a quarter-size copy. The same passes took 0.93 ms at 473x495 in a Quest 3S
+  log. `WWHD_VK_HALF_SHADE=0`: full size. With the bloom off its chain, all black, is a sixteenth of its pixels.
+
+Checked offscreen on a PC GPU (RTX 5080) with the game's own programs: each rewritten shader against the original, 200
+random pictures each with and without the NaN guard, 749 million bytes, 0 differ. The half-size light buffer is not
+identical: what the materials read of B, through the whole chain, is 0.14 of 255 off on average, over 2 at 0.42 % of the
+pixels, 11 at worst (100 made-up scenes); shadow and occlusion the same bytes. **Not yet run in a
+headset:** the time saved, and the picture. Log: `[vr] shadow map off: the sun shadow mask returns before ...`.
+
 ## Shadow maps on the Quest 3 (2026-11-06)
 
 Asked for: "For quest 3 standalone lets Lower-resolution shadows". On a Quest the shadow maps are 0.5 of the console's

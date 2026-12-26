@@ -3456,6 +3456,11 @@ int main(int argc, char** argv) {
     (void)old_settings;
     const std::string oldBuild = settings_build();
     while (!quit) {
+        // (2026-12-20, GitHub issue #5, a Steam Frame player's log: this launcher at 40-68 % of a core for the whole
+        // session beside the game, its window drawn every frame behind the game's) while a game it started runs, it
+        // sleeps until an event comes or 250 ms pass (the game's end shown within a quarter second); the event is left
+        // in the queue for the loop below. Its window and the headset panel (off while a game runs) unchanged
+        if (game_running()) SDL_WaitEventTimeout(nullptr, 250);
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);

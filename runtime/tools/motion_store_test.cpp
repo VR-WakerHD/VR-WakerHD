@@ -93,6 +93,24 @@ int main() {
         for (uint32_t i = 0; i < 3; ++i) small.key(i, key(20 + i));
         CHECK(small.previous(0, 0) != nullptr && small.previous(1, 0) == nullptr && small.previous(2, 0) == nullptr);
     }
+    // paused (frame synthesis held) and used again: nothing from before the pause is a draw's previous frame
+    {
+        Store st;
+        const uint8_t bytes[4] = {};
+        st.begin_frame(4);
+        st.key(0, key(30));
+        st.slot(0, 0)->add(Part::VertexSupport, 0, bytes, 4);
+        st.end_frame();
+        st.forget();
+        st.begin_frame(4);
+        st.key(0, key(30));
+        CHECK(st.previous(0, 0) == nullptr && st.bytes() == 0);
+        st.slot(0, 0)->add(Part::VertexSupport, 0, bytes, 4);
+        st.end_frame();
+        st.begin_frame(4);
+        st.key(0, key(30));
+        CHECK(st.previous(0, 0) != nullptr);  // (found again from the second frame on)
+    }
     if (failures) {
         std::fprintf(stderr, "motion_store_test: %d failure(s)\n", failures);
         return 1;

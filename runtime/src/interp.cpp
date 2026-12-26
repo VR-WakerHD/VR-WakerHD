@@ -1661,6 +1661,7 @@ void actors_put_back() {
 // the camera turns. It is drawn a second time with the pass's own camera, as on a pass without logic
 // (g_hold for the call: its random numbers, light state, animations, per-draw state and culling
 // result do not reach the game's logic; see the hold-pass hooks). debug: WWHD_INTERP_EDGE_DRAW=0
+bool cull_too_small(uint32_t actor);  // hooks_cull.cpp
 namespace interp {
 void edge_draw(const Cpu& call, Cpu* c, uint32_t actor) {
     static const bool off = getenv("WWHD_INTERP_EDGE_DRAW") && !atoi(getenv("WWHD_INTERP_EDGE_DRAW"));
@@ -1672,7 +1673,7 @@ void edge_draw(const Cpu& call, Cpu* c, uint32_t actor) {
     {
         BlendedClipper blended;
         f_025D6CE8_orig(c);  // (the check with the pass's own camera)
-        culled = c->r[3] != 0;
+        culled = c->r[3] != 0 || ::cull_too_small(actor);
     }
     if (!culled) {
         static int trace = getenv("WWHD_INTERP_CULL_TRACE") ? atoi(getenv("WWHD_INTERP_CULL_TRACE")) : 0;

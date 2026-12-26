@@ -1379,10 +1379,17 @@ static void report_gpu_pass_timestamps(double frames) {
     for(uint32_t i=0;i<m.colors.size();++i) if(m.colors[i]!=VK_FORMAT_UNDEFINED)
       used+=size_t(std::snprintf(formats+used,sizeof(formats)-used,"%s%u:%u",used?",":"",i,uint32_t(m.colors[i])));
     LOG("[vulkan GPU scope %u] %s %ux%ux%u; colors [%s] depth %u; mips %u layers %u aspects 0x%x depth-only %u; %.3f ms/frame %.3f mean %.3f max ms; %.2f scopes/frame %.2f draws/frame",
-        rank+1,m.kind==2?"headset eyes (upscaling)":m.kind==3?"headset hands layer":m.kind?"feedback":"render",m.extent.width,m.extent.height,m.extent.depth,
+        rank+1,m.kind==2?"headset eyes (upscaling)":m.kind==3?"headset hands layer":m.kind==4?"motion pass (frame synthesis, DLSS)":m.kind==5?"near-object head correction":m.kind?"feedback":"render",m.extent.width,m.extent.height,m.extent.depth,
         formats,uint32_t(m.depth),m.mips,m.layers,m.aspects,m.depthOnly,
         b.intervalNs/1e6/frames,b.intervalNs/1e6/double(b.count),b.maxNs/1e6,
         b.count/frames,b.draws/frames);
+  }
+  if(gpuScopeBucketCount>12) {  // (the kinds not listed above, so that the sum accounts for them)
+    double ns=0;uint64_t count=0;
+    for(uint32_t rank=12;rank<gpuScopeBucketCount;++rank) {
+      ns+=gpuScopeBuckets[order[rank]].intervalNs;count+=gpuScopeBuckets[order[rank]].count;
+    }
+    LOG("[vulkan GPU scope others] %u more kinds: %.3f ms/frame, %.2f scopes/frame",gpuScopeBucketCount-12,ns/1e6/frames,count/frames);
   }
   gpuScopeBuckets={};gpuScopeBucketCount=0;gpuScopeTotals={};
 }

@@ -311,7 +311,14 @@ void stereo_target_halves(const Surface* s, bool& halfWidth, bool& halfHeight) {
 static float target_scale(const Surface* s) {
     // the bloom chain: at the console's size its blur and the final bilinear upscale blend the glow
     // smoothly; at the internal resolution the lumps of the blur's sparse taps showed as blocks (#307)
-    if (s->sizeClaim.size == gfx::TargetSize::Console) return 1.0f;
+    if (s->sizeClaim.size == gfx::TargetSize::Console) {
+#ifdef WWHD_MOBILE_GPU_PATHS
+        // (2026-12-19) the bloom off in the headset: the chain is black from its extract on (gfx/effect_early_out.h), so a
+        // sixteenth of its pixels show the same
+        if (render::bloom_off()) return 0.25f;
+#endif
+        return 1.0f;
+    }
     uint32_t width,height;
     if(!s->fmt.compressed&&s->mips==1&&mods::cemu::texture_extent(s->width,s->height,s->format,s->slices,s->tileMode,width,height))return 1.0f;
     if (s->fmt.compressed || s->mips > 1) return 1.0f;
@@ -348,7 +355,7 @@ static float target_scale(const Surface* s) {
     // dynamic resolution: single-layer targets (the screen's buffers and the GamePad's); the shadow
     // cascades (arrays) keep the internal resolution
     if (s->slices > 1) return res_scale() * light;
-    return res_scale() * g_dyn_frame * light;
+    return res_scale() * g_dyn_frame * light * (s->sizeClaim.size == gfx::TargetSize::HalfShade ? 0.5f : 1.0f);
 }
 // the dynamic resolution factor in target_scale's result (1 where it does not apply)
 static float target_dyn(const Surface* s) {

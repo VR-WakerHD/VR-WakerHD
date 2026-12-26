@@ -15,6 +15,7 @@
 #include "runtime.h"
 #include "stereo.h"
 #include "vr/vr_framesynth.h"
+#include "vr_framesynth.h"
 #include "stereo_switches.h"
 
 #include <atomic>
@@ -486,6 +487,30 @@ void set_needed(bool needed) {
     LOG("[motion] pass %s (SGSR2, frame synthesis or DLSS %s)", needed ? "resumed" : "paused", needed ? "uses it again" : "does not use it now");
 }
 bool active() { return on() && g_needed.load(std::memory_order_relaxed); }
+std::atomic<bool> g_onlyMoving{false};
+void set_only_moving(bool v) { g_onlyMoving.store(v, std::memory_order_relaxed); }
+bool only_moving() {
+    static const bool allowed = [] {
+        const char* e = std::getenv("WWHD_VK_MOTION_ONLY_MOVING");
+        const bool v = !(e && e[0] == '0');
+        LOG("[motion] what stood still in the world left out of the pass for the runtime's frame synthesis: %s",
+            v ? "on (WWHD_VK_MOTION_ONLY_MOVING=0: drawn too, as before)" : "off (WWHD_VK_MOTION_ONLY_MOVING=0)");
+        return v;
+    }();
+    return allowed && g_onlyMoving.load(std::memory_order_relaxed);
+}
+// (this frame's record, render thread) the camera's move where the still draws are left out; what was left out and why the
+// rest was not
+bool g_leaveStill = false;
+::motion::Move g_camera;
+uint64_t g_leftOut = 0, g_leftNew = 0, g_ownMove = 0, g_unknown = 0;
+bool leave_out(const Packet& p) {
+    if (!g_leaveStill || p.background) return false;
+    if (!p.previous) return ++g_leftNew, true;  // (it would write zero: the camera's motion in the export either way)
+    if (!p.viewMove) return ++g_unknown, false;
+    if (!::motion::is_camera(p.move, g_camera)) return ++g_ownMove, false;
+    return ++g_leftOut, true;
+}
 bool background_on() {
     static const bool on = [] {
         const char* e = std::getenv("WWHD_VK_MOTION_BACKGROUND");
@@ -497,6 +522,13 @@ bool background_on() {
 void add(const Packet& p) {
     std::lock_guard lock(g_mutex);
     g_packets.push_back(p);
+}
+
+// the scene's depth is only tested here (equal, no depth or stencil writes: pipeline_state.h make_motion_only), so it is
+// not stored again: a tiled GPU wrote the whole full-size depth back to memory each frame. STORE_OP_NONE keeps what the
+// image holds; Vulkan 1.3's core only (with the KHR dynamic rendering path, stored as before)
+static VkAttachmentStoreOp depth_store() {
+    return !R.renderPasses && !R.dynamicRenderingKHR ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
 }
 
 #ifdef WWHD_MOBILE_GPU_PATHS
@@ -532,6 +564,10 @@ bool record_both_eyes(const std::vector<Packet>& packets, bool& reset, Later lat
     // is the scene's: the order does not matter, as in the eyes' own passes). The background: each eye's in draw order
     std::vector<const Packet*> both2, own[2], order[2];
     uint64_t otherDepth = 0;
+    // (the draws left out count too: a new scene and the viewports' sign are judged by all of an eye's draws)
+    uint32_t drawn[2] = {}, unmatched[2] = {}, flipped[2] = {};
+    std::vector<uint8_t> still(packets.size());
+    for (size_t i = 0; i < packets.size(); ++i) still[i] = leave_out(packets[i]);
     for (int eye = 0; eye < 2; ++eye) {
         std::vector<const Packet*>& background = order[eye];
         for (const Packet& p : packets) {
@@ -540,6 +576,12 @@ bool record_both_eyes(const std::vector<Packet>& packets, bool& reset, Later lat
                                          : p.depth == depth[eye] && p.depthSlice == slice[eye];
             if (!mine) {
                 ++otherDepth;
+                continue;
+            }
+            if (still[size_t(&p - packets.data())]) {
+                ++drawn[eye];
+                unmatched[eye] += p.why == 1;
+                flipped[eye] += p.viewport.height < 0;
                 continue;
             }
             if (p.background) background.push_back(&p);
@@ -572,7 +614,7 @@ bool record_both_eyes(const std::vector<Packet>& packets, bool& reset, Later lat
         ++at[0];
         ++at[1];
     }
-    if (runs.empty()) return false;
+    if (runs.empty() && !g_leaveStill) return false;
     g_otherDepth += otherDepth;
     Surface* t[2] = {g_targets[0].get(), g_targets[1].get()};
     for (int eye = 0; eye < 2; ++eye) {
@@ -605,7 +647,7 @@ bool record_both_eyes(const std::vector<Packet>& packets, bool& reset, Later lat
         da.imageView = kind == 2 ? multiview_view(depth[0]) : layer_view(d, slice[kind]);
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.storeOp = depth_store();
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea.extent = {t[0]->extent.width, t[0]->extent.height};
         ri.layerCount = 1;
@@ -622,11 +664,10 @@ bool record_both_eyes(const std::vector<Packet>& packets, bool& reset, Later lat
         ++g_passes;
     };
     // (the first pass clears both layers: a multiview one, empty when the frame starts with one eye's draws)
-    if (runs.front().kind != 2) {
+    if (runs.empty() || runs.front().kind != 2) {
         begin(2);
         record::vkCmdEndRendering(cmd);
     }
-    uint32_t drawn[2] = {}, unmatched[2] = {}, flipped[2] = {};
     for (const Run& run : runs) {
         begin(run.kind);
         for (const Packet* p : run.draws) {
@@ -689,12 +730,21 @@ void record() {
         return e ? std::strtoull(e, nullptr, 10) : 0ull;
     }();
     if (!packets.empty()) end_encoder();
+    // (WWHD_VK_GPU_PASS_TIMESTAMPS) its GPU time, a scope of its own: in no scope before 2026-12-19
+    GpuScopeToken time;
+    if (!packets.empty())
+        for (const Packet& p : packets)
+            if (p.depth) {
+                time = gpu_begin_step_scope(4, {p.depth->extent.width, p.depth->extent.height});
+                break;
+            }
     // each eye's DLSS after both eyes' motion passes: the record worker is then drained once, not once an eye
     Later later[2];
     int later_n = 0;
     // a cut this frame (its swap's): both eyes' histories start again; a new scene, found below, does the same
     bool reset = g_cut.exchange(false, std::memory_order_relaxed);
     g_cuts += reset;
+    g_leaveStill = !reset && only_moving() && vr_framesynth::camera_move(g_camera);
     bool recorded = false;
 #ifdef WWHD_MOBILE_GPU_PATHS
     recorded = record_both_eyes(packets, reset, later, later_n, dumpFrame);
@@ -728,7 +778,7 @@ void record() {
         da.imageView = layer_view(depth, slice);
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.storeOp = depth_store();
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea.extent = {t->extent.width, t->extent.height};
         ri.layerCount = 1;
@@ -771,6 +821,12 @@ void record() {
                 ++g_otherDepth;
                 continue;
             }
+            if (leave_out(p)) {
+                ++eyeDrawn;
+                eyeUnmatched += p.why == 1;
+                eyeFlipped += p.viewport.height < 0;
+                continue;
+            }
             if (p.background) background.push_back(&p);
             else draw(p);
         }
@@ -791,6 +847,7 @@ void record() {
         if (dlss_eval() && ngx_vk::can_evaluate())
             later[later_n++] = {eye, depth, slice, t, motion::viewport_flips_y(eyeDrawn, eyeFlipped)};
     }
+    gpu_end_feedback_scope(time);
     g_results[0].reset = g_results[1].reset = reset;  // (a cut or a new scene found above: both eyes)
     if (later_n) {
         const auto d0 = std::chrono::steady_clock::now();
@@ -821,6 +878,10 @@ std::string stats_line() {
     const double f = g_frames ? double(g_frames) : 1.0;
     LOG("[motion] still draws left out a frame (both eyes): %.0f; background draws %.1f a frame (both eyes)",
         g_still.exchange(0) / f, g_background / f);
+    if (g_leftOut || g_leftNew || g_ownMove || g_unknown)
+        LOG("[motion] only what moves, draws a frame: %.0f still ones left out, %.0f new ones left out; drawn: %.0f that moved "
+            "by themselves, %.0f whose data changed in another way", g_leftOut / f, g_leftNew / f, g_ownMove / f, g_unknown / f);
+    g_leftOut = g_leftNew = g_ownMove = g_unknown = 0;
     if (g_cuts || g_sceneCuts)
         LOG("[motion] histories started again: %llu view cuts, %llu new scenes", (unsigned long long)g_cuts,
             (unsigned long long)g_sceneCuts);

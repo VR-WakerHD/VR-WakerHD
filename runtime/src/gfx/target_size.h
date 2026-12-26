@@ -6,7 +6,9 @@
 namespace gfx {
 // Console: the bloom chain's levels (issue #307). Light: the half-size point-light buffer and its depth
 // copy, twice the internal resolution with Full-size torchlight (render::full_light, gfx/area_sample.h)
-enum class TargetSize : uint8_t { Internal, Console, Light };
+// HalfShade (VR fork): the light buffer's full-size level (ambient occlusion, the sun's shadow mask) and its blur's scratch
+// at half the internal resolution, on a standalone headset with both effects off (draw.cpp target_claim)
+enum class TargetSize : uint8_t { Internal, Console, Light, HalfShade };
 
 // A draw's request for its target's size: `claim` the size its pass needs, or `renews` a claim of
 // that size that is already there (a helper pass of the claiming one, which never claims by itself)

@@ -1340,6 +1340,10 @@ between them and each piece taking the indices right after the last one's.
   draws into the colour buffer the game copies to the GamePad (scan target 4) are left out (about 150 a frame); its
   clears and copies still run, and the panel shows the next picture when it opens. Not when the TV's picture comes
   from the same buffer. `WWHD_VK_SKIP_UNSEEN_GAMEPAD=0` draws them.
+  **It left out nothing until 2026-12-19:** the game draws the TV's and the GamePad's pictures at one address, one after the
+  other (1280x720, then 854x480; copied in one routine, cking.rpx 027B975C), and the "same buffer" rule compared only the
+  address. A Quest 3 log still had 138 draws a frame and never the counter line. Now the size tells them apart. Log: `[gx2]
+  the pictures copied to the screens: ...` once, then `[gx2] GamePad draws unseen: N a frame left out` every 600 frames.
 - **First play test** (Linux, SteamVR, Auto at 45 fps, the same area): 448 runs a frame drawn as one draw each in
   place of 1,792 draws (4 of each run's 6 pieces: the other 2 do not join yet); the main scene's draws overlapping the
   sun atlas from about 1,500 to about 830; the render thread's time in ops from 15 to 17.4 ms to 11.2 to 12.6 ms a
@@ -1632,6 +1636,17 @@ Picto Box. Events, cutscenes, menus, those views and the frames the game switche
 culling. The cut is always the share of the far plane the game passes in that call (`aspect.cpp stereo_clipper`), never
 in front of its near plane, so it scales with the game's own distance changes (20000 <-> 400000 units in the telescope).
 The telescope's first and last frames had gone black with a fixed 70 % cut (a Quest 3 player's video, 2026-11-12).
+
+### Too small to see (2026-12-19)
+
+On a Quest 3 or 3S (draw distance below 100 %) and a Steam Frame (at any draw distance), in normal play, an actor in view whose own cull box is seen under 0.004 (radius
+over distance, about 2 pixels at 1260 over 102 degrees) is culled too (`hooks_cull.cpp cull_too_small`). At the Quest's
+14,000 unit limit that is a radius of 56 units, so few actors: the log counts them (`[vr] too small to see (10 s)`).
+Grass, flowers and trees have checks of their own and are not changed. `WWHD_VR_CULL_SMALL=0`: none.
+No other device has it.
+
+(The "simpler models" AstroQuest gained from, above, are another game's: no such models were found in this game by name,
+only the far islands' `lodbg`.)
 
 ### Expensive effects
 

@@ -18,6 +18,7 @@
 #endif
 
 extern "C" {
+void f_0240EE28_orig(Cpu* c);  // daPy_Delete
 void f_023DBBE4_orig(Cpu* c);  // daPy_Draw
 void f_024F8018_orig(Cpu* c);  // dCam_getControledAngleY
 void f_02403150_orig(Cpu* c);  // daPy_lk_c::jointCB1
@@ -568,6 +569,16 @@ extern "C" void hook_02053188(Cpu* c) {
     }
 #endif
     f_02053188_orig(c);
+}
+
+// daPy_Delete (0240EE28): Link is deleted (a stage change); VR and the camera forget him before his memory is freed
+namespace mods { void camera_link_deleted(uint32_t link); }  // camera.cpp
+extern "C" void hook_0240EE28(Cpu* c) {
+    mods::camera_link_deleted(c->r[3]);
+#ifdef WWHD_VR
+    vr::game::link_deleting(c->r[3]);
+#endif
+    f_0240EE28_orig(c);
 }
 
 // daPy_Draw (023DBBE4): Link's draw; VR's first-person presentation around it (head hidden, tracked sword)

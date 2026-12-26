@@ -160,10 +160,12 @@ float bloom_strength() { return g_bloom.load(std::memory_order_relaxed); }
 static float drawn_bloom_strength() { return vr::active() && !vr::config().bloom ? 0.0f : bloom_strength(); }
 bool ambient_occlusion_off() { return vr::active() && !vr::config().ambientOcclusion; }
 bool sun_shadows_off() { return vr::active() && !vr::sun_shadows(); }
+bool bloom_off() { return vr::active() && !vr::config().bloom; }
 #else
 static float drawn_bloom_strength() { return bloom_strength(); }
 bool ambient_occlusion_off() { return false; }
 bool sun_shadows_off() { return false; }
+bool bloom_off() { return false; }
 #endif
 void set_bloom_strength(float v) {
     if (!std::isfinite(v)) v = 1.0f;

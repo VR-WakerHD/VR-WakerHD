@@ -2913,10 +2913,15 @@ static bool weather_intercept(Op op, const uint32* p, uint32 n) {
 // scan buffer, GX2CopyColorBufferToScanBuffer target 4), copies that buffer into the scan buffer: only that one draw
 // matched. Now the buffers that last draw reads (its pixel shader's textures, kDrcFeeds of them) are the GamePad's too,
 // while they are the GamePad's size and not the TV's picture
+// (2026-12-19, a Quest 3 log: still 138 draws a frame, the counter never logged) The game copies the TV's and then the
+// GamePad's picture to their screens in one routine (cking.rpx 027B975C), and both are drawn at one address, one after the
+// other: the TV's at 1280x720, the GamePad's at 854x480. "Not the TV's buffer" by the address alone therefore left out
+// nothing, ever. At one address the two are told apart by their size (the colour buffer's size register); the buffers the
+// GamePad's draws read are then not followed (they are its icons and maps, not its picture)
 constexpr int kDrcFeeds = 4;
 uint32 g_drcFeed[kDrcFeeds] = {};
 namespace {
-uint32 g_drcSource = 0, g_drcSize = 0, g_tvSource = 0;
+uint32 g_drcSource = 0, g_drcSize = 0, g_tvSource = 0, g_tvSize = 0;
 uint64_t g_drcSkipped = 0, g_drcSkipFrame0 = 0;
 bool drc_feed(uint32 base) {
     if (!base || base == g_tvSource) return false;
@@ -2932,11 +2937,12 @@ bool unseen_gamepad_draw() {
                                         : "always drawn (WWHD_VK_SKIP_UNSEEN_GAMEPAD=0)");
         return v;
     }();
-    if (!g_drcSource || g_drcSource == g_tvSource || g_observer || !on) return false;
+    const bool shared = g_drcSource == g_tvSource;  // (one address for both pictures: the size tells)
+    if (!g_drcSource || (shared && g_drcSize == g_tvSize) || g_observer || !on) return false;
     const uint32 base = g_regs[mmCB_COLOR0_BASE];
     if (base == g_drcSource && g_regs[mmCB_COLOR0_SIZE] == g_drcSize) {
         // the draw into the GamePad's scan buffer: what it reads is the GamePad's picture
-        for (int i = 0; i < kDrcFeeds; ++i)
+        for (int i = 0; i < kDrcFeeds && !shared; ++i)
             g_drcFeed[i] = g_regs[uint32(Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS) + uint32(i) * 7 + 2] << 8;
     } else if (!(drc_feed(base) && g_regs[mmCB_COLOR0_SIZE] == g_drcSize)) {
         return false;
@@ -2959,7 +2965,13 @@ void note_scan_source(uint32 colorBuffer, uint32 target) {
             for (uint32& f : g_drcFeed) f = 0;  // (another buffer: what it read is learnt again)
         g_drcSource = addr, g_drcSize = cb->reg_size;
     }
-    else if (target == 1) g_tvSource = addr;
+    else if (target == 1) g_tvSource = addr, g_tvSize = cb->reg_size;
+    static bool logged = false;
+    if (!logged && g_drcSource && g_tvSource) {
+        logged = true;
+        LOG("[gx2] the pictures copied to the screens: TV %08X (size %08X), GamePad %08X (size %08X)%s", g_tvSource, g_tvSize,
+            g_drcSource, g_drcSize, g_drcSource == g_tvSource ? ": one address, told apart by their size" : "");
+    }
 }
 }  // namespace
 // a draw: continues the held run, starts one, or goes on to the same-state runs and the renderer

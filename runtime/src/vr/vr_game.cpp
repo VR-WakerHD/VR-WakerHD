@@ -2593,13 +2593,14 @@ void take_camera_ahead(uint64_t (&ahead)[5], uint64_t& changes) {
 bool screen_blur_off() { return running() && !config().screenBlur; }
 bool depth_of_field_off() { return running() && !config().depthOfField; }
 bool lens_flare_off() { return running() && !config().lensFlare; }
+bool normal_play_view() { return running() && aspect::gameplay_camera() && !subject_zoom_view(); }
 float draw_distance() {
     // (2026-11-12) by the game's own state, not a time or a number: vr.drawDistance applies only while the game's camera
     // is its normal play camera (aspect::gameplay_camera) and Link does not look through the telescope or a Picto Box
     // (seeing far is their point); everywhere else (events, cutscenes, menus, those views and the frames the game
     // switches between cameras) the culling is the game's own. The share scales whatever distance the game asks for at
     // each call (aspect.cpp stereo_clipper), so it follows the game's own distance changes (20000 <-> 400000 units)
-    if (!running() || !aspect::gameplay_camera() || subject_zoom_view()) return 1.0f;
+    if (!normal_play_view()) return 1.0f;
     return std::clamp(config().drawDistance, 0.4f, 1.0f);
 }
 bool blur_head_turn(float a[6]) {
@@ -4698,6 +4699,8 @@ CameraOverride::CameraOverride(uint32_t cam) {
     xr::Views stored = rendered;
     stored.heading = g_map.heading;  // (diagnostics: the frames' evenness, vr_vulkan.cpp note_shown)
     stored.hasHeading = true;
+    stored.game = head;
+    stored.hasGame = true;
     set_frame_views(store_views(stored, double(interp::logic_steps()) + double(interp::pass_t())));
 }
 
@@ -5271,6 +5274,14 @@ void ganon_watch(uint32_t link) {
         LOG("[vr ganon] the light arrow's state %d -> %d (1: stunned by it, 2: blocked by him)", lastArrow, arrow);
     lastAction = action, lastSub = sub, lastHealth = health, lastPhase = phase, lastParry = parry, lastArrow = arrow;
     lastPrompt = prompt, lastGuard = guard, lastFlag = flag, lastLocked = locked;
+}
+// (a Quest 3 crash, 2026-12-19: a pad read during a stage change followed the carried thing's pointer in the memory of a
+// Link already deleted, carries_overhead from update_item_wheel; g_link stayed valid until a new Link's first step)
+void link_deleting(uint32_t link) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!link || g_link.link != link) return;
+    g_link = {};  // (as before the first Link: link_executed takes the new one, also one made at the same address)
+    LOG("[vr] Link deleted (%08X): forgotten until the next one's first step", link);
 }
 void link_executed(uint32_t link, Cpu* cpu) {
     GameWorkTimer workTimer(GameWork::Execute);  // (docs/VR_PERFORMANCE.md: the VR work on the game thread)

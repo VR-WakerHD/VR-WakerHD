@@ -280,3 +280,24 @@ has run on a Frame.**
 Also from the report: at SteamVR's default 72 Hz, "Capped 30 FPS" falls back to 36 fps with frames between; setting the
 game's refresh rate to 90 Hz in SteamVR (`steam.app.<appid>.preferredRefreshRate`) gives the even 30 the defaults are
 tuned for.
+
+## Doubled hands and timing hitches, GitHub issue #5 (2026-12-20)
+
+A Steam Frame player on 1.0.0 (log v1.0.0 951908b, SteamVR 2.19.7, Turnip, 65 % resolution, 90 Hz, Capped 45):
+44-45 fps all session, logic 30 steps/s, GPU 41-56 % busy (9-12.5 ms a frame). Two reports: the landscape jitters when
+the head moves, and Link's hands are doubled and smeared about a second after a save loads.
+
+- **Timing hitches (d0a3b11f).** "moved half a refresh later" 12 times in about 3 minutes: the grid is anchored to the
+  runtime's frames since b8270a6a, so each move was taken back at the next frame, a hitch. Skipped there now, as on a
+  Quest 3 (14238523).
+- **Launcher.** `wwhd-vr-launcher` used 40-68 % of a core for the whole session, drawing its window every frame behind
+  the game; the game's own thread waited for a core 9-21 % of the time on cores 2-4 (62-78 % busy). The launcher now
+  sleeps while a game it started runs. Not shown to cause the frames held a third refresh (1-6 % of frames, also in the
+  windows with the game paused): the log has no per-frame data on them.
+- **Doubled hands (not proven).** They began with the hands layer (one image both eyes share on the Frame since
+  b8270a6a); the draws drawn for both eyes rose from about 20 to 126-189 a frame, and 80 two-eye pipelines were built at
+  that moment. The suspected cause is issue #4's Turnip fault (skinned draws drawn for both eyes smear): his draws into
+  that image could be drawn for both eyes where the per-eye rule for computed indexes did not catch them. On a driver
+  with that rule (`multiviewComputedPerEye`) his hands now get an image an eye; `WWHD_VR_HANDS_TWO_EYE=1` brings the
+  shared image back. The `[vr hands paths]` line (every 10 s) counts how each of his draws went and names the shaders of
+  those drawn for both eyes: with the shared image a run shows whether the doubled hands came with such draws.

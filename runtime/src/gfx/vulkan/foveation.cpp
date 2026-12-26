@@ -26,6 +26,7 @@
 #include "draw_threads.h"
 #ifdef WWHD_VR
 #include "vr/vr.h"
+#include "vr/vr_picture_detail.h"
 #endif
 
 #include <cmath>
@@ -113,12 +114,24 @@ bool make(Map& m) {
     // buffer in the render thread's commands
     const Rings rings = kRings[m.level < 0 ? 0 : m.level > 3 ? 3 : m.level];
     const uint8_t coarsest = R.fsr4x4 ? rate(4, 4) : rate(2, 2);
+    // (2026-12-24, docs/VR_FOVEATION.md "The narrower view") a Quest 3 or 3S: the rings on the headset's whole field, of
+    // which a narrowed picture (vr.fieldOfView, 0.75) shows the middle. On the picture alone they began that much nearer
+    // the middle: half of it in blocks at low, from about 35 degrees out. vr.foveationWholeField, off by default; read
+    // once: the maps are kept by size and level
+    float field = 1.0f;
+#ifdef WWHD_VR
+    static const bool wholeField = vr::quest3_family() && vr::config().foveationWholeField;
+    if (wholeField) field = vr::fov_scale();
+    const auto distance = [&](float x, float y) { return vr::picture_detail::field_distance(x, y, field); };
+#else
+    const auto distance = [&](float x, float y) { return std::sqrt(x * x + y * y) * field; };
+#endif
     std::vector<uint8_t> texels(size_t(w) * h);
     uint32_t coarse = 0;
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x) {
             const float fx = (x + 0.5f) * texel / m.width * 2 - 1, fy = (y + 0.5f) * texel / m.height * 2 - 1;
-            const float out = std::sqrt(fx * fx + fy * fy);
+            const float out = distance(fx, fy);
             const uint8_t r = out >= rings.coarsest ? coarsest : out >= rings.coarse ? rate(2, 2) : rate(1, 1);
             texels[size_t(y) * w + x] = r;
             coarse += r != rate(1, 1);

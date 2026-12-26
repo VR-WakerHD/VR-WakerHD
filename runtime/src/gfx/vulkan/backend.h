@@ -190,7 +190,7 @@ inline VkExtent3D scan_display_extent(const Screen& screen) {
      : screen.scan->extent;
 }
 struct GpuScopeMetadata {
- uint32_t kind=0; // 0 render pass, 1 feedback copy, 2 the headset eyes' upscaling, 3 the hands layer (vr_vulkan.cpp record_eyes).
+ uint32_t kind=0; // 0 render pass, 1 feedback copy, 2 the headset eyes' upscaling, 3 the hands layer (vr_vulkan.cpp record_eyes), 4 the motion pass.
  std::array<VkFormat,8> colors{};
  VkFormat depth=VK_FORMAT_UNDEFINED;
  VkExtent3D extent{};
@@ -472,6 +472,9 @@ void begin_pipeline_pending_frame();
 void flush_async();
 void reset_pipeline_lookup_cache();
 void reset_thread_lookup_memos();
+// (vr.sharpTextures, a Quest 3 or 3S; docs/VR_UPSCALING.md) added to the LOD bias of the game's textures; 0: none. Set once
+// at the start (vr_vulkan.cpp device_ready), before any sampler is made
+inline std::atomic<float> g_textureDetailBias{0.0f};
 uint64_t draw_batch_submissions();
 void vk_check(VkResult result,const char* operation);
 // Immutable physical-device capabilities, cached on the renderer thread.

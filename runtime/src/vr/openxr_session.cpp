@@ -1004,6 +1004,18 @@ bool Session::ensure_hands(uint32_t width, uint32_t height) {
     if (!session_ || !format_ || !width || !height || a.handle || b.handle) return false;  // one size, made once
     return make_swapchain(a, width, height, "left hands layer") && make_swapchain(b, width, height, "right hands layer");
 }
+bool Session::ensure_near(int index, uint32_t width, uint32_t height) {
+    if (index != kNear && index != kNearHands) return false;
+    auto& sc = swapchains_[index];
+    if (sc.handle && sc.width == width && sc.height == height) return true;
+    if (!session_ || !format_ || !width || !height) return false;
+    if (sc.handle) {
+        if (sc.acquired != UINT32_MAX) return false;
+        xrDestroySwapchain_(sc.handle);
+        sc = {};
+    }
+    return make_swapchain(sc, width, height, index == kNear ? "near-object correction (eyes)" : "near-object correction (hands)");
+}
 bool Session::ensure_wheel(uint32_t width, uint32_t height) {
     auto& sc = swapchains_[kWheel];
     if (sc.handle && sc.width == width && sc.height == height) return true;
@@ -1336,7 +1348,7 @@ void Session::release(int eye) {
 }
 
 void Session::end_frame(const Views& views, bool draw, const Quad* panel, const Quad* wheel, const SubQuad* wrist,
-                        int wristCount, const SubQuad* laser, int laserCount, const Quad* ui, const Views* hands) {
+                        int wristCount, const SubQuad* laser, int laserCount, const Quad* ui, const Views* hands, const NearParts* parts) {
     if (!frameBegun_) return;
     frameBegun_ = false;
     XrCompositionLayerProjectionView pv[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
@@ -1536,7 +1548,13 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
                 // as it does the eyes), unless the eyes are sent cropped: then the eyes' part, as before
                 const int hw = handsRectW_.load(), hh = handsRectH_.load();
                 if (hw > 0 && hh > 0 && !eyeCrop) handsViews[eye].subImage.imageRect = {{0, 0}, {hw, hh}};
-                if (shared) handsViews[eye].subImage.imageRect.offset.x += int32_t(eye) * int32_t(swapchains_[0].width);
+                if (parts && parts->hands && swapchains_[kNearHands].handle) {  // (his version for this refresh)
+                    handsViews[eye].subImage.swapchain = swapchains_[kNearHands].handle;
+                    handsViews[eye].subImage.imageRect.offset.x += parts->handsX[eye];
+                    handsViews[eye].subImage.imageRect.offset.y += parts->handsY;
+                } else if (shared) {
+                    handsViews[eye].subImage.imageRect.offset.x += int32_t(eye) * int32_t(swapchains_[0].width);
+                }
                 const auto& hp = hands->eye[eye].pose;
                 handsViews[eye].pose.orientation = {hp.orientation.x, hp.orientation.y, hp.orientation.z, hp.orientation.w};
                 handsViews[eye].pose.position = {hp.position.x, hp.position.y, hp.position.z};
@@ -1550,6 +1568,14 @@ void Session::end_frame(const Views& views, bool draw, const Quad* panel, const 
             handsLayer.views = handsViews;
             layers[ei.layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&handsLayer);
         }
+        // (docs/VR_NEAR_HEAD_CORRECTION.md) the eyes' version for this refresh: the same part, in the versions' image
+        // (after his hands' views were taken from the eyes' own parts)
+        if (parts && swapchains_[kNear].handle)
+            for (int eye = 0; eye < 2; ++eye) {
+                pv[eye].subImage.swapchain = swapchains_[kNear].handle;
+                pv[eye].subImage.imageRect.offset.x += parts->eyeX[eye];
+                pv[eye].subImage.imageRect.offset.y += parts->eyeY;
+            }
         // (docs/VR_PERFORMANCE.md, "GPU clock") the system's recommended size for this layer, asked and logged, not
         // followed: asking is Meta's dynamic resolution, which a Quest 3 needs to let the GPU run at levels 5 and 6
         if (layerResolutionExt_) {

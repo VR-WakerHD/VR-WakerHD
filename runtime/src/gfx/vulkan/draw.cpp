@@ -35,6 +35,7 @@
 #include "../sampler_lod_bias.h"
 #include "../artistic_mips.h"
 #include "../area_sample.h"
+#include "../effect_early_out.h"
 #include "sampler_filtering.h"
 #include "deferred_dispatch.h"
 #ifdef WWHD_NATIVE_DRAW
@@ -173,12 +174,17 @@ bool preparation_stats_enabled() {
 // frame end. Nothing is bound from it yet
 static motion::Store& motion_store() { static motion::Store s; return s; }
 static bool motion_on() { static const bool on = ngx_vk::motion_wanted(); return on; }
+// (2026-12-24) frame synthesis held (Capped 30 at 90 or 120 Hz) and nothing else using the motion pass: the store pauses,
+// as with frame synthesis off (each scene draw was still keyed and its data copied, for nothing). Set where the store
+// turns over, between two frames' draws
+static std::atomic<bool> g_motionPaused{false};
+static bool motion_paused() { return g_motionPaused.load(std::memory_order_relaxed); }
 static uint32_t current_draw_index();  // (t_drawIndex, below)
 // the calling thread draws numbered scene draws (the render thread, the scene's drawing threads): only those record
 // into the store (the sun atlas's and eye 1's threads carry no draw number of their own: they would write another
 // draw's slot beside its own thread)
 static bool motion_records() {
-  return motion_on() && (!draw_threads::on_draw_thread() || scene_thread::on_scene_thread() || scene_thread::on_scene_b());
+  return motion_on() && !motion_paused() && (!draw_threads::on_draw_thread() || scene_thread::on_scene_thread() || scene_thread::on_scene_b());
 }
 uint32_t parse_draw_batch(const char* text) {
   if (!text) return 2048;
@@ -562,6 +568,15 @@ bool two_eye_images() {
 #elif defined(WWHD_STEAM_FRAME_NATIVE)
     else v = true;  // (2026-12-09: the Quest's improvements brought to the Steam Frame; Lepton is a standalone headset above)
 #endif
+    // (2026-12-20, GitHub issue #5: a Steam Frame player's hands doubled and smeared from the moment his layer came on, and
+    // the draws drawn for both eyes went from about 20 a frame to 126-189) on a driver whose skinned draws are drawn per
+    // eye (Mesa Turnip, backend.cpp multiviewComputedPerEye: drawn for both eyes they smeared, issue #4), an image an eye:
+    // his draws can then never be drawn for both eyes, as before 2026-12-09. WWHD_VR_HANDS_TWO_EYE=1: one image both
+    // eyes share (the [vr hands paths] line tells how each of his draws went)
+    if (!e && v && R.multiviewComputedPerEye) {
+      v = false;
+      LOG("[vr hands] his images: an image an eye on this driver (its skinned draws are drawn per eye)");
+    }
     LOG("[vr hands] his images: %s", v ? "one image both eyes share, a layer an eye (his draws drawn once for both eyes; "
                                          "WWHD_VR_HANDS_TWO_EYE=0: an image an eye)"
                                        : "an image an eye (WWHD_VR_HANDS_TWO_EYE=1: one both eyes share)");
@@ -2977,7 +2992,11 @@ VkSampler sampler(const uint32_t *words, bool compare, bool integer, bool allowA
   ci.addressModeU = addr(static_cast<uint32_t>(w.get_CLAMP_X()));
   ci.addressModeV = addr(static_cast<uint32_t>(w.get_CLAMP_Y()));
   ci.addressModeW = addr(static_cast<uint32_t>(w.get_CLAMP_Z()));
-  ci.mipLodBias = std::clamp(::gfx::sampler_lod_bias::levels(words[1]) + extraBias,
+  // (forceAniso: the game's own pictures with several levels, not alpha-tested ones, whose cut-off was made for the
+  // game's filtering: the draws whose filtering VR already changes; docs/VR_SCREEN_EFFECTS.md, the fire stream)
+  // (vr.sharpTextures, a Quest 3 or 3S; elsewhere 0, the bias as before; set once, before the first sampler is made)
+  const float detail = forceAniso ? g_textureDetailBias.load(std::memory_order_relaxed) : 0.0f;
+  ci.mipLodBias = std::clamp(::gfx::sampler_lod_bias::levels(words[1]) + extraBias + detail,
                              -R.properties.limits.maxSamplerLodBias,
                              R.properties.limits.maxSamplerLodBias);
   if (!R.samplerMipLodBias && ci.mipLodBias != 0) {
@@ -4547,13 +4566,48 @@ static bool sun_chain_draw(const vk::Shader* sh, uint32_t unit) {
          (sh->kind == gfx::ProgramKind::SunShadowMask || sh->kind == gfx::ProgramKind::SunChain);
 }
 
+// The size a draw's targets are claimed at: its pass's (gfx::size_request), and, on a standalone headset with the shadow map
+// and the ambient occlusion both off, the light buffer at half (TargetSize::HalfShade). R and G are 1 all over then; what is
+// left is B, the sun's angle term, which the lit materials read from the buffer's second level only (none of the 98 in a
+// local shader cache reads it from the first), made from a quarter-size copy of the first. A Quest 3 log (2026-12-19) had
+// the 945x990 passes at 5 ms a frame; a Quest 3S's at 473x495 took 0.93 ms. The blur's scratch target is known by its
+// source: the blur (SunChain) serves other buffers too. WWHD_VK_HALF_SHADE=0: full size, as before
+static gfx::SizeRequest target_claim(const uint32_t* r, const vk::Shader* ps) {
+  gfx::SizeRequest claim = gfx::size_request(ps->kind);
+#ifdef WWHD_MOBILE_GPU_PATHS
+  const bool makes = ps->kind == gfx::ProgramKind::SunShadowMask || ps->kind == gfx::ProgramKind::OcclusionPixel;
+  if (!makes && ps->kind != gfx::ProgramKind::SunChain) return claim;
+  static const bool on = [] { const char* e = std::getenv("WWHD_VK_HALF_SHADE"); return !(e && *e == '0'); }();
+  if (!on || !render::sun_shadows_off() || !render::ambient_occlusion_off()) return claim;
+  const uint32_t tile = r[mmCB_COLOR0_TILE], target = r[mmCB_COLOR0_BASE];
+  if ((tile & 0xFFFF) != 960 || r[mmCB_COLOR0_FRAG] != 540 || !target) return claim;  // (its full-size level only)
+  static std::atomic<uint32_t> buffer{0}, scratch{0};
+  if (makes) {
+    buffer.store(target, std::memory_order_relaxed);
+  } else {
+    const uint32_t source = r[REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + 2] << 8, b = buffer.load(std::memory_order_relaxed);
+    const bool fromBuffer = b && sun_chain_key(source) == sun_chain_key(b);
+    const bool fromScratch = source && sun_chain_key(source) == sun_chain_key(scratch.load(std::memory_order_relaxed));
+    if (!fromBuffer && !(fromScratch && target == b)) return claim;
+    if (target != b) scratch.store(target, std::memory_order_relaxed);
+  }
+  claim.claim = gfx::TargetSize::HalfShade;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true, std::memory_order_relaxed))
+    LOG("[vr] shadow map and ambient occlusion off: the light buffer %08X at half size (WWHD_VK_HALF_SHADE=0: full)", target);
+#else
+  (void)r;
+#endif
+  return claim;
+}
+
 // Render targets of a draw (both paths); false: the draw has no target.
 bool resolve_targets(const uint32_t* r, vk::Shader* ps, DrawTargets& t) {
   t = {};
   const uint32_t eyeSize = stereo_eye_size_generation();
   const auto &lcr = *reinterpret_cast<const LatteContextRegister *>(r);
   auto mask = LatteMRT::GetActiveColorBufferMask(ps->dec, lcr);
-  const auto claim = gfx::size_request(ps->kind);
+  const auto claim = target_claim(r, ps);
   for (int i = 0; i < 8; i++)
     if (mask & (1 << i))
       t.colors[i] = color_target(r, i, &t.slices[i], claim);
@@ -4697,7 +4751,7 @@ bool pass_trusted_targets(const uint32_t* r, vk::Shader* ps, DrawTargets& t) {
   const auto& lcr = *reinterpret_cast<const LatteContextRegister*>(r);
   // (as resolve_targets: the active colour buffers, and whether the depth buffer is active, bit 8)
   const uint32_t mask = LatteMRT::GetActiveColorBufferMask(ps->dec, lcr) | (LatteMRT::GetActiveDepthBufferMask(lcr) ? 0x100u : 0u);
-  const auto claim = gfx::size_request(ps->kind);
+  const auto claim = target_claim(r, ps);
   const bool hit = c.valid && c.pass == passId && c.frame == R.frame && c.epoch == g_surface_epoch &&
                    c.eyeSize == stereo_eye_size_generation() && c.mask == mask && c.claim.claim == claim.claim && c.claim.renews == claim.renews && c.claim.keeps == claim.keeps;
   if (hit && mode == 1) {
@@ -5666,7 +5720,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   const bool batchSupport = batch && sh == batch->variant && batch->layout->support &&
                             m.uniformVarsBufferBindingPoint >= 0;
   // Bloom extract cThresholdParam.z: scale once, before blur/downsampling.
-  if (!sh->vertex && (r[mmSQ_PGM_START_PS] << 8) == 0x44F91200 &&
+  if (!sh->vertex && (sh->bloomExtract || (r[mmSQ_PGM_START_PS] << 8) == 0x44F91200) &&
       sh->uniforms.offset_remapped >= 0 && size_t(sh->uniforms.offset_remapped) < supportUniforms.size())
     render::scale_bloom_uniforms(supportUniforms.data() + sh->uniforms.offset_remapped,
                                 supportUniforms.size() - sh->uniforms.offset_remapped);
@@ -5686,6 +5740,15 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     // the complete block before writing any stereo adjustments.
     stereo::shadow_uniforms(supportUniforms.data()+remapped,
         supportUniforms.size()-remapped,sh->vertex,eyeOffset,stereo::frame.convergence,stereo::eye_frustum(eyeOffset));
+  }
+  // (VR fork) Disable shadow map: the map holds no caster (skip_sun_atlas), so the mask is lit everywhere: its uniforms say
+  // so, and its shader returns before the map's reads (gfx/effect_early_out.h)
+  if (!sh->vertex && sh->litReturn && render::sun_shadows_off() && remapped >= 0 &&
+      size_t(remapped) <= supportUniforms.size()) {
+    const bool lit = gfx::early_out::sun_mask_uniforms(supportUniforms.data() + remapped, supportUniforms.size() - remapped);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+      LOG("[vr] shadow map off: the sun shadow mask %s", lit ? "returns before the shadow map's reads" : "drawn in full (uniforms not as expected)");
   }
   if (pointLight && eyeOffset != 0 && remapped >= 0 && size_t(remapped) <= supportUniforms.size()) {
     // (diagnostics, 2026-11-07: PC VR's torchlight "shining in inverted directions") the first passes' uniforms per eye,
@@ -6842,6 +6905,52 @@ thread_local uint8_t t_mvLastWhy = 255;  // (this thread's last multiview_draw r
 // (2026-12-04) that refusal was its two-eye pipeline's own build under way (Pipeline::Building), not a stage's words
 // still missing (which may never come): the skip below then holds longer than 30 frames
 thread_local bool t_mvTwinBuilding = false;
+// (diagnostics, 2026-12-20, GitHub issue #5: a Steam Frame player's hands doubled and smeared once his hands layer came
+// on) Link's draws into his hands layer by the way each was drawn: for both eyes at once, or per eye and why, with the
+// shaders of those drawn for both eyes (on Turnip a skinned draw drawn for both eyes smeared, issue #4). Every 10 s
+namespace hands_paths {
+std::atomic<uint64_t> g_why[kMvCount];
+std::mutex g_mutex;
+std::vector<std::pair<uint64_t, uint64_t>> g_both;  // (vertex, pixel shader keys) drawn for both eyes, the first 8
+std::atomic<int64_t> g_since{0};
+void note(bool both, uint8_t why, const vk::Shader* vs, const vk::Shader* ps) {
+  const int w = both ? int(kMvDrawn) : why < kMvCount ? int(why) : -1;
+  if (w >= 0) g_why[w].fetch_add(1, std::memory_order_relaxed);
+  if (both && vs && ps) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::pair<uint64_t, uint64_t> k{vs->key, ps->key};
+    if (g_both.size() < 8 && std::find(g_both.begin(), g_both.end(), k) == g_both.end()) g_both.push_back(k);
+  }
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  int64_t was = g_since.load(std::memory_order_relaxed);
+  if (!was) {
+    g_since.compare_exchange_strong(was, now);
+    return;
+  }
+  if (now - was < 10 || !g_since.compare_exchange_strong(was, now)) return;
+  std::string line, shaders;
+  for (int i = 0; i < kMvCount; ++i)
+    if (const uint64_t n = g_why[i].exchange(0, std::memory_order_relaxed)) {
+      char b[48];
+      std::snprintf(b, sizeof b, "%s%llu ", line.empty() ? "" : ", ", (unsigned long long)n);
+      line += b;
+      line += multiviewWhyNames[i];
+    }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& [v, p] : g_both) {
+      char b[48];
+      std::snprintf(b, sizeof b, " VS %016llx PS %016llx;", (unsigned long long)v, (unsigned long long)p);
+      shaders += b;
+    }
+    g_both.clear();
+  }
+  LOG("[vr hands paths] (10 s) Link's draws into his layer (eye 0's): %s; per-eye rule for skinned draws on this "
+      "driver %s; drawn for both eyes:%s", line.empty() ? "none" : line.c_str(),
+      R.multiviewComputedPerEye ? "on" : "off", shaders.empty() ? " none" : shaders.c_str());
+}
+}  // namespace hands_paths
 const char* const kMvMissWhat[7] = {"?", "colour, no eye 1 twin", "colour, one eye's image", "colour, layered",
                                     "depth, no eye 1 twin", "depth, one eye's image", "depth, layered"};
 const char* const kProgramKindNames[8] = {"other", "depth downsample", "occlusion (pixel)", "occlusion (vertex)",
@@ -7631,12 +7740,16 @@ void scene_split_frame_end() {
     m.clear();
     g.marksB.clear();
   }
-  if (motion_on()) {
+  const bool motionPause = motion_on() && motion_pass::on() && !motion_pass::active() && vr_framesynth::held();
+  const bool motionWasPaused = motion_paused();
+  if (motionPause != motionWasPaused) g_motionPaused.store(motionPause, std::memory_order_relaxed);
+  if (motion_on() && !motionWasPaused) {
     // (stage D2b 2b) the frame's draws' data becomes the previous frame's; room for the next frame's
     auto& st = motion_store();
     static motion::Stats window;
     static uint64_t windowFrames = 0;
     window.add(st.end_frame());
+    if (motionPause) st.forget();  // (used again, it starts without a previous frame)
     st.begin_frame(std::max<uint32_t>(4096, st.draws() * 2));
     if (++windowFrames >= 600) {
       const double d = window.draws ? double(window.draws) : 1.0, f = double(windowFrames);
@@ -9764,6 +9877,7 @@ void batch_draw_run(uint32_t* regs, uint32_t prim, uint32_t count, uint32_t inde
 // (docs/VR_DLSS.md, stage D2b 2b) the draw's key in the motion store, under its number (a held run's pieces, each theirs)
 static void motion_key_draw(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
                             uint32_t baseVertex, uint32_t instances) {
+  if (motion_paused()) return;
   static bool begun = false;
   if (!begun) { motion_store().begin_frame(4096); begun = true; }
   const motion::DrawKey key{r[mmSQ_PGM_START_VS], r[mmSQ_PGM_START_PS], 0, 0, indexAddr, count, indexType,
@@ -10355,6 +10469,8 @@ struct MotionShare {
   uint32_t bindCount = 0;
   bool still = false;  // eye 0 found nothing changed: no packet for either eye
   bool filled = false;
+  bool viewMove = false;  // (motion_static.h) eye 0's verdict: the same data, shifted alike
+  motion::Move move;
 };
 #ifdef WWHD_MOBILE_GPU_PATHS
 // (mobile GPUs: docs/VR_DLSS.md, "Both eyes in one motion pass") an eye's packet built but not staged: its descriptor
@@ -10489,6 +10605,18 @@ static void motion_packet(const uint32_t* r, const StereoShaders& rec, int eye, 
   p.layout = twin->layout;
   p.previous = prev != nullptr;
   if (!prev) p.why = 1;
+  // (motion_static.h) moved by the view alone? Not one whose vertex shader reads a texture (its picture may have changed)
+  if (!background && prev && cur && motion_pass::only_moving()) {
+    if (reuse) {
+      p.viewMove = share->viewMove, p.move = share->move;
+    } else {
+      bool textures = false;
+      for (uint32_t i = 0; i < vsRec.writeCount; ++i)
+        textures |= vsRec.writes[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+                    vsRec.writes[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      p.viewMove = !textures && motion::implied_move(*prev, *cur, p.move) == motion::Change::Camera;
+    }
+  }
   bool changed = !prev;  // anything the previous frame's positions could differ by (fix 2)
   std::array<VkWriteDescriptorSet, 2 * (17 + LATTE_NUM_MAX_TEX_UNITS)> writes;
   std::array<VkDescriptorBufferInfo, 2 * (17 + LATTE_NUM_MAX_TEX_UNITS)> infos;
@@ -10501,7 +10629,7 @@ static void motion_packet(const uint32_t* r, const StereoShaders& rec, int eye, 
       if (m.uniformBuffersBindingPoint[b] == int(binding)) return d->find(motion::Part::VertexBlock, uint8_t(b));
     return nullptr;
   };
-  if (share && eye == 0) *share = {};
+  if (share && eye == 0) *share = {}, share->viewMove = p.viewMove, share->move = p.move;
   for (uint32_t i = 0; i < vsRec.writeCount; ++i) {
     VkWriteDescriptorSet w = vsRec.writes[i];
     const bool buffer = w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
@@ -11588,6 +11716,9 @@ static void draw_body(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t
     t_mvTwinBuilding = false;
 #endif
     multiview_draw(r, vs, ps, p, targets, vres, pres, sunShadow, *shadersOut, mv);
+    // (diagnostics, issue #5) Link's draws into his hands layer: the way each went (eye 0's: eye 1's replay is no draw
+    // of its own when both eyes were drawn at once)
+    if (stereoEye() == 0 && hands_layer::is(targets.colors[0])) hands_paths::note(mv.on, t_mvLastWhy, vs, ps);
   }
 #ifdef WWHD_MOBILE_GPU_PATHS
   // (2026-11-07) a draw into two-eye images whose two-eye pipeline is still being built is left out of this frame for

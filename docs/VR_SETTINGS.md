@@ -202,7 +202,10 @@ Button bindings (`vr.bind.*`): [VR_CONTROL_MAPPING.md](VR_CONTROL_MAPPING.md).
 | `vr.renderScale` | 1 (0.70 on a Quest, 0.65 on other standalone headsets) | 0.5 .. 2 | x | the headset resolution: the eye pictures' size relative to the runtime's recommended eye image (see "Headset resolution") |
 | `vr.desktopView` | left | left, right, both, off, leftDominant, rightDominant | | the desktop window's VR View while the headset plays (PC; SteamVR's choices): the left eye, the right eye, both side by side, nothing (a black window), or both eyes blended into one wider picture, the left or right eye dominant; the headset's picture is unchanged |
 | `vr.desktopViewFill` | off | on, off | | the desktop window's eye picture fills the window, its edges cropped, instead of the whole picture with black bars |
+| `vr.nearHeadCorrection` | off | off, basic, full | | no menu entry; felt worse on than off in a headset: near things moved to where the eyes will be, when the game draws fewer frames than the headset shows (docs/VR_NEAR_HEAD_CORRECTION.md) |
 | `vr.foveation` | off (low on a Quest, medium on Steam Frame - Native) | off, low, medium, high | | foveated rendering: the edges of each eye drawn at less detail on GPUs that support it (docs/VR_FOVEATION.md); applies at once |
+| `vr.foveationWholeField` | off | on, off | | Quest 3 and 3S: foveation's rings measured on the headset's whole field, so less of a narrowed picture is in blocks (docs/VR_FOVEATION.md); at the next start |
+| `vr.sharpTextures` | off (on on a Quest 3 or 3S) | on, off | | Quest 3 and 3S: texture detail for the enlarged picture (docs/VR_UPSCALING.md); at the next start |
 | `vr.drawDistance` | 1.0 (0.7 on a Quest) | 0.4 .. 1.0 | | the share of the game's culling distance things are drawn to (docs/VR_PERFORMANCE.md "Draw distance"); applies at once |
 | `vr.lensFlare` | 1 (0 on a Quest) | 0, 1 | | the sun's lens flare in the headset (docs/VR_PERFORMANCE.md "Expensive effects"); applies at once |
 | `vr.autoFrameRate` | 1 | 0, 1 | | frame interpolation on (120 fps, paced) for the session when it is off; not saved |

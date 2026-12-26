@@ -61,6 +61,10 @@ struct Views {
     bool hasHeading = false;
     EyeView eye[2];
     Pose head;              // VIEW space in the tracking space (between the eyes)
+    // the game's camera this frame was drawn with: the head in the game's world (game units; your walk, the stick's turn
+    // and the boat in it), for the motion of what the motion pass did not draw (vr::framesynth::camera_fill)
+    Pose game;
+    bool hasGame = false;
 };
 
 struct HandState {
@@ -167,6 +171,16 @@ public:
     static constexpr int kUi = 10;
     // (docs/VR_HANDS_LAYER_PLAN.md step 3) Link's hands as their own projection layer over the eyes': kHands + eye
     static constexpr int kHands = 11;
+    // (docs/VR_NEAR_HEAD_CORRECTION.md) the eyes' versions for the refreshes after a picture's own (both eyes side by
+    // side, a version a row), and his hands' layer's the same way: made when first needed, on a Quest 3 only
+    static constexpr int kNear = 13, kNearHands = 14;
+    bool ensure_near(int index, uint32_t width, uint32_t height);
+    // the parts of those images a frame shows in place of the eyes' own (each the size of the eye's own part)
+    struct NearParts {
+        int eyeX[2] = {}, eyeY = 0;
+        bool hands = false;
+        int handsX[2] = {}, handsY = 0;
+    };
     bool ensure_panel(uint32_t width, uint32_t height);
     bool ensure_wheel(uint32_t width, uint32_t height);
     bool ensure_wrist(uint32_t width, uint32_t height);
@@ -183,7 +197,7 @@ public:
     // (ui: the game's UI layer, a quad in the view space, head-locked, over the eyes' pictures and under the panels)
     void end_frame(const Views& views, bool draw, const Quad* panel = nullptr, const Quad* wheel = nullptr,
                    const SubQuad* wrist = nullptr, int wristCount = 0, const SubQuad* laser = nullptr, int laserCount = 0,
-                   const Quad* ui = nullptr, const Views* hands = nullptr);
+                   const Quad* ui = nullptr, const Views* hands = nullptr, const NearParts* parts = nullptr);
     bool ensure_ui(uint32_t width, uint32_t height);
     // the hands layer's two swapchains (made once, the eyes' size); false: not (yet)
     bool ensure_hands(uint32_t width, uint32_t height);
@@ -355,7 +369,7 @@ private:
     } streamDiag_;
     uint32_t uiWaitWidth_ = 0, uiWaitHeight_ = 0, uiWaitFrames_ = 0;  // (ensure_ui) the UI image's size, and frames it held  // the runtime is SteamVR (its name says so): vr.eyeCrop's Auto
     VulkanRequirements requirements_;
-    std::array<Swapchain, 13> swapchains_{};
+    std::array<Swapchain, 15> swapchains_{};
     int64_t format_ = 0;
     bool refreshRateExt_ = false, cylinderExt_ = false;
     bool layerSettingsExt_ = false;  // XR_FB_composition_layer_settings (Meta's runtime)

@@ -55,6 +55,30 @@ bool hands_coverage_from_depth();
 // dstX: the part of the target written starts there (a shared image holding both eyes side by side)
 bool dilate(VkCommandBuffer cmd, Surface& src, VkImage target, VkFormat format, uint32_t width, uint32_t height,
             Surface* linkDepth = nullptr, Surface* worldDepth = nullptr, uint32_t dstX = 0);
+// Near-Object Head Correction (docs/VR_NEAR_HEAD_CORRECTION.md): versions of an eye's finished picture (or of his hands'
+// layer) as seen from the eye a little to the side, all into parts of one acquired swapchain image, in one pass
+struct NearSource {
+    VkImage image = VK_NULL_HANDLE;      // an acquired swapchain image already written this frame (left as it was)
+    uint32_t imageWidth = 0, imageHeight = 0;
+    uint32_t x = 0, width = 0, height = 0;  // the picture's part of it (from its top)
+    Surface* depth = nullptr;            // the picture's depth, its whole surface over the whole picture
+    uint32_t slice = 0;
+    float tanLeft = 0, tanRight = 0, tanUp = 0, tanDown = 0;
+    float projA = 0, projB = 0;          // (projB in metres)
+    bool halfZ = false;
+};
+struct NearVersion {
+    int source = 0;
+    float eye[3] = {};                   // the new eye in the picture's eye space (metres)
+    uint32_t x = 0, y = 0;               // where it goes: a part of the source part's size
+};
+// full: each pixel searched, else the coarse grid; opaque: alpha 1, else the picture's. False: nothing drawn
+bool near_draw(VkCommandBuffer cmd, bool full, bool opaque, const NearSource (&sources)[2], const NearVersion* versions, int count,
+               VkImage target, VkFormat format, uint32_t width, uint32_t height);
+// its layout and pipeline made (ahead of the first head movement); false: it cannot run
+bool near_prepare(VkFormat format, bool full);
+// a swapchain made again: its old images' views (call with the GPU idle)
+void forget_targets(const std::vector<VkImage>& images);
 // its pipeline for swapchain images of `format` made (before images are acquired for it); false: generation cannot run
 bool prepare(VkFormat format);
 // the swapchain images' views made for it: dropped with the swapchains (vr_vulkan.cpp ensure_swapchain)

@@ -62,6 +62,8 @@
 #include "xr_queue_sync.h"
 #include "vr/vr_runtime_slow.h"
 #include "vr/vr_late_fills.h"
+#include "vr/vr_picture_detail.h"
+#include "vr/vr_near_head.h"
 #include "vr_framesynth.h"
 #include "vr_genframe.h"
 #include "fov_diag.h"
@@ -178,7 +180,17 @@ vr::xr::SubQuad g_wrist[vr::kWristPanels];
 // (Session::cpu_boost) when the CPU's Boost, asked for while the game was stalled (headset_frame), ends
 std::chrono::steady_clock::time_point g_boostUntil{};
 // the last frame the headset was given (frame_end): headset_frame shows it again while the game has no new one
+// (docs/VR_NEAR_HEAD_CORRECTION.md) Near-Object Head Correction: a frame's version for its slot's last refresh
+struct NearShift {
+    int refresh = 0;     // refreshes after the frame's own (0: none drawn)
+    bool hands = false;  // his hands' layer's too
+    vr::Vec3 head, eye[2];  // where it was drawn for
+    vr::xr::Session::NearParts parts;
+};
+NearShift g_nearDrawn;          // (record_eyes -> frame_end) this frame's
+int g_nearAcquired = 0;         // (its images to release with the frame) 1: the eyes', 2: his hands'
 struct Shown {
+    NearShift shift;
     bool valid = false, drawn = false, wrist = false, laser = false, ui = false;
     bool hands = false;  // (docs/VR_HANDS_LAYER_PLAN.md) the hands layer's images released with it: shown again unturned
     vr::xr::Views views;
@@ -869,6 +881,7 @@ struct Job {
     vr::xr::Views views;
     bool drawn = false, eyes = false, panel = false, wheel = false, wrist = false, laser = false, ui = false;
     bool hands = false;  // (docs/VR_HANDS_LAYER_PLAN.md step 3) the hands layer's images written this frame
+    int nearImages = 0;      // (g_nearAcquired)
     bool handsShow = false;  // (g_handsShow) and both halves written: the layer shown
     uint64_t written = 0;    // (xr_queue) the value the frame's writes into the images signal (0: none to wait for)
     vr::xr::Quad panelQuad, wheelQuad, uiQuad;
@@ -924,6 +937,8 @@ void end(const Job& j, float& queueMs, float& releaseMs, float& submitMs) {
         xs().release(vr::xr::Session::kHands);
         if (!vr::xr::hands_shared()) xs().release(vr::xr::Session::kHands + 1);
     }
+    if (j.nearImages & 1) xs().release(vr::xr::Session::kNear);
+    if (j.nearImages & 2) xs().release(vr::xr::Session::kNearHands);
     const auto released = std::chrono::steady_clock::now();
     vr::xr::Quad panel = j.panelQuad, wheel = j.wheelQuad, ui = j.uiQuad;
     note_margin(xs().predicted_display_time(), false);
@@ -1106,7 +1121,8 @@ void lock_to_headset() {
 // half the rate) is not a miss. Counted by the predicted display times alone, the planner's own gaps counted, and the
 // hold they started left misses of its own (the audit): the hold never ended
 bool g_plannedGap = false;
-bool g_gridAnchored = false;  // (2026-12-13, Quest 3) the grid follows the runtime's frames: note_display moves it no more
+bool g_gridAnchored = false;  // (2026-12-13, Quest 3; 2026-12-20, Steam Frame - Native) the grid follows the runtime's
+                              // frames: note_display moves it no more
 // (2026-12-02, a PS VR2 player's logs: Capped 90 went to its even half 3 to 5 times a session, each right after a shader
 // or pipeline made, a save state loaded, the menu or an event starting, for 5, 10, then 20 s) a late frame of no normal
 // play is not counted toward Capped's even half: the game stood still in it (its steps 0 or not known: a load, a pause),
@@ -1149,9 +1165,9 @@ bool note_display(XrTime shown, XrTime last, double gameSteps = -1) {
         interp::note_vr_missed_refresh(play);
         return true;
     }
-    // (2026-12-13, Quest 3) as paced by the runtime above: the anchor puts the grid where the runtime's frames are, each
-    // frame. Half a refresh later, the next frame's anchor took it back: a hitch and nothing else (a Quest 3S player's
-    // log: 17 in 2 minutes)
+    // (2026-12-13, Quest 3; 2026-12-20, Steam Frame - Native) as paced by the runtime above: the anchor puts the grid
+    // where the runtime's frames are, each frame. Half a refresh later, the next frame's anchor took it back: a hitch and
+    // nothing else (a Quest 3S player's log: 17 in 2 minutes; a Steam Frame player's: 12 in about 3)
     if (g_gridAnchored) return false;
     const double refresh = 1e9 / hz, expected = 1e9 / double(fps);
     // only while the game keeps its rate, a whole number of refreshes a frame: at 90 fps the game drew 60 (frames 1 and
@@ -1746,6 +1762,12 @@ void device_ready() {
         const uint32_t w = std::max(64u, uint32_t(std::lround(float(xs().recommended_width()) * headsetRes * fovScale)));
         const uint32_t h = std::max(64u, uint32_t(std::lround(float(xs().recommended_height()) * headsetRes * fovScale)));
         vr::set_picture_size(w, h);
+        // (docs/VR_UPSCALING.md "Textures for the enlarged picture") on by default there
+        if (vr::quest3_family() && vr::config().sharpTextures) {
+            const int steps = vr::picture_detail::texture_steps(float(w), float(xs().recommended_width()) * fovScale);
+            g_textureDetailBias.store(vr::picture_detail::texture_bias(steps), std::memory_order_relaxed);
+            LOG("[vr] textures for the enlarged picture: %.2f of a level finer (vr.sharpTextures)", steps / 16.0);
+        }
         LOG("[vr] headset resolution %.0f%% of the runtime's %ux%u: eye pictures %ux%u%s", double(headsetRes * 100),
             xs().recommended_width(), xs().recommended_height(), w, h,
             vr::kPcVrBuild ? " (the headset's images the same size)" : " (upscaled into its images)");
@@ -1796,6 +1818,7 @@ uint64_t g_slotHolds = 0, g_slotHoldFills = 0;
 uint64_t g_gapHist[7] = {};
 double g_lateWallMs = 0, g_lateCpuMs = 0, g_onWallMs = 0, g_onCpuMs = 0;
 uint64_t g_lateN = 0, g_onN = 0;
+bool near_head_on();
 bool wait_overlap_wanted() {
     static const bool v = [] {
         const char* e = std::getenv("WWHD_VR_WAIT_OVERLAP");
@@ -2009,7 +2032,10 @@ void frame_begin() {
                                      xs().waited_at().time_since_epoch()).count();
         const int64_t display = int64_t(xs().predicted_display_time());
         const int64_t offset = g_release.update(display - released, int64_t(xs().refresh_period()));
-        g_gridAnchored = work_fills_on() && questAnchor;
+        // (2026-12-20, GitHub issue #5, a Steam Frame player's 1.0.0 log: "moved half a refresh later" 12 times in about
+        // 3 minutes at a steady 45 fps, no frame late) Steam Frame - Native anchors its grid too (b8270a6a), so the
+        // half-refresh move is skipped there as on a Quest 3: the next anchor took it back, a hitch each time
+        g_gridAnchored = questAnchor && (work_fills_on() || vr::kSteamFrameNativeBuild);
         const int64_t earlier = work_fills_on() ? int64_t(g_startLead.ms) * 1'000'000 : 0;
         gx2::anchor_vsync_grid(std::chrono::steady_clock::time_point(
             std::chrono::nanoseconds(display - offset - runtime_pacing_lead_ns() - earlier)));
@@ -2058,7 +2084,7 @@ void frame_begin() {
         }
         const bool synthesis = xs().has_synthesis_swapchains() && !vr_framesynth::held();
         // (Head movement smoothing and the turn's near-field hold took each eye's depth here too: removed 2026-12-03)
-        vr_framesynth::set_active(synthesis || xs().depth_submission());
+        vr_framesynth::set_active(synthesis || xs().depth_submission() || near_head_on());
         // (only while frames carry the motion vectors: menus and loading screens have none, and keep vr.frameRate)
         interp::set_vr_frame_mode(testRate >= 0 ? testRate
                                   : synthesis && vr_framesynth::carrying() ? int(vr::FrameRate::Half)
@@ -2211,6 +2237,7 @@ bool ensure_swapchain(int index, uint32_t width, uint32_t height, Ensure&& ensur
         const auto uploadQueueLock = texture_pack_queue_lock();
         vkDeviceWaitIdle(R.device);
         if (index == vr::xr::Session::kPanel) destroy_panel_views();
+        if (index == vr::xr::Session::kNear || index == vr::xr::Session::kNearHands) vr_genframe::forget_targets(sc.images);
         LOG("[vr] swapchain %d made again at %ux%u (was %ux%u): the old images idle first", index, width, height,
             sc.width, sc.height);
     }
@@ -2598,6 +2625,12 @@ VkExtent2D eye_part_rect(int eye, const vr::xr::EyeView& ev, const vr::xr::Swapc
                       uint32_t(ev.rectHeight) <= sc.height;
     return {part ? uint32_t(ev.rectWidth) : sc.width, part ? uint32_t(ev.rectHeight) : sc.height};
 }
+// (docs/VR_NEAR_HEAD_CORRECTION.md) his hands' layer's images as written this frame, for near_record
+struct NearHands {
+    VkImage image[2] = {};
+    uint32_t x[2] = {}, width = 0, height = 0;
+};
+void near_record(VkCommandBuffer cmd, const VkImage (&targets)[2], const NearHands& hands, bool eyepiece);
 void record_eyes(VkCommandBuffer cmd) {
     if (!g_frame || !g_shouldRender || stereo::frame.mode != stereo::XR) return;
     update_dynamic_resolution();
@@ -2647,7 +2680,9 @@ void record_eyes(VkCommandBuffer cmd) {
         // synthesis (its swapchains: motion vectors each frame), or DLSS
         if (motion_pass::on())
             motion_pass::set_needed(choice.sgsr2 || (xs().has_synthesis_swapchains() && !vr_framesynth::held()) ||
-                                    motion_pass::dlss_runs());
+                                    motion_pass::dlss_runs()),
+                motion_pass::set_only_moving(!choice.sgsr2 && !motion_pass::dlss_runs() &&
+                                             xs().has_synthesis_swapchains() && !vr_framesynth::held());
         struct Upscale { bool sgsr1, sgsr2, fsr1, cas, superResolution; float sharpness, fsrSharpness, casSharpness; bool casFxaa; };
         return Upscale{choice.sgsr1, choice.sgsr2, choice.fsr1, choice.cas, choice.superResolution, c.upscaleSharpness,
                        c.fsrSharpness, c.casSharpness, c.casFxaa};
@@ -2671,10 +2706,13 @@ void record_eyes(VkCommandBuffer cmd) {
     // all of it, 1 / 0.75^2 = 1.78 times the pixels the narrowed field has at the runtime's pixels per degree (a Quest
     // 3S player's log: the eyes' pass 7.4-7.9 ms of the GPU's 19.5 a frame, two 1680x1760 images). Now CAS writes only
     // the part of each image the narrowed field needs at that density (its top left; 1260x1320 at 0.75) and only that
-    // part is sent (the frame's eye rect, as with Super Resolution's picture at its own size). Not with the runtime's
-    // frame synthesis (its motion and depth images are the whole image's size)
+    // part is sent (the frame's eye rect, as with Super Resolution's picture at its own size). Not while the runtime's
+    // frame synthesis is used (its motion and depth images are the whole image's size). (2026-12-24) Held, it carries
+    // nothing: as with it off. It was left out there too, so a Quest 3's defaults (Auto, held at Capped 30 on 90 Hz)
+    // wrote 1.78 times the pixels that Off did
+    const bool synthesisUsed = xs().has_synthesis_swapchains() && !vr_framesynth::held();
     const float fovScale = vr::fov_scale();
-    const bool fovPart = upscale.cas && !eyepiece && fovScale < 1.0f && !xs().has_synthesis_swapchains();
+    const bool fovPart = upscale.cas && !eyepiece && fovScale < 1.0f && !synthesisUsed;
     for (int eye = 0; eye < 2; ++eye) {
         Surface* scan = eyes[eye]->scan.get();
         const auto& sc = xs().swapchain(eye);
@@ -2733,7 +2771,7 @@ void record_eyes(VkCommandBuffer cmd) {
         blit.dstOffsets[1] = {int32_t(sc.width), int32_t(sc.height), 1};
         const int32_t pw = blit.srcOffsets[1].x, ph = blit.srcOffsets[1].y;
         const bool native = nativePicture && upscale.superResolution && !eyepiece && pw > 0 && ph > 0 &&
-                            uint32_t(pw) <= sc.width && uint32_t(ph) <= sc.height && !xs().has_synthesis_swapchains();
+                            uint32_t(pw) <= sc.width && uint32_t(ph) <= sc.height && !synthesisUsed;
         if (native) {
             blit.dstOffsets[1] = {pw, ph, 1};
             g_eyeRect[eye][0] = pw, g_eyeRect[eye][1] = ph;
@@ -2876,6 +2914,7 @@ void record_eyes(VkCommandBuffer cmd) {
     // and crops line up), sent over the eyes' layer with the frame
     g_handsRecorded = false;
     g_handsShow = false;
+    NearHands nearHands;
     {  // (diagnostics) this frame's hands images, and whether they go out (HandsMiss)
         Surface *d0 = hands_layer_drawn(0), *d1 = hands_layer_drawn(1);
         if (d0 || d1) {
@@ -3007,6 +3046,8 @@ void record_eyes(VkCommandBuffer cmd) {
             xs().set_hands_rect(int(handsW), int(handsH));
             g_handsRecorded = true;
             g_handsShow = written || swapchainTest == 2;
+            for (int e = 0; e < 2; ++e) nearHands.image[e] = hi[e], nearHands.x[e] = shared ? uint32_t(e) * (xs().swapchain(vr::xr::Session::kHands).width / 2) : 0;
+            nearHands.width = handsW, nearHands.height = handsH;
             if (!written) ++g_handsMiss.passFailed;
         } else {
             ++g_handsMiss.noImage;
@@ -3200,6 +3241,7 @@ void record_eyes(VkCommandBuffer cmd) {
     }
     // each eye's motion vectors and depth for the runtime (docs/VR_FRAME_SYNTHESIS.md), when it takes them
     if (vr_framesynth::active()) vr_framesynth::record(cmd);
+    near_record(cmd, targets, nearHands, eyepiece);
     // (docs/VR_EYE_PROJECTION.md) the game's UI layer's picture into its quad's image (each eye with its own projection)
     g_uiRecorded = false;
     if (Surface* ui = ui_layer_image(); ui && ensure_swapchain(vr::xr::Session::kUi, ui->extent.width, ui->extent.height,
@@ -3446,6 +3488,110 @@ bool end_before_window() {
     ++g_delivery.endedFirst;
     return true;
 }
+// each eye at the offset this frame's eye passes used from the head `v` has (frame_end)
+void eyes_as_drawn(vr::xr::Views& v) {
+    if (stereo::frame.mode != stereo::XR || !(stereo::frame.eyeOffset[0] < 0) || !(stereo::frame.eyeOffset[1] > 0)) return;
+    const float scale = vr::world_scale();
+    if (scale > 0)
+        for (int e = 0; e < 2; ++e) v.eye[e].pose = vr::eye_pose(v.head, stereo::frame.eyeOffset[e] / scale);
+}
+// (docs/VR_NEAR_HEAD_CORRECTION.md) Near-Object Head Correction: by its setting alone, on any headset (2026-12-24, the
+// owner; a Quest 3 or 3S only before), the runtime's frame synthesis not in use (it moves near things itself). It draws only
+// where the last frame is sent again (near_record: low_rate_repeats), whichever way this headset's fills are timed
+bool near_head_on() {
+    return vr::config().nearHeadCorrection != vr::near_head::Mode::Off &&
+           !(xs().has_synthesis_swapchains() && !vr_framesynth::held());
+}
+// One version of this frame's pictures, for the last refresh of its slot, drawn with the frame's own commands: near things
+// where the eyes will be then, the direction left to the headset as always. No frame is sent for it: the slot hold
+// (frame_begin) and the stick turn's fills send the last frame again as before, and show it if theirs is that refresh
+void near_record(VkCommandBuffer cmd, const VkImage (&targets)[2], const NearHands& hands, bool eyepiece) {
+    static vr::near_head::Moving moving;
+    g_nearDrawn = {};
+    g_nearAcquired = 0;
+    if (!near_head_on() || eyepiece) return;
+    const bool full = vr::config().nearHeadCorrection == vr::near_head::Mode::Full;
+    const VkFormat format = VkFormat(xs().swapchain(0).format);
+    if (!vr_genframe::near_prepare(format, full)) return;
+    const double hz = xs().refresh_rate();
+    const int fps = interp::mode() == 1 ? interp::output_fps() : 30;
+    const XrDuration period = xs().refresh_period();
+    const int refresh = low_rate_repeats(hz, fps);
+    if (refresh <= 0 || period <= 0) return;
+    vr::xr::Views from, located;
+    const float scale = vr::world_scale();
+    if (!(scale > 0) || !vr::views(g_frameViews, from) || !from.valid) return;
+    eyes_as_drawn(from);
+    // the eyes on that refresh, as the headset predicts them now
+    if (!xs().locate_views(xs().predicted_display_time() + refresh * period, located) || !located.valid) return;
+    float eyeX[2];
+    vr::xr::Views at = vr::as_rendered(located, eyeX);
+    eyes_as_drawn(at);
+    NearShift out;
+    vr_genframe::NearVersion versions[2];
+    float most = 0;
+    out.head = at.head.position;
+    for (int e = 0; e < 2; ++e) {
+        out.eye[e] = at.eye[e].pose.position;
+        const vr::Vec3 o = vr::rotate(vr::conjugate(from.eye[e].pose.orientation), at.eye[e].pose.position - from.eye[e].pose.position);
+        versions[e].source = e;
+        versions[e].eye[0] = o.x, versions[e].eye[1] = o.y, versions[e].eye[2] = o.z;
+        most = std::max(most, vr::length(o));
+    }
+    if (!moving.update(most)) return;
+    // each eye's depth: the world's own where his hands are a layer of their own, else its scene depth
+    const bool withHands = g_handsRecorded && g_handsShow;
+    vr_genframe::NearSource eyes[2], his[2];
+    for (int e = 0; e < 2; ++e) {
+        auto& s = eyes[e];
+        if (!vr_framesynth::last_depth(e, s.depth, s.slice, s.projA, s.projB, s.halfZ)) return;
+        s.projB /= scale;
+        const vr::Fov& f = from.eye[e].fov;
+        s.tanLeft = std::tan(f.left), s.tanRight = std::tan(f.right), s.tanUp = std::tan(f.up), s.tanDown = std::tan(f.down);
+        const auto& sc = xs().swapchain(e);
+        const VkExtent2D part = eye_part_rect(e, vr::xr::EyeView{}, sc);
+        s.image = targets[e], s.imageWidth = sc.width, s.imageHeight = sc.height, s.width = part.width, s.height = part.height;
+        if (withHands) {
+            Surface *link = nullptr, *world = nullptr;
+            if (!hands_layer_depths(e, link, world) || !hands.image[e]) return;  // (both or neither: they show as one)
+            const auto& hs = xs().swapchain(vr::xr::Session::kHands + (vr::xr::hands_shared() ? 0 : e));
+            his[e] = s;
+            s.depth = world, s.slice = 0;
+            his[e].depth = link, his[e].slice = 0;
+            his[e].image = hands.image[e], his[e].imageWidth = hs.width, his[e].imageHeight = hs.height;
+            his[e].x = hands.x[e], his[e].width = hands.width, his[e].height = hands.height;
+        }
+    }
+    // both eyes side by side; the image kept while large enough
+    const auto draw = [&](int index, const vr_genframe::NearSource (&sources)[2], bool opaque) {
+        const uint32_t w = std::max(sources[0].width, sources[1].width), h = std::max(sources[0].height, sources[1].height);
+        const auto& sc = xs().swapchain(index);
+        const uint32_t makeW = sc.handle ? std::max(sc.width, w * 2) : w * 2, makeH = sc.handle ? std::max(sc.height, h) : h;
+        if (!ensure_swapchain(index, makeW, makeH, [&] { return xs().ensure_near(index, makeW, makeH); })) return false;
+        const VkImage image = xr_queue::acquire(index);
+        if (!image) return false;
+        g_nearAcquired |= index == vr::xr::Session::kNear ? 1 : 2;
+        for (int e = 0; e < 2; ++e) {
+            versions[e].x = uint32_t(e) * w, versions[e].y = 0;
+            (index == vr::xr::Session::kNear ? out.parts.eyeX : out.parts.handsX)[e] = int(versions[e].x);
+        }
+        out.parts.hands |= index == vr::xr::Session::kNearHands;
+        return vr_genframe::near_draw(cmd, full, opaque, sources, versions, 2, image, format, sc.width, sc.height);
+    };
+    end_encoder();
+    const auto time = gpu_begin_step_scope(5, {eyes[0].width, eyes[0].height});
+    const bool drawn = draw(vr::xr::Session::kNear, eyes, true) && (!withHands || draw(vr::xr::Session::kNearHands, his, false));
+    gpu_end_feedback_scope(time);
+    if (!drawn) return;
+    out.refresh = refresh, out.hands = withHands;
+    g_nearDrawn = out;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("[vr] near-object head correction: on, %s (one version of each picture, shown by the frames already sent again; vr.nearHeadCorrection off, basic or full)",
+            full ? "full" : "basic");
+    }
+}
 void frame_end() {
     if (!g_frame) return;
     g_frame = false;
@@ -3471,11 +3617,7 @@ void frame_end() {
     // swap before from frame_begin's located eyes). The views' own eye offsets come from the game thread's locate;
     // a runtime whose eye positions move between two locates (an eye-tracked IPD) would otherwise be reprojected
     // from eyes the picture was not drawn from
-    if (views && stereo::frame.mode == stereo::XR && stereo::frame.eyeOffset[0] < 0 && stereo::frame.eyeOffset[1] > 0) {
-        const float scale = vr::world_scale();
-        if (scale > 0)
-            for (int e = 0; e < 2; ++e) v.eye[e].pose = vr::eye_pose(v.head, stereo::frame.eyeOffset[e] / scale);
-    }
+    if (views) eyes_as_drawn(v);
     // (a Quest, no views at all, a long tracking loss: the frame keeps the last submitted views, which the runtime reprojects to
     // the head, rather than going out without its picture layer, a blank flash in the headset)
     if (g_recorded && !views && xs().quest() && g_shown.valid && g_shown.drawn) {
@@ -3537,6 +3679,8 @@ void frame_end() {
     job.panel = g_panelRecorded, job.wheel = g_wheelRecorded, job.wrist = g_wristRecorded, job.laser = g_laserRecorded;
     job.hands = g_handsRecorded && g_recorded && views;
     job.handsShow = g_handsShow;
+    job.nearImages = g_recorded ? g_nearAcquired : 0;
+    g_nearAcquired = 0;
     job.written = g_frameWritten;
     g_frameWritten = 0;
     g_handsRecorded = g_handsShow = false;
@@ -3587,6 +3731,8 @@ void frame_end() {
     g_shown.laser = g_laserRecorded;
     g_shown.ui = job.ui;
     g_shown.hands = job.hands && job.handsShow;
+    g_shown.shift = views && g_recorded && g_nearDrawn.hands == g_shown.hands ? g_nearDrawn : NearShift{};
+    g_nearDrawn = {};
     g_shown.uiQuad = job.uiQuad;
     for (int i = 0; i < vr::kWristPanels; ++i) g_shown.wristQuads[i] = g_wrist[i];
     for (int i = 0; i < 4; ++i) g_shown.laserQuads[i] = g_laser[i];
@@ -3731,6 +3877,16 @@ bool show_again(bool motion, int step, bool sure) {
     // heading in the game being the mapping's heading plus the head's tracked yaw, an image drawn at heading h0 shown at
     // h0 + w dt is the same as one submitted turned by -w dt in the tracking space)
     vr::xr::Views views = g_shown.views;
+    // (docs/VR_NEAR_HEAD_CORRECTION.md) the version drawn for this refresh, at the eyes it was drawn for: what this frame
+    // shows, never whether or when it is sent
+    const vr::xr::Session::NearParts* parts = nullptr;
+    if (xs().refresh_period() > 0 &&
+        vr::near_head::shows_shift(double(rtShown - g_shown.shownAt) / double(xs().refresh_period()), g_shown.shift.refresh)) {
+        parts = &g_shown.shift.parts;
+        views.head.position = g_shown.shift.head;
+        for (int e = 0; e < 2; ++e) views.eye[e].pose.position = g_shown.shift.eye[e];
+    }
+    const vr::xr::Views handsViews = views;  // (not turned with the stick)
     if (motion) {
         const XrDuration period = xs().refresh_period();
         const double dt = step > 0 && period > 0 && turn_step_clock()
@@ -3760,7 +3916,7 @@ bool show_again(bool motion, int step, bool sure) {
     end_thread::note_margin(rtShown, true);
     xs().end_frame(views, g_shown.drawn, &panel, &wheel, g_shown.wrist ? g_shown.wristQuads : nullptr,
                    g_shown.wrist ? vr::kWristPanels : 0, g_shown.laser ? g_shown.laserQuads : nullptr, g_shown.laser ? 4 : 0,
-                   g_shown.ui ? &ui : nullptr, g_shown.hands ? &g_shown.views : nullptr);
+                   g_shown.ui ? &ui : nullptr, g_shown.hands ? &handsViews : nullptr, parts);
     {  // (g_delivery) the fill's own calls
         const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const double j = ms(fillStart, fillJoined), w = ms(fillJoined, fillBegun), e = ms(fillBegun, std::chrono::steady_clock::now());

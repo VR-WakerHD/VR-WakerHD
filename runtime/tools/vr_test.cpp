@@ -1413,6 +1413,17 @@ static void test_config() {
     CHECK(Config{}.fieldOfView == (quest_headset() ? 0.75f : 1.0f));
     CHECK(from_saved({{"vr.fieldOfView", "0.8"}}).fieldOfView == 0.8f);
     CHECK(from_saved({{"vr.fieldOfView", "0.5"}}).fieldOfView == 0.75f && from_saved({{"vr.fieldOfView", "1.4"}}).fieldOfView == 1.0f);
+    // Head correction (a settings file key only): off by default, each choice kept through a save
+    CHECK(from_saved({}).nearHeadCorrection == near_head::Mode::Off);
+    for (const auto m : {near_head::Mode::Off, near_head::Mode::Grid, near_head::Mode::Full}) {
+        Config h;
+        h.nearHeadCorrection = m;
+        CHECK(from_saved(to_kv(h)).nearHeadCorrection == m);
+    }
+    CHECK(from_saved({{"vr.format", "40"}, {"vr.nearHeadCorrection", "basic"}}).nearHeadCorrection == near_head::Mode::Grid);
+    // format 40: on in an older save, from its default or the menu it had for a day, goes off (nothing in the menu to)
+    for (const char* v : {"grid", "basic", "full"})
+        CHECK(from_saved({{"vr.format", "39"}, {"vr.nearHeadCorrection", v}}).nearHeadCorrection == near_head::Mode::Off);
     CHECK(from_saved({{"vr.format", "23"}, {"vr.moveDirection", "head"}}).moveDirection == MoveDirection::Head);
     CHECK(from_saved({{"vr.format", "25"}, {"vr.moveDirection", "hand"}}).moveDirection == MoveDirection::Head);
     CHECK(from_saved({{"vr.format", "26"}, {"vr.moveDirection", "hand"}}).moveDirection == MoveDirection::LeftHand);
@@ -4936,6 +4947,45 @@ static void test_upscaling() {
 
 // VR frame synthesis (docs/VR_FRAME_SYNTHESIS.md): the backend per runtime, the depth planes recovered from the game's
 // projection, and the motion pass's values turned into the runtimes' convention (current - previous, Vulkan NDC)
+// the camera's motion for the pixels the motion pass left at zero (vr::framesynth::camera_fill): world points seen by an
+// eye of a turning and moving head, against the same points projected by the frame before's camera
+static void test_camera_fill() {
+    using namespace vr;
+    const float deg = 3.14159265f / 180.0f;
+    auto turn = [&](float yaw, float pitch) {
+        return normalize(Quat{0, std::sin(yaw * deg / 2), 0, std::cos(yaw * deg / 2)} *
+                         Quat{std::sin(pitch * deg / 2), 0, 0, std::cos(pitch * deg / 2)});
+    };
+    const Fov f{-45.9f * deg, 32.2f * deg, 35.9f * deg, -47.0f * deg};
+    const float l = std::tan(f.left), r = std::tan(f.right), up = std::tan(f.up), down = std::tan(f.down);
+    const float nearZ = 3, e = -3.24f;
+    const Pose prev{turn(40, -5), {100, 50, -200}}, cur{turn(44, -3), {104, 51, -190}};
+    for (float farZ : {160000.0f, std::numeric_limits<float>::infinity()}) {
+        framesynth::CameraFill c;
+        CHECK(framesynth::camera_fill(cur, prev, e, f, nearZ, farZ, c));
+        for (float z : {60.0f, 900.0f, 100000.0f})
+            for (float u : {0.2f, 0.5f, 0.8f})
+                for (float v : {0.3f, 0.7f}) {
+                    const float tx = l + (r - l) * u, ty = up + (down - up) * v;
+                    const Vec3 world = cur.position + rotate(cur.orientation, Vec3{tx * z + e, ty * z, -z});
+                    const Vec3 q = rotate(conjugate(prev.orientation), world - prev.position) - Vec3{e, 0, 0};
+                    const float px = (q.x / -q.z - l) / (r - l) * 2 - 1, py = (up - q.y / -q.z) / (up - down) * 2 - 1;
+                    const float depth = (1 / z - 1 / nearZ) / ((std::isinf(farZ) ? 0.0f : 1 / farZ) - 1 / nearZ);
+                    float x = 0, y = 0;
+                    framesynth::camera_fill_motion(c, u, v, depth, x, y);
+                    CHECK(std::fabs(x - (u * 2 - 1 - px)) < 1e-3f && std::fabs(y - (v * 2 - 1 - py)) < 1e-3f);
+                }
+    }
+    framesynth::CameraFill c;
+    float x = 1, y = 1;
+    CHECK(framesynth::camera_fill(cur, cur, e, f, nearZ, 160000.0f, c));  // a still camera: no motion
+    framesynth::camera_fill_motion(c, 0.3f, 0.6f, 0.99f, x, y);
+    CHECK(std::fabs(x) < 1e-5f && std::fabs(y) < 1e-5f);
+    CHECK(!framesynth::camera_fill({turn(80, 0), {}}, {turn(40, 0), {}}, e, f, nearZ, 160000.0f, c));  // a snap turn
+    CHECK(c.invNear == 0);
+    framesynth::camera_fill_motion(c, 0.3f, 0.6f, 0.99f, x, y);
+    CHECK(x == 0 && y == 0);
+}
 static void test_frame_synthesis() {
     using namespace vr::framesynth;
     Caps quest; quest.ext = quest.fb = quest.depth = true; quest.standalone = true;   // Meta's runtime
@@ -7188,6 +7238,7 @@ int main() {
     test_true_size();
     test_upscaling();
     test_frame_synthesis();
+    test_camera_fill();
     test_conversion();
     test_angles();
     test_projection();

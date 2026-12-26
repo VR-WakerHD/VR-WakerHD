@@ -937,6 +937,14 @@ extern "C" void hook_025071FC(Cpu* c) {
     }
 }
 
+// daPy_Delete (vr_hooks.cpp hook_0240EE28): the Link kept above is gone, his memory soon another's (a stage change). Until a
+// new one's first step there is none: no action, not aiming, not in the ship
+namespace mods {
+void camera_link_deleted(uint32_t link) {
+    g_link.compare_exchange_strong(link, 0, std::memory_order_relaxed);
+}
+}  // namespace mods
+
 // daPy_Execute: Link (left click mapping, traces)
 namespace mods { void link_executed(uint32_t link); }  // turbo.cpp: control traces
 extern "C" void hook_0240EBB0(Cpu* c) {

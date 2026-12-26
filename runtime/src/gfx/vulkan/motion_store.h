@@ -124,6 +124,13 @@ public:
         bytes_ = total;
         return s;
     }
+    // render thread, after end_frame and before begin_frame: no previous frame (the store pauses: what it holds would be
+    // an old frame's once it is used again)
+    void forget() {
+        prevDraws_ = 0;
+        prevSeen_.clear();
+        bytes_ = 0;
+    }
     uint32_t draws() const { return draws_; }      // this frame's draws so far (the next capacity's base)
     uint64_t beyond() const { return beyond_; }    // draws past a frame's capacity, ever
     size_t bytes() const { return bytes_; }     // the previous frame's kept bytes

@@ -29,6 +29,7 @@
 #endif
 #include "graphic_pack_hash.h"
 #include "gfx/area_sample.h"
+#include "gfx/effect_early_out.h"
 #include "gfx/sampler_lod_bias.h"
 #include "gfx/sharp_text.h"
 #include "gfx/renderer.h"
@@ -821,6 +822,20 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
             fprintf(stderr, "[vulkan] pixel shader %08X: the AO pass's early return not added (not the expected code)\n",
                     address);
     }
+    // (VR fork, gfx/effect_early_out.h) the sun shadow mask and the bloom extract return at once while the sun's shadows or
+    // the bloom are off in the headset (draw.cpp sets the uniforms). Not the shadow twins' translation of the mask
+    if (!vertex && !shader.shadowTwin && ::gfx::program_kind(program, size, false) == ::gfx::ProgramKind::SunShadowMask) {
+        shader.litReturn = ::gfx::early_out::sun_mask(shader.glsl);
+        if (!shader.litReturn)
+            fprintf(stderr, "[vulkan] pixel shader %08X: the sun shadow mask's early return not added (not the expected code)\n",
+                    address);
+    }
+    if (!vertex && size == 656 && ::gfx::program_kind(program, size, false) == ::gfx::ProgramKind::BloomChain) {
+        shader.bloomExtract = true;
+        if (!::gfx::early_out::bloom_extract(shader.glsl))
+            fprintf(stderr, "[vulkan] pixel shader %08X: the bloom extract's early return not added (not the expected code)\n",
+                    address);
+    }
     // (diagnostics) WWHD_VK_DUMP_GLSL=1: each translated program's GLSL, once, to captures/glsl/ (vs- or ps-<address>,
     // "-bloom" for the bloom chain's: docs/VR_SCREEN_EFFECTS.md)
     if (static const bool dumpGlsl = getenv("WWHD_VK_DUMP_GLSL") && !strcmp(getenv("WWHD_VK_DUMP_GLSL"), "1"); dumpGlsl) {
@@ -886,7 +901,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
             bool accepted=!replacement.empty()&&!original.empty()&&
                 mods::cemu::compatible_shader_interface(original,replacement,error);
             if(accepted && key_verify_rate()) shader.translatedGlsl=shader.glsl;
-            if(accepted) { shader.glsl=std::move(custom); shader.gatherUnits=0; shader.edgeBlur=false; shader.fullShadow=0; }  // its own uniforms
+            if(accepted) { shader.glsl=std::move(custom); shader.gatherUnits=0; shader.edgeBlur=false; shader.fullShadow=0; shader.litReturn=false; shader.bloomExtract=false; }  // its own uniforms
             if(error.empty()&&!accepted)error=originalError.empty()?"Shader compilation failed":originalError;
             mods::cemu::report_shader(packBase,packAux,vertex,accepted,error);
             fprintf(stderr,"[cemu-pack] %016llx_%016llx_%s %s%s\n",

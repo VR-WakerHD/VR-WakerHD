@@ -53,6 +53,11 @@ where the session has frame synthesis swapchains (a Quest, the Steam Frame with 
 `[vr] Auto Mode frame synthesis hold: on (the game at N fps ...)` / `off (...)`, with `[vr frame synthesis] held: Auto
 Mode, ...` and `[vr] refresh filling: on (frame synthesis held ...)`.
 
+**The motion pass's depth (2026-12-19).** It tests the scene's depth (equal) and never writes it, so it no longer stores it
+(`VK_ATTACHMENT_STORE_OP_NONE`, Vulkan 1.3 core): a tiled GPU wrote the full-size depth back to memory each frame. With
+`WWHD_VK_GPU_PASS_TIMESTAMPS` the pass now has a GPU time of its own (`motion pass`), and the scopes past the 12 listed are
+summed (`[vulkan GPU scope others]`): neither was in the log before, only in the frame's sum.
+
 ## The data (from the specs and Meta's XrSpaceWarp sample)
 - One struct per projection **view** (eye): `XrFrameSynthesisInfoEXT` or `XrCompositionLayerSpaceWarpInfoFB`, with a
   motion vector subimage, a depth subimage, `minDepth`/`maxDepth` (0, 1), `nearZ`/`farZ` (positive metres; infinite
@@ -103,6 +108,22 @@ Per eye, into the session's swapchain images (acquired, written, released before
 - **Motion:** the motion target's `(prev - cur) * 0.5` in the game's clip space turned into `cur - prev` in Vulkan NDC:
   x times -2, y times +2 when the game's viewport flips y (it does: negative height), else -2
   (`vr::framesynth::motion_scale`). Non-finite values become 0. Nearest sampling (no blending across edges).
+- **What has no motion of its own follows the camera (2026-12-22, untested in a headset).** A Quest 3 player (Capped 36 at 72
+  Hz, frame synthesis on): the world shook when they looked around. The runtime's vectors hold the head's movement, so
+  the zero left where the motion pass drew nothing says "moved with the head": each synthesized frame turned those
+  pixels with it, and the next real one put them back. That log had 0.0 background draws a frame (the sky, the sea) and
+  up to 1677 batched draws, which the pass leaves out. The export now gives a pixel at exactly zero the still world's
+  motion, from its scene depth and the two frames' game cameras (`vr::framesynth::camera_fill`, the camera carried in the
+  frame's views, `xr::Views::game`: walking, the stick's turn and the boat are in it). None after a cut, through the
+  telescope, or without both cameras. The log: `[vr frame synthesis] camera motion filled in (10 s): ...`.
+  `WWHD_VR_SYNTH_CAMERA_FILL=0`: as before. Moving batched objects still get only the camera's part.
+- **Only what moves (2026-12-22, untested in a headset).** The same log had the motion pass at 7 to 16 ms of the GPU a frame
+  (13.7 of 31.6 in the heavy places). A draw whose vertex data changed only as the camera's move changes it stood still in
+  the world (`motion_static.h`), and the export gives its pixels that motion anyway, so it is left out; so is one without a
+  previous frame (it wrote zero). Drawn as before: anything that moved, an animated joint, a changed mesh, a vertex shader
+  reading a texture, data that changed in a way not known. Only while the runtime's frame synthesis is all that uses the
+  motion (not SGSR2 or DLSS), and only in frames whose camera motion is filled in. No pacing code is touched. The log:
+  `[motion] only what moves, draws a frame: ...`. `WWHD_VK_MOTION_ONLY_MOVING=0`: every draw, as before.
 - `appSpaceDeltaPose` is identity: the motion vectors carry the locomotion (the game's camera holds it), and the
   background draws give the sky its motion.
 - A frame shown again (the keep-alive submit) carries none; a frame without scene depth (menus, loading) carries none.

@@ -19,6 +19,7 @@
 #include "../platform/quest_theater.h"
 #include "vr_dynres.h"
 #include "vr_handheld.h"
+#include "vr_near_head.h"
 #include "vr_headset.h"
 #include "vr_god_hands.h"
 #include "vr_framesynth.h"
@@ -134,9 +135,10 @@ inline int supported_refresh_rate(float hz) {
 // 37: the Cyclos Hands' defaults the owner's settings (grab distance, selection forgiveness, throw, slap and thrust);
 // 38: frame synthesis Auto by default on a Quest 3 and Quest 3S (Off before);
 // 39: the blade's and hands' push defaults the owner's (strength 100, softness 0.9, slide 3; 2026-12-04);
+// 40: Near-Object Head Correction off in every save (its menu option removed; 2026-12-24);
 // 32: the item wheel by hand
 // 0.35 m ahead of the eyes (0.5 before: "they need to reach too far")
-constexpr int kSettingsFormat = 39;
+constexpr int kSettingsFormat = 40;
 
 // The defaults are the settings the project's VR port was tuned with in the headset (PS VR2, SteamVR; 2026-10-25)
 // Headset resolution's quick choices (the VR menus' buttons beside the slider; 2026-11-09: 0.70 between the 0.65
@@ -259,6 +261,16 @@ struct Config {
     // (2026-12-03, the owner after trying them at 30 fps: "Head movement smoothing, Hold the body while turning, Movement
     // smoothing, all make things worse remove them") removed: vr.headSmoothing, vr.turnNearHold, vr.movementSmoothing
     // (an old value in a settings file is ignored)
+    // Near-Object Head Correction (vr.nearHeadCorrection: off, basic, full; docs/VR_NEAR_HEAD_CORRECTION.md, asked for
+    // 2026-12-24): at 30 fps, near things drawn where the eyes will be on each refresh a picture is shown on. On any
+    // headset, by this setting alone. Off by default (the owner, the same day: the removed Head
+    // movement smoothing, the same method, felt like it fought the head; tried the same day, worse on than off). No menu entry
+    near_head::Mode nearHeadCorrection = near_head::Mode::Off;
+    // A sharper picture on a Quest 3 or 3S (2026-12-24, vr_picture_detail.h), two switches, read at the start; nothing
+    // elsewhere. The textures on there, the foveation off until its GPU cost is measured in a headset (the owner's
+    // choices). No menu entry
+    bool sharpTextures = quest3_family();  // vr.sharpTextures: texture levels for the enlarged picture (docs/VR_UPSCALING.md)
+    bool foveationWholeField = false;  // vr.foveationWholeField: foveation's rings on the whole field (docs/VR_FOVEATION.md)
     // the drawn sword moved in the sword-hand controller's grip space (metres: +x right, +z towards you, along the fist)
     // from the game's grip mirrored onto the hand: its handle had sat a little out of the fist (reported in the
     // headset). Right-handed play only (vr.leftHanded off), where the game's grip is mirrored
@@ -837,6 +849,8 @@ inline const BoolKey kBools[] = {
     {"vr.lensFlare", &Config::lensFlare},
     {"vr.sunShadows", &Config::sunShadows},
     {"vr.casFxaa", &Config::casFxaa},
+    {"vr.sharpTextures", &Config::sharpTextures},
+    {"vr.foveationWholeField", &Config::foveationWholeField},
     {"vr.debugCollision", &Config::debugCollision}, {"vr.batonHands", &Config::batonHands},
     {"vr.batonAutoStart", &Config::batonAutoStart},
     {"vr.texturePacks", &Config::texturePacks},
@@ -914,6 +928,13 @@ inline bool from_kv(Config& c, const std::string& key, const std::string& value)
         return true;
     }
     if (key == "vr.dynamicResolution") return dynres_vr::parse_mode(value.c_str(), c.dynamicResolution);
+    if (key == "vr.nearHeadCorrection") {
+        if (value == "off") c.nearHeadCorrection = near_head::Mode::Off;
+        else if (value == "basic" || value == "grid") c.nearHeadCorrection = near_head::Mode::Grid;
+        else if (value == "full") c.nearHeadCorrection = near_head::Mode::Full;
+        else return false;
+        return true;
+    }
     if (key == "vr.frameSynthesis") {
         if (value == "auto") c.frameSynthesis = framesynth::Mode::Auto;
         else if (value == "off") c.frameSynthesis = framesynth::Mode::Off;
@@ -1223,6 +1244,7 @@ inline std::vector<std::pair<std::string, std::string>> to_kv(const Config& c) {
     out.emplace_back("vr.headset.model", headset_key(c.headsetModel));
     out.emplace_back("vr.eyeCrop", c.eyeCrop == EyeCrop::On ? "on" : c.eyeCrop == EyeCrop::Off ? "off" : "auto");
     out.emplace_back("vr.dynamicResolution", dynres_vr::mode_key(c.dynamicResolution));
+    out.emplace_back("vr.nearHeadCorrection", near_head::mode_key(c.nearHeadCorrection));
     out.emplace_back("vr.frameSynthesis", c.frameSynthesis == framesynth::Mode::Off  ? "off"
                                           : c.frameSynthesis == framesynth::Mode::On ? "on"
                                                                                      : "auto");
@@ -1407,6 +1429,8 @@ inline void migrate_config(Config& c, int savedFormat) {
         take(c.godHandsThrustSpeed, d.godHandsThrustSpeed, {1.6f, 1.1f});
         take(c.godHandsThrustForward, d.godHandsThrustForward, {0.8f});
     }
+    // format 40: Near-Object Head Correction off, whatever was saved: the menu has no option left to turn it off with
+    if (savedFormat < 40) c.nearHeadCorrection = near_head::Mode::Off;
     // format 39 (2026-12-04, the owner: "i want all users to get that out of the box experience"): the push settings still
     // at an earlier default take the owner's (strength 50, and 2.5 of its 0.1-5 scale the day before; softness 0; slide 5);
     // another value chosen stays

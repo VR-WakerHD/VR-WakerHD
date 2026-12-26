@@ -66,6 +66,15 @@ GPU a frame without, 15.1 / 14.3 / 12.8 ms at its levels 1-3. This follows it.
   are shaded in full, a coarse block in them would be magnified on screen. A pass drawn one eye at a time is not
   foveated either. The map is centred on the eye picture's middle (one map for both eyes).
 
+## The narrower view (`vr.foveationWholeField`, off by default, 2026-12-24)
+
+The rings are a share of the picture, but a Quest's picture is only 75 % of the headset's field (`vr.fieldOfView`), so
+they start that much nearer the middle: at Low half of the picture is in 2x2 blocks, from about 35 degrees out. With this
+on (a Quest 3 or 3S only) they are measured on the whole field: 14 % of the picture, from about 43 degrees. Read at the
+start. Off until its GPU cost is measured in a headset: at most 43 % more on the eye-sized passes if all their time were
+pixel shading (from a Quest 3S log at 50 %: 3.1 ms typical, 4.3 heaviest); about 1.4 ms by AstroQuest's figures.
+Foveation off altogether: at most 60 % (4.3 / 5.9 ms), about 1.9 ms by AstroQuest's.
+
 ## To check in a headset
 
 1. The log's `[vulkan foveation] shading rate maps: enabled` and one `map for ...` line, at the eye picture's size, and `held clears per

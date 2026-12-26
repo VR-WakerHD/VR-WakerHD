@@ -273,6 +273,8 @@ bool ambient_occlusion_off();
 // (VR fork) Disable shadow map (vr.sunShadows off): true while the sun atlas's draws are left out in a VR session
 // (gfx/vulkan draw.cpp). Always false outside one
 bool sun_shadows_off();
+// the bloom is off in the headset: its chain holds black only
+bool bloom_off();
 inline bool fxaa() { return g_backend->fxaa(); }
 inline void set_fxaa(bool v) { g_backend->set_fxaa(v); }
 // FXAA (#587): with it on, the TV picture's scene is smoothed at the first HUD layout drawn into it

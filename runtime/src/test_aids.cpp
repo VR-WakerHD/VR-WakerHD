@@ -776,7 +776,9 @@ void interp_exact_cull(Cpu* c, void (*orig)(Cpu*));  // interp.cpp
 // debug: WWHD_CULLLOG=path: fopAcM_cullingCheck (025D6CE8): step, full, actor, result
 extern "C" void f_025D6CE8_orig(Cpu* c);
 namespace test_aids { uint64_t origin_step(); }
+bool cull_too_small(uint32_t actor);  // hooks_cull.cpp
 extern "C" void hook_025D6CE8(Cpu* c) {
+    const uint32_t checkedActor = c->r[3];
     // debug: WWHD_T60_PAGEHASH=step:actor:path writes a hash per 4 KB page of 10000000..4A000000 at that
     // actor's culling check on the full pass of that scenario step (to diff two runs)
     static const char* ph = getenv("WWHD_T60_PAGEHASH");
@@ -814,6 +816,7 @@ extern "C" void hook_025D6CE8(Cpu* c) {
         for (uint32_t o = 0x34C; o < 0x370; o += 4) { snprintf(t, sizeof t, " %08X", ld32(a + o)); ctx += t; }
     }
     interp_exact_cull(c, f_025D6CE8_orig);  // (interp.cpp: the exact camera on blended logic passes)
+    if (!c->r[3] && cull_too_small(checkedActor)) c->r[3] = 1;
     if (f) fprintf(f, "%llu %d %08X %d%s\n", (unsigned long long)interp::logic_steps(), interp::hold_pass() ? 0 : 1, a, (int)c->r[3], ctx.c_str());
 }
 // debug: WWHD_BOOTDBG=1 logs agl shader program archive setup (02786520 / 027B8904): boot crash hunt

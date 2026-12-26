@@ -13,8 +13,10 @@
 // and the background drawn again with its vertex shader on both frames' data, so they hold the full 6DoF head pose,
 // locomotion, Link and every animated object at each pixel's depth. Pure logic here (vr_test checks it).
 #pragma once
+#include "vr_math.h"
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -84,6 +86,55 @@ inline bool planes(const float* p, bool halfZ, float& nearZ, float& farZ) {
 inline void motion_scale(bool flipsY, float& x, float& y) {
     x = -2.0f;
     y = flipsY ? 2.0f : -2.0f;
+}
+
+// The camera's own motion for the pixels the motion pass left at zero (2026-12-22, a Quest 3 player's log and report: "the
+// world shakes when I look around"; Capped 36 at 72 Hz, frame synthesis on). The runtime's motion vectors hold the head's
+// movement too, so a zero says "it moved with the head": in every synthesized frame those pixels turned along with the
+// head by half a frame's turn, and jumped back in the next real one. The log had no background draws in the pass (the sky,
+// the sea) and up to 1677 batched draws a frame, which the pass leaves out. A pixel of the still world moves only by the
+// camera, so its motion follows from its depth and the two frames' cameras. With the point p = z (tx, ty, -1) in this
+// eye's space, in the previous eye's: z (R (tx, ty, -1) + T / z). One push constant block, as the shader reads it
+struct CameraFill {
+    float row[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};  // R's rows, T in the fourth column
+    float tangents[4] = {-1, 1, 1, -1};  // the eye picture's left, right, up, down
+    float scale[2] = {-2, 2};            // motion_scale, for the pixels that have a motion of their own
+    float invNear = 0, invSpan = 0;      // 1 / z = invNear + depth * invSpan; invNear 0: no fill (zeros stay)
+};
+static_assert(sizeof(CameraFill) == 80);
+// cur, prev: the head in the game's world at the two frames; eyeOffset: this eye's, along the head's x axis; the planes in
+// the same units (farZ may be infinite). False (no fill): anything missing, or a jump no head makes in a frame
+inline bool camera_fill(const Pose& cur, const Pose& prev, float eyeOffset, const Fov& fov, float nearZ, float farZ,
+                        CameraFill& out) {
+    out.invNear = out.invSpan = 0;
+    const float l = std::tan(fov.left), r = std::tan(fov.right), u = std::tan(fov.up), d = std::tan(fov.down);
+    if (!(r > l) || !(u > d) || !(nearZ > 0) || !(farZ > nearZ) || !std::isfinite(eyeOffset)) return false;
+    if (!finite(cur.position) || !finite(prev.position)) return false;
+    if (!(angle_between(cur.orientation, prev.orientation) < 25.0f * 3.14159265f / 180.0f)) return false;
+    const Quat back = conjugate(normalize(prev.orientation));
+    const Quat turn = normalize(back * normalize(cur.orientation));
+    const Vec3 eye{eyeOffset, 0, 0};
+    const Vec3 moved = rotate(back, cur.position - prev.position) + rotate(turn, eye) - eye;
+    const Vec3 x = rotate(turn, {1, 0, 0}), y = rotate(turn, {0, 1, 0}), z = rotate(turn, {0, 0, 1});
+    const float rows[3][4] = {{x.x, y.x, z.x, moved.x}, {x.y, y.y, z.y, moved.y}, {x.z, y.z, z.z, moved.z}};
+    std::memcpy(out.row, rows, sizeof rows);
+    const float t[4] = {l, r, u, d};
+    std::memcpy(out.tangents, t, sizeof t);
+    out.invNear = 1.0f / nearZ;
+    out.invSpan = (std::isinf(farZ) ? 0.0f : 1.0f / farZ) - out.invNear;
+    return true;
+}
+// the shader's sum (gfx/vulkan/vr_framesynth.cpp kMotionFragment): current - previous in Vulkan NDC of the pixel at u, v
+// (0 .. 1 from the picture's top left) with the scene depth `depth`; zero for a point behind the previous camera
+inline void camera_fill_motion(const CameraFill& c, float u, float v, float depth, float& x, float& y) {
+    x = y = 0;
+    const float tx = c.tangents[0] + (c.tangents[1] - c.tangents[0]) * u, ty = c.tangents[2] + (c.tangents[3] - c.tangents[2]) * v;
+    const float w = c.invNear + depth * c.invSpan;
+    float p[3];
+    for (int i = 0; i < 3; ++i) p[i] = c.row[i][0] * tx + c.row[i][1] * ty - c.row[i][2] + c.row[i][3] * w;
+    if (!(c.invNear > 0) || !(-p[2] > 1e-4f)) return;
+    x = (tx - p[0] / -p[2]) * 2.0f / (c.tangents[1] - c.tangents[0]);
+    y = (p[1] / -p[2] - ty) * 2.0f / (c.tangents[2] - c.tangents[3]);
 }
 
 // whether the motion work (the motion pass, its shader twins and the previous frame's store) is wanted for frame

@@ -12,6 +12,7 @@
 
 #include "backend.h"
 #include "mobile_gpu.h"
+#include "motion_static.h"
 
 namespace gfxvk::motion_pass {
 
@@ -45,6 +46,10 @@ struct Packet {
     uint32_t order = 0;        // its draw's number in the frame (the background's order)
     // (diagnostics) why not: 1 no previous draw matched, 2 a cached mesh moved address, 3 a uniform block missing
     uint8_t why = 0;
+    // (motion_static.h) its vertex data changed as one move of the view alone would change it: `move`. Left out of the pass
+    // where that is the camera's (or where it has no previous frame), the export giving its pixels the camera's motion
+    bool viewMove = false;
+    ::motion::Move move;
 };
 
 // WWHD_VK_MOTION_PASS=1 with a DLSS feature chosen (and dynamic rendering)
@@ -55,6 +60,11 @@ bool on();
 // renderer sets it each headset frame; true otherwise (the flat game's DLSS). Any thread
 void set_needed(bool needed);
 bool active();  // on() and needed: the draws' packets
+// (2026-12-22, docs/VR_FRAME_SYNTHESIS.md "Only what moves") the runtime's frame synthesis is all that uses the motion (not
+// SGSR2 or DLSS, which read the target as it is), so the draws that stood still in the world are left out: the export gives
+// their pixels the camera's motion. The VR renderer sets it each headset frame. Any thread
+void set_only_moving(bool on);
+bool only_moving();
 // (docs/VR_FRAME_SYNTHESIS.md) an eye's motion pass of this frame: its motion target (SHADER_READ_ONLY after record),
 // the scene depth it was tested against, and whether the game's viewports flip y. False when the eye had none
 struct EyeResult {

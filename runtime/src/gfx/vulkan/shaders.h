@@ -36,6 +36,8 @@ struct Shader {
     uint32_t gatherUnits = 0;  // pixel: the units it gathers from (area_sample::gathered_units)
     bool edgeBlur = false;     // pixel: the shadow mask with a twin translation, or the chain's edge-aware blur
     bool shadowTwin = false;   // pixel: translated for the shadow twins' draws (area_sample::rewrite twin)
+    bool litReturn = false;    // pixel: the sun shadow mask with its early return (gfx/effect_early_out.h)
+    bool bloomExtract = false; // pixel: the bloom extract, known by its code (not by where the game loaded it)
     bool fracGrid = false;     // pixel: fractional console-grid tap variant (area_sample::rewrite fractional)
     // depth clipping in shaders (clip_emulation.h): this stage carries the rewrite (vertex: writes the
     // clip varying, pixel: reads it and discards). Decided by the final text, so aliases agree.

@@ -18,6 +18,11 @@ bool dilate(VkCommandBuffer, Surface&, VkImage, VkFormat, uint32_t, uint32_t, Su
 bool hands_coverage_from_depth() { return false; }
 void copy_rows(VkCommandBuffer, VkImage, uint32_t, uint32_t, uint32_t, VkBuffer) {}
 void forget_views() {}
+bool near_draw(VkCommandBuffer, bool, bool, const NearSource (&)[2], const NearVersion*, int, VkImage, VkFormat, uint32_t, uint32_t) {
+    return false;
+}
+void forget_targets(const std::vector<VkImage>&) {}
+bool near_prepare(VkFormat, bool) { return false; }
 void forget_image(VkImage, std::vector<VkImageView>&) {}
 bool prepare(VkFormat) { return false; }
 }  // namespace gfxvk::vr_genframe
@@ -27,7 +32,9 @@ bool prepare(VkFormat) { return false; }
 #include "pipeline_trace.h"
 #include "shaders.h"
 #include "runtime.h"
+#include "vr_near_glsl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -279,11 +286,63 @@ bool ensure_layout() {
     return vkCreateSampler(R.device, &si, nullptr, &g_sampler) == VK_SUCCESS;
 }
 
-VkPipeline pipeline(VkFormat format, bool dilatePass = false) {
-    auto& cache = dilatePass ? g_dilatePipelines : g_pipelines;
+// Near-Object Head Correction's own layout: the depth read by the grid's vertices too, the picture filtered
+VkDescriptorSetLayout g_nearSetLayout = VK_NULL_HANDLE;
+VkPipelineLayout g_nearLayout = VK_NULL_HANDLE;
+VkSampler g_nearSampler = VK_NULL_HANDLE;
+std::unordered_map<uint32_t, VkPipeline> g_nearPipelines[2];  // [grid, full] by format
+bool g_nearFailed = false;
+bool ensure_near_layout() {
+    if (g_nearFailed) return false;
+    if (g_nearLayout && g_nearSampler) return true;
+    const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, both, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 2;
+    dl.pBindings = b;
+    VkPushConstantRange range{both, 0, 64};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &g_nearSetLayout;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &range;
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0;
+    if (vkCreateDescriptorSetLayout(R.device, &dl, nullptr, &g_nearSetLayout) != VK_SUCCESS ||
+        vkCreatePipelineLayout(R.device, &pl, nullptr, &g_nearLayout) != VK_SUCCESS ||
+        vkCreateSampler(R.device, &si, nullptr, &g_nearSampler) != VK_SUCCESS)
+        g_nearFailed = true;
+    return !g_nearFailed;
+}
+
+Buffer g_nearIndex;  // the grid's cells (vr_near::grid_indices), made once
+bool ensure_near_index() {
+    if (g_nearIndex.buffer) return true;
+    if (g_nearFailed) return false;
+    try {
+        g_nearIndex = create_buffer(vr_near::kGridIndices * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    } catch (const std::exception& e) {
+        LOG("[vr] near-object head correction: its grid's buffer failed: %s", e.what());
+        g_nearIndex = Buffer{};
+        g_nearFailed = true;
+        return false;
+    }
+    vr_near::grid_indices(static_cast<uint16_t*>(g_nearIndex.mapped));
+    return true;
+}
+
+enum class Kind { Warp, Dilate, NearGrid, NearFull };
+VkPipeline pipeline(VkFormat format, Kind kind = Kind::Warp) {
+    const bool dilatePass = kind == Kind::Dilate, nearPass = kind == Kind::NearGrid || kind == Kind::NearFull;
+    auto& cache = nearPass ? g_nearPipelines[kind == Kind::NearFull] : dilatePass ? g_dilatePipelines : g_pipelines;
     if (auto it = cache.find(uint32_t(format)); it != cache.end()) return it->second;
-    VkShaderModule vs = module(kVertex, true);
-    VkShaderModule fs = vs ? module(dilatePass ? kDilate : kWarp, false) : VK_NULL_HANDLE;
+    VkShaderModule vs = module(kind == Kind::NearGrid ? vr_near::kGridVertex : nearPass ? vr_near::kFullVertex : kVertex, true);
+    VkShaderModule fs = vs ? module(kind == Kind::NearGrid ? vr_near::kGridFragment : nearPass ? vr_near::kFullFragment
+                                    : dilatePass ? kDilate : kWarp, false) : VK_NULL_HANDLE;
     VkPipeline result = VK_NULL_HANDLE;
     if (vs && fs) {
         VkPipelineShaderStageCreateInfo stages[2]{};
@@ -329,7 +388,7 @@ VkPipeline pipeline(VkFormat format, bool dilatePass = false) {
         ci.pDepthStencilState = &ds;
         ci.pColorBlendState = &bs;
         ci.pDynamicState = &dy;
-        ci.layout = g_layout;
+        ci.layout = nearPass ? g_nearLayout : g_layout;
         if (stutter::create_graphics(R.frame, "vr_genframe_pipeline", R.device, R.pipelineCache, 1, &ci, nullptr, &result) !=
             VK_SUCCESS)
             result = VK_NULL_HANDLE;
@@ -337,8 +396,9 @@ VkPipeline pipeline(VkFormat format, bool dilatePass = false) {
     if (vs) vkDestroyShaderModule(R.device, vs, nullptr);
     if (fs) vkDestroyShaderModule(R.device, fs, nullptr);
     if (!result) {
-        if (!dilatePass) g_failed = true;
-        LOG("[vr frame generation] a pipeline was not made (format %u, %s)", unsigned(format), dilatePass ? "the hands' edges" : "generated frames off for the run");
+        if (nearPass) g_nearFailed = true;
+        else if (!dilatePass) g_failed = true;
+        LOG("[vr frame generation] a pipeline was not made (format %u, %s)", unsigned(format), nearPass ? "Near-Object Head Correction off for the run" : dilatePass ? "the hands' edges" : "generated frames off for the run");
         return VK_NULL_HANDLE;
     }
     cache.emplace(uint32_t(format), result);
@@ -498,7 +558,7 @@ bool hands_coverage_from_depth() {
 bool dilate(VkCommandBuffer cmd, Surface& src, VkImage target, VkFormat format, uint32_t width, uint32_t height,
             Surface* linkDepth, Surface* worldDepth, uint32_t dstX) {
     if (!ensure_layout() || !src.image || !width || !height) return false;
-    VkPipeline p = pipeline(format, true);
+    VkPipeline p = pipeline(format, Kind::Dilate);
     VkImageView view = p ? target_view(target, format) : VK_NULL_HANDLE;
     if (!view) return false;
     transition_image(&src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -657,6 +717,127 @@ bool read_target(VkImage target, VkFormat format, uint32_t width, uint32_t heigh
     }
     defer_buffer(buffer);
     return true;
+}
+
+bool near_draw(VkCommandBuffer cmd, bool full, bool opaque, const NearSource (&sources)[2], const NearVersion* versions, int count,
+               VkImage target, VkFormat format, uint32_t width, uint32_t height) {
+    if (count <= 0 || R.renderPasses || !ensure_layout() || !ensure_near_layout() || (!full && !ensure_near_index())) return false;
+    VkPipeline p = pipeline(format, full ? Kind::NearFull : Kind::NearGrid);
+    VkImageView out = p ? target_view(target, format) : VK_NULL_HANDLE;
+    if (!out) return false;
+    // everything that can fail first: nothing recorded then
+    VkDescriptorSet sets[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        const NearSource& s = sources[i];
+        if (!s.image || !s.width || !s.height || !s.imageWidth || !s.imageHeight || !s.depth || !s.depth->image || !s.depth->fmt.depth ||
+            !(s.depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        const VkImageView color = target_view(s.image, format), depth = source_view(1, *s.depth, s.slice);
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = R.descriptorPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_nearSetLayout;
+        if (!color || !depth || vkAllocateDescriptorSets(R.device, &ai, &sets[i]) != VK_SUCCESS) return false;
+        VkDescriptorImageInfo info[2] = {{g_nearSampler, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                         {g_sampler, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet writes[2]{};
+        for (int j = 0; j < 2; ++j) {
+            writes[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[j].dstSet = sets[i];
+            writes[j].dstBinding = uint32_t(j);
+            writes[j].descriptorCount = 1;
+            writes[j].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[j].pImageInfo = &info[j];
+        }
+        vkUpdateDescriptorSets(R.device, 2, writes, 0, nullptr);
+    }
+    const VkPipelineStageFlags reads = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    for (const NearSource& s : sources)
+        transition_image(s.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, reads, VK_ACCESS_SHADER_READ_BIT);
+    // the pictures read, then back in the layout OpenXR takes them in at release (one image may hold both)
+    const int images = sources[0].image == sources[1].image ? 1 : 2;
+    VkImageMemoryBarrier b[3]{};
+    for (auto& i : b) {
+        i.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        i.srcQueueFamilyIndex = i.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        i.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        i.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    b[0].image = target;
+    b[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    for (int i = 0; i < images; ++i) {
+        b[1 + i].image = sources[i].image;
+        b[1 + i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b[1 + i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[1 + i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                                 0, nullptr, uint32_t(1 + images), b);
+    VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    attachment.imageView = out;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // (every part sent is written)
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    uint32_t right = 0, bottom = 0;
+    for (int i = 0; i < count; ++i) {
+        const NearSource& s = sources[versions[i].source & 1];
+        right = std::max(right, versions[i].x + s.width), bottom = std::max(bottom, versions[i].y + s.height);
+    }
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea.extent = {std::min(width, right), std::min(height, bottom)};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &attachment;
+    begin_pass(cmd, rendering, [&] { return color_pass(format, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); });
+    pass_state().rendering = true;
+    pass_state().tracked = false;
+    record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    if (!full) record::vkCmdBindIndexBuffer(cmd, g_nearIndex.buffer, 0, VK_INDEX_TYPE_UINT16);
+    for (int i = 0; i < count; ++i) {
+        const NearVersion& v = versions[i];
+        const NearSource& s = sources[v.source & 1];
+        const VkViewport viewport{float(v.x), float(v.y), float(s.width), float(s.height), 0, 1};
+        const VkRect2D scissor{{int32_t(v.x), int32_t(v.y)}, {s.width, s.height}};
+        const float params[16] = {
+            v.eye[0], v.eye[1], v.eye[2], opaque ? 1.0f : 0.0f,
+            s.tanLeft, s.tanRight, s.tanUp, s.tanDown,
+            s.projA, s.projB, s.halfZ ? 1.0f : 0.0f, 0.0f,
+            float(s.x) / float(s.imageWidth), 0.0f, float(s.width) / float(s.imageWidth), float(s.height) / float(s.imageHeight),
+        };
+        record::vkCmdSetViewport(cmd, 0, 1, &viewport);
+        record::vkCmdSetScissor(cmd, 0, 1, &scissor);
+        record::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_nearLayout, 0, 1, &sets[v.source & 1], 0, nullptr);
+        record::vkCmdPushConstants(cmd, g_nearLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, params);
+        if (full) record::vkCmdDraw(cmd, 3, 1, 0, 0);
+        else record::vkCmdDrawIndexed(cmd, uint32_t(vr_near::kGridIndices), 1, 0, 0, 0);
+    }
+    end_pass(cmd);
+    pass_state().rendering = false;
+    pass_state().tracked = false;
+    for (int i = 0; i < images; ++i) {
+        b[1 + i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b[1 + i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b[1 + i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b[1 + i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
+                                 nullptr, 0, nullptr, uint32_t(images), b + 1);
+    return true;
+}
+
+bool near_prepare(VkFormat format, bool full) {
+    return !R.renderPasses && ensure_layout() && ensure_near_layout() && (full || ensure_near_index()) &&
+           pipeline(format, full ? Kind::NearFull : Kind::NearGrid);
+}
+
+void forget_targets(const std::vector<VkImage>& images) {
+    for (VkImage image : images)
+        if (auto it = g_targets.find(image); it != g_targets.end()) {
+            if (it->second) vkDestroyImageView(R.device, it->second, nullptr);
+            g_targets.erase(it);
+        }
 }
 
 void forget_views() {

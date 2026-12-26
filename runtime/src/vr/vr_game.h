@@ -32,6 +32,10 @@ private:
 // attack capsules from the tracked blade while the game's attack is active or the hand swings (the physical sword:
 // they are armed and entered into the game's collision with `c`), hit haptics
 void link_executed(uint32_t link, Cpu* c);
+// daPy_Delete (0240EE28) of Link, before the original (a stage change): VR's kept Link (g_link) is forgotten until a new
+// Link's first step. The game's own pointer to him (play mpPlayerPtr[0]) is cleared only when the next stage's scene is
+// made, so it cannot tell. Game thread
+void link_deleting(uint32_t link);
 // fopAc_Draw of `actor`: true while it is what Link holds over his head (a pot, a barrel: mActorKeepGrab) in
 // first-person play, where it covered the view. The caller then sets the game's one-shot no-draw bit, which the
 // draw clears again: the moment he lets go (thrown, put down, broken), it is drawn as before
@@ -159,5 +163,7 @@ bool lens_flare_off();
 // the draw distance (aspect.cpp stereo_clipper): the share of the game's culling distance drawn in the headset
 // (vr.drawDistance), 1 outside a VR session
 float draw_distance();
+// the game's normal play camera in a VR session, not the telescope's or a Picto Box's view (where the draw distance applies)
+bool normal_play_view();
 
 }  // namespace vr::game
